@@ -640,8 +640,11 @@ func (m *machine) channelReopened(id uuid.UUID) {
 // old queue and it cannot cover the gap the reset opened, whether the session awaited
 // it or saw its snapshot_complete already. They are given up, and asked for again in
 // this step, with no delay: a give-up is no failure. A reset that was not made
-// (replaced is false) left the queue as it was: only the recoveries whose
-// snapshot_complete was ignored meanwhile, and will not come, are given up.
+// (replaced is false) left the queue as it was, so nothing is lost; the recoveries
+// the session has not seen the snapshot_complete of are given up all the same,
+// those whose snapshot_complete was ignored meanwhile and will not come, and
+// those whose snapshot_complete is still in the unchanged queue. The second kind
+// is asked for again for nothing, which costs duplicates only.
 //
 // A reset with the transport stays one through a lost connection or channel:
 // replacing the channel late can still drop what the new one holds, so its report

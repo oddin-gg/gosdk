@@ -425,7 +425,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   still queued (with `WithExtendedDataReporting` they are delivered, though the
   producer's typed messages are not), which no recovery repeats; and what is still in the
   subscription's buffer is delivered all the same: the recovery repeats those, so a
-  client may see a message twice, never a hole. A subscription is reset at most
+  client may see a message twice rather than miss one, apart from the cases this
+  paragraph names where a reset drops what no recovery repeats. A subscription is reset at most
   three times in ten minutes, with 1, 2 and 4 minutes between the resets; after
   that it is only logged as lagging (a WARN) until it catches up or the first reset
   ages out, and the processing delay below keeps its producers down for as long as

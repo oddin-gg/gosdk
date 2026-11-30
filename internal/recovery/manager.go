@@ -560,7 +560,9 @@ func (m *Manager) OnFeedChannelResetDone(session uuid.UUID, number uint64, repla
 type Resetter interface {
 	// Reset replaces the session's channel, waiting for the broker as long as
 	// that takes. Its end is reported to OnFeedChannelResetDone with the same
-	// number, once.
+	// number, except when the consumer closes or drains meanwhile, which
+	// reports it gone and no end. A Reset that reaches a consumer already gone
+	// is reported not replaced, after the session's close.
 	Reset(number uint64)
 }
 

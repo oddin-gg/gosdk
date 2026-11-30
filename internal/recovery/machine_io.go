@@ -109,7 +109,10 @@ type outbox interface {
 	// timed out. Once per recovery, whatever it ended by.
 	eventEnded(eventOutcome)
 	// reset replaces the session's channel, and its queue with what it held. The
-	// number identifies the reset: its end comes back as a fact carrying it, once.
+	// number identifies the reset: its end comes back as a fact carrying it, but not
+	// when the session's consumer closes or drains meanwhile (it is gone, with no
+	// end), and a reset that reaches a consumer already gone ends not replaced,
+	// after the session's close fact.
 	reset(session uuid.UUID, number uint64)
 }
 

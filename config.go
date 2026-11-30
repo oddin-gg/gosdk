@@ -353,7 +353,11 @@ func WithSnapshotCompleteDeadline(d time.Duration) Option {
 // queue and what it held are dropped, and the recovery repeats what was dropped.
 // Messages that were prefetched but not delivered yet (up to WithAMQPPrefetch,
 // 1000 by default) are dropped with the queue, and the recovery repeats them too,
-// so a client may see a message twice, never a hole. A subscription is reset at
+// so a client may see a message twice rather than miss one, apart from the cases
+// where a reset drops what no recovery repeats (raw messages of a disabled
+// producer, a producer clock that stepped back, another subscription's queue lost
+// for longer than the margin, a producer activated while the feed runs with an
+// initial snapshot time; the README lists them with the safety net). A subscription is reset at
 // most three times in ten minutes, with a pause of 1, 2 and 4 minutes between the
 // resets; after that it is only logged as lagging until it catches up or the
 // first reset ages out. The producers it receives are down with

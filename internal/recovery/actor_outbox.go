@@ -145,8 +145,12 @@ func (a *recoveryActor) eventRequest(r eventRequest) {
 
 // reset hands the session's channel reset to a goroutine of its own: closing a
 // channel talks to the broker, which the actor's goroutine never waits for. The
-// end of the reset comes back as a fact, once: from the session's consumer, or
-// from here, not replaced, when the session has no consumer to reset.
+// end of the reset comes back as a fact: from the session's consumer, or from
+// here, not replaced, when the session has no consumer to reset. It is not once
+// in every case: a consumer that closes or drains during the reset reports gone
+// and no done, and a reset that reaches a consumer already gone is reported not
+// replaced after the session's close fact. A reader must not rely on one report
+// per reset.
 func (a *recoveryActor) reset(session uuid.UUID, number uint64) {
 	if a.isClosed() || a.stopping() {
 		// the close is signalled, or about to be: a reset now would delete a queue the
