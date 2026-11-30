@@ -151,7 +151,7 @@ func (r *actorRig) startWith(interest types.MessageInterest, sessions ...int) {
 	r.t.Helper()
 	for _, n := range sessions {
 		r.a.handle(factOpened{session: sid(n), interest: interest, at: r.stamp()})
-		r.a.handle(factChannelReopened{session: sid(n), gen: 2})
+		r.a.handle(factChannelReopened{session: sid(n), gen: 1})
 	}
 	r.a.handle(factStart{})
 }

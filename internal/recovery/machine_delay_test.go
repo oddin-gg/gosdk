@@ -1258,6 +1258,16 @@ func TestDelay_DeliveriesWhileAResetIsUnderWayAreJudgedByTheirQueue(t *testing.T
 	expect(t, l.lastAt, lastAt, "the old queue stays gone once the reset is done")
 	f.m.processed(sid(1), f.gen(1), pre, f.now(), f.now(), f.stamp(), 0)
 	expect(t, l.lastAt > lastAt, true, "the new one is evidence")
+
+	// the next reset replaces the queue the last one bound
+	bound := f.gen(1)
+	f.m.session(sid(1)).underway = 2
+	lastAt = l.lastAt
+	f.advance(10 * time.Millisecond)
+	f.m.processed(sid(1), bound, pre, f.now(), f.now(), f.stamp(), 0)
+	expect(t, l.lastAt, lastAt, "the queue the last reset bound is the one being replaced")
+	f.m.processed(sid(1), bound+1, pre, f.now(), f.now(), f.stamp(), 0)
+	expect(t, l.lastAt > lastAt, true, "its replacement is evidence")
 }
 
 // A late delivery of the queue that was lost, handled after the replacement is announced, is
@@ -1322,6 +1332,23 @@ func TestDelay_LiveMessageTakenAfterTheMarkerIsAfterTheReplay(t *testing.T) {
 		expect(t, tr.down, false, "up")
 		expect(t, f.m.hasGaps(tr) || tr.active != nil || f.m.anyLateStart(tr), false, "nothing is left")
 	}
+}
+
+// The replay of an event recovery ends for the session at the stamp of its marker too.
+func TestDelay_LiveMessageTakenAfterTheMarkerOfAnEventRecoveryIsAfterItsReplay(t *testing.T) {
+	f := upWith(t, all)
+	quietFor(f, 30*time.Second)
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	quietFor(f, 5*time.Second)
+	marker := f.stamp()
+	f.advance(time.Second)
+	generated := f.now()
+	quietFor(f, 25*time.Second)
+	taken := f.stamp()
+	f.m.snapshotComplete(sid(1), pre, id, marker) // the actor handles it now
+	f.m.processed(sid(1), f.gen(1), pre, generated, generated, taken, 0)
+	expect(t, laneOf(f, 1, pre).lateSet, true, "a late start: the message is after the replay")
 }
 
 // ---- a replay delays the whole queue
