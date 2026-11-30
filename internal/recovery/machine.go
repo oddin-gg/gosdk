@@ -719,7 +719,7 @@ func (m *machine) loseLane(l *lane, cause statusCause) {
 	start := l.start()
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.lose(start)
-	l.lateSet, l.lateFrom, l.relapsed = false, time.Time{}, false
+	l.lateSet, l.lateFrom = false, time.Time{}
 	// what the lane took, and how old, was of the queue that is gone: the new one has
 	// none yet, and a lane that has taken nothing counts as on time
 	l.taken, l.hasAge = false, false
@@ -1273,6 +1273,13 @@ func (m *machine) askable(t *track, mono time.Duration) bool {
 
 func (m *machine) request(t *track, mono time.Duration) {
 	m.downForWhatIsMissing(t)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && m.onTimeAgain(t, l, mono) {
+			// a recovery goes out for another reason: it covers what the lane's lateness
+			// may have dropped too, the lane being on time on evidence
+			m.lateAgain(t, l, mono)
+		}
+	}
 	now := m.clock.Now()
 	gapStart := m.oldestGap(t)
 	after := m.after(t, gapStart)
@@ -1290,6 +1297,13 @@ func (m *machine) request(t *track, mono time.Duration) {
 		heardAt:     mono,
 	}
 	a.earlier = m.earlierThanCheckpoints(t, a)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.gap != nil && l.gap.fromLate && l.gap.seq <= a.covers {
+			// at most one recovery of what lateness may have dropped for each
+			// delayRecoveryEvery from when it is sent, whatever becomes of it
+			t.delayNotBefore = mono + delayRecoveryEvery*m.settings.maxInactivity
+		}
+	}
 	for id := range a.awaited {
 		if s := m.session(id); s != nil {
 			s.replay.start(requestID, mono)
@@ -1658,18 +1672,12 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	if t.rewind != nil && t.rewind.seq <= a.covers {
 		t.rewind = nil
 	}
-	coveredLate := false
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
 			continue
 		}
 		if l.gap != nil && l.gap.seq <= a.covers {
-			if l.gap.fromLate {
-				// this recovery settles the lane's lateness: a relapse is counted for it
-				coveredLate = true
-				l.settledBy, l.relapsed = t.settleSeq+1, false
-			}
 			l.gap = nil
 			l.hasLoss = false
 		}
@@ -1679,20 +1687,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			l.checkpoint = laterOf(l.checkpoint, a.requestedAt)
 		}
 	}
-	if coveredLate {
-		// what the lane's lateness may have dropped is recovered, but the consumer may
-		// still be slow: a lane that turns late again before the window ends counts
-		// as a failure of this recovery, and what failed before still counts. A message
-		// generated after the completion is found late no sooner than the maximum
-		// inactivity after it, so the window is three times that: the lane must stay on
-		// time for two more
-		t.settleSeq++
-		t.settleFrom = mono
-		t.settleUntil = max(mono, t.pausedUntil) + settleWindows*m.settings.maxInactivity
-		t.settleOpen = true
-	} else {
-		t.rearm()
-	}
+	t.rearm()
 	m.counters.completed++
 	if m.witnessed(a) {
 		t.everRecovered = true
@@ -3062,30 +3057,15 @@ type track struct {
 	// safety net's: a recovery of the producer was in flight until then. Zero for
 	// none; the monotonic clock never reads zero.
 	pausedUntil time.Duration
-	// settleSeq numbers the recoveries that covered a late lane's gap; it moves on when
-	// the failure of the last is charged, and when the failures are forgotten. settleFrom
-	// is when that recovery completed and settleUntil when its window ends, on the
-	// monotonic clock; settleOpen until the tick ends the window. A lane it settled
-	// (lane.settledBy) that a delivery taken within [settleFrom, settleUntil) finds late
-	// relapsed after it, however late the delivery is handled, so the bounds are kept
-	// after the window ends.
-	settleSeq   uint64
-	settleFrom  time.Duration
-	settleUntil time.Duration
-	settleOpen  bool
+	// delayNotBefore is the monotonic time before which no recovery of what a lane's
+	// lateness may have dropped is asked for: one is asked for at most once for each
+	// delayRecoveryEvery, from when the last was sent, whatever became of it. Zero for none.
+	delayNotBefore time.Duration
 }
 
 // rearm forgets the failures in a row and any backoff: the next recovery goes out
-// at once. It ends the window of the last recovery that settled a late lane, and any
-// relapse after it.
+// at once.
 func (t *track) rearm() {
-	t.forgetFailures()
-	t.settleSeq++
-	t.settleOpen = false
-}
-
-// forgetFailures forgets the failures in a row and any backoff.
-func (t *track) forgetFailures() {
 	t.failures = 0
 	t.retryAt = 0
 }
@@ -3232,11 +3212,6 @@ type lane struct {
 	// again, on the evidence of a sample.
 	lateSet  bool
 	lateFrom time.Time
-	// settledBy is the number (track.settleSeq) of the recovery that covered the lane's
-	// late gap; relapsed says the lane was found late after it completed, within its
-	// window, and has not caught up since: the failure is charged when it does.
-	settledBy uint64
-	relapsed  bool
 	// lateAt is when, on the monotonic clock, the lane was last found late: an on-time
 	// sample taken after it is the evidence that it is on time again, one measured
 	// before it is not.

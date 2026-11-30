@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -285,7 +286,6 @@ func TestDelay_MessagesQueuedBehindAReplayAreLateForTheStatusButAskNothing(t *te
 	expect(t, f.lastStatus(pre).cause, causeDelayStabilized, "cause")
 	expect(t, len(f.snapshots(pre)), before, "no second recovery")
 	expect(t, tr.failures, 0, "failures")
-	expect(t, tr.settleOpen, false, "no window")
 	// messages generated after the completion that are late set the start, there
 	f.runWithAlives(30 * time.Second)
 	f.live(1, pre, lateBy)
@@ -327,79 +327,6 @@ func TestDelay_QuietLaneSetsTheStartOutsideARecoveryOnly(t *testing.T) {
 	expectTime(t, laneOf(g, 1, pre).lateFrom, laneOf(g, 1, pre).checkpoint, "its checkpoint")
 }
 
-// A consumer that is late, on time and late again is asked for after each time it
-// was on time, but the recovery that covered a late lane does not settle the count: a lane
-// late again within the maximum inactivity of it counts as a failure, with the backoff
-// and then the slow pace.
-func TestDelay_FlappingConsumerIsBoundedByTheFailureBudget(t *testing.T) {
-	f, _ := lateLane(t)
-	tr := f.m.byID[pre]
-	flap := func() {
-		f.advance(time.Second)
-		f.live(1, pre, time.Second)
-		f.advance(10 * time.Millisecond)
-	}
-	late := func() {
-		// a message generated after the completion is late no sooner than the limit after it
-		f.runWithAlives(lateBy + time.Second)
-		f.live(1, pre, lateBy)
-		f.advance(10 * time.Millisecond)
-	}
-	flap()
-	expect(t, tr.failures, 0, "the first time on time costs nothing")
-	f.complete(f.lastSnapshot(pre), 1)
-	expect(t, tr.failures, 0, "failures after the completion")
-	expect(t, tr.settleOpen && tr.settleUntil > f.m.mono(), true, "the completion waits to see whether the lane stays on time")
-
-	var asked []int
-	for want := 1; want <= 4; want++ {
-		late()
-		before := len(f.snapshots(pre))
-		flap()
-		expect(t, tr.failures, want, "failures: late again within the window")
-		if want > recoveryReissues {
-			expect(t, tr.down, true, "down for the slow retry")
-			expect(t, tr.cause, causeRecoveryFailed, "cause of the slow retry")
-		}
-		expect(t, len(f.snapshots(pre)), before, "backoff: not asked at once")
-		wait := backoff(firstReissueBackoff, want)
-		if want > recoveryReissues {
-			wait = slowRetryInterval
-		}
-		f.runWithAlives(wait - time.Second)
-		expect(t, len(f.snapshots(pre)), before, "still waiting")
-		f.runWithAlives(2 * time.Second)
-		expect(t, len(f.snapshots(pre)), before+1, "asked after the backoff")
-		asked = append(asked, int(wait/time.Second))
-		f.complete(f.lastSnapshot(pre), 1)
-	}
-	expect(t, asked[3], int(slowRetryInterval/time.Second), "the slow pace after the re-issues")
-}
-
-// What the recovery of a late lane's gap did not reset is reset once the lane stays on
-// time for the window.
-func TestDelay_FailuresAreForgottenOnceTheLaneStaysOnTimePastTheWindow(t *testing.T) {
-	f, _ := lateLane(t)
-	tr := f.m.byID[pre]
-	tr.failures = 1 // an earlier failure of a recovery of the producer
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	f.complete(f.lastSnapshot(pre), 1)
-	expect(t, tr.failures, 1, "not reset at the completion of a recovery of a late lane's gap")
-	f.runWithAlives(settleWindows*f.m.settings.maxInactivity + 2*time.Second)
-	expect(t, tr.failures, 0, "reset once the lane stayed on time")
-	expect(t, tr.settleOpen, false, "the window is over")
-	// late again after the window: no failure
-	f.runWithAlives(lateBy + time.Second)
-	f.live(1, pre, lateBy)
-	f.advance(10 * time.Millisecond)
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, tr.failures, 0, "late again after the window costs nothing")
-}
-
 // A recovery that covered no late lane's gap resets the failures, as before.
 func TestDelay_PlainCompletionResetsTheFailures(t *testing.T) {
 	f := upWith(t, all)
@@ -412,29 +339,6 @@ func TestDelay_PlainCompletionResetsTheFailures(t *testing.T) {
 	f.advance(time.Second)
 	f.complete(f.lastSnapshot(pre), 1)
 	expect(t, tr.failures, 0, "failures after a plain completion")
-}
-
-// A plain recovery completing inside the window ends it: what comes after is not
-// counted against the recovery of the late lane's gap.
-func TestDelay_PlainCompletionEndsTheWindow(t *testing.T) {
-	f, _ := lateLane(t)
-	tr := f.m.byID[pre]
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	f.complete(f.lastSnapshot(pre), 1)
-	expect(t, tr.settleOpen && tr.settleUntil > f.m.mono(), true, "the window is open")
-	f.advance(time.Second)
-	f.unsubscribed(pre)
-	f.complete(f.lastSnapshot(pre), 1)
-	expect(t, tr.settleOpen, false, "a plain completion ends the window")
-	f.runWithAlives(lateBy + time.Second)
-	f.live(1, pre, lateBy)
-	f.advance(10 * time.Millisecond)
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, tr.failures, 0, "late again after it costs nothing")
 }
 
 // A lane that is late and on time again between two ticks, with its producer up the while,
@@ -709,60 +613,6 @@ func TestDelay_LostChannelLeavesNoQuietLaneToBeFoundLate(t *testing.T) {
 	expect(t, f.lastSnapshot(pre).requestID, r.requestID, "no second recovery after the one of the loss")
 }
 
-// ---- the failure budget
-
-// A lane found late inside the window that stays late past its end is charged when it
-// catches up: the streak is kept, and the next request waits for the backoff.
-func TestDelay_RelapseInsideTheWindowIsChargedAfterItEnds(t *testing.T) {
-	f, _ := lateLane(t)
-	tr := f.m.byID[pre]
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	f.complete(f.lastSnapshot(pre), 1)
-	deadline := tr.settleUntil
-	// found late a few seconds before the window ends
-	f.runWithAlives(deadline - f.m.mono() - 3*time.Second - 25*time.Second)
-	f.runWithAlives(25 * time.Second)
-	f.live(1, pre, lateBy)
-	f.advance(10 * time.Millisecond)
-	expect(t, laneOf(f, 1, pre).lateSet, true, "found late inside the window")
-	lateFor(f, 10*time.Second)
-	expect(t, f.m.mono() > deadline, true, "past the end of the window")
-	expect(t, tr.failures, 0, "nothing charged yet")
-	expect(t, laneOf(f, 1, pre).relapsed, true, "the relapse is kept")
-	before := len(f.snapshots(pre))
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, tr.failures, 1, "charged when it catches up")
-	expect(t, len(f.snapshots(pre)), before, "the request waits for the backoff")
-	f.runWithAlives(backoff(firstReissueBackoff, 1) + time.Second)
-	expect(t, len(f.snapshots(pre)), before+1, "and goes after it")
-}
-
-// One failure for each recovery that completed: several flaps of a lane, or several
-// lanes, inside one window charge once.
-func TestDelay_OneFailurePerCompletedRecovery(t *testing.T) {
-	f, _ := lateLane(t)
-	tr := f.m.byID[pre]
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	f.complete(f.lastSnapshot(pre), 1)
-	f.runWithAlives(lateBy + time.Second) // what is generated after the completion is old by now
-	for range 3 {
-		f.live(1, pre, lateBy)
-		f.advance(10 * time.Millisecond)
-		f.advance(time.Second)
-		f.live(1, pre, time.Second)
-		f.advance(10 * time.Millisecond)
-		f.advance(time.Second)
-	}
-	expect(t, f.m.mono() < tr.settleUntil, true, "all inside one window")
-	expect(t, tr.failures, 1, "several flaps inside the window")
-}
-
 // ---- a lane on time while another recovery of the producer is in flight
 
 func TestDelay_LaneOnTimeWhileAnotherRecoveryIsInFlightKeepsItsGapAndAsksAgain(t *testing.T) {
@@ -780,7 +630,6 @@ func TestDelay_LaneOnTimeWhileAnotherRecoveryIsInFlightKeepsItsGapAndAsksAgain(t
 	before := len(f.snapshots(pre))
 	f.snapshotComplete(1, pre, r.requestID)
 	expect(t, l.gap != nil, true, "the gap survives the completion")
-	expect(t, tr.settleOpen, false, "the completion is not that of a late lane's gap")
 	expect(t, tr.failures, 0, "failures")
 	expect(t, tr.down, true, "down: what the lateness may have dropped is not recovered yet")
 	expect(t, len(f.snapshots(pre)), before+1, "a second recovery")
@@ -1062,7 +911,7 @@ func TestDelay_CompletedSubscriptionRejectsWhatWasBehindItsReplay(t *testing.T) 
 
 // The recovery's claim on a gap that only the lateness opened: a subscription late again
 // after its own completion does not retract it while a sibling still replays, and the
-// completion opens the settle window.
+// recovery sent for it holds the next one back.
 func TestDelay_ActiveRecoveryKeepsItsClaimOnADelayGap(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
@@ -1086,7 +935,7 @@ func TestDelay_ActiveRecoveryKeepsItsClaimOnADelayGap(t *testing.T) {
 	expect(t, l.gap != nil, true, "the gap stays covered")
 	f.snapshotComplete(2, pre, r.requestID)
 	expect(t, l.gap == nil, true, "closed by the completion")
-	expect(t, f.m.byID[pre].settleOpen, true, "the completion opens the settle window")
+	expect(t, f.m.byID[pre].delayNotBefore > f.m.mono(), true, "the recovery of the delay gap was sent a minute ago at most")
 }
 
 // ---- silence is not undone by an older measure
@@ -1117,44 +966,6 @@ func TestDelay_SnapshotMessageIsNotEvidenceThatAQuietLaneIsOnTime(t *testing.T) 
 	f.live(1, pre, time.Second) // an on-time delivery is
 	f.advance(10 * time.Millisecond)
 	expect(t, len(f.snapshots(pre)), before+1, "asked once a delivery is on time")
-}
-
-// ---- the end of the settle window
-
-// A window that ends while a recovery is in flight, or a gap waits, keeps the failures
-// and does not close.
-func TestDelay_SettleWindowEndingWhileBusyKeepsTheFailures(t *testing.T) {
-	for _, gapWaits := range []bool{false, true} {
-		f, _ := lateLane(t)
-		tr := f.m.byID[pre]
-		f.advance(time.Second)
-		f.live(1, pre, time.Second)
-		f.advance(10 * time.Millisecond)
-		f.complete(f.lastSnapshot(pre), 1)
-		tr.failures = 1
-		deadline := tr.settleUntil
-		if gapWaits {
-			tr.retryAt = deadline + time.Hour
-		}
-		f.unsubscribed(pre)
-		if !gapWaits {
-			expect(t, tr.active != nil, true, "a recovery in flight")
-			f.accept(f.lastSnapshot(pre))
-		}
-		for f.m.mono() <= deadline+time.Second {
-			f.clock.advance(time.Second)
-			if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
-				f.alive(pre)
-				f.alive(live)
-				if tr.active != nil {
-					f.processed(1, pre, f.now(), tr.active.requestID)
-				}
-			}
-			f.m.tick()
-		}
-		expect(t, tr.failures, 1, "the failures are kept")
-		expect(t, tr.settleOpen && tr.settleUntil == deadline, true, "the window stays")
-	}
 }
 
 // The same for a queue lost with the connection, or replaced by a reset, as for a lost
@@ -1274,7 +1085,7 @@ func TestDelay_CompletionWithALapsedOffsetKeepsTheProducerDownForALateStart(t *t
 	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "down for the delay")
 }
 
-// ---- the relapse belongs to the lane and to the recovery
+// ---- helpers
 
 // quietFor moves the clock second by second with an alive of both producers every ten
 // seconds, in the queues of these sessions only: the others take nothing.
@@ -1291,118 +1102,6 @@ func quietFor(f *feed, d time.Duration, sessions ...int) {
 		}
 		f.m.tick()
 	}
-}
-
-// relapsedPair is two sessions, both found late. Session 1 is on time again, and the
-// recovery of its gap completes, seen by both; it is late again inside the window
-// (it relapsed), and session 2, whose lateness that recovery did not cover, is late.
-func relapsedPair(t *testing.T) *feed {
-	t.Helper()
-	f := newFeed(t)
-	f.open(1, all)
-	f.open(2, all)
-	f.startFeed()
-	f.bothUp(1, 2)
-	f.runWithAlives(30 * time.Second)
-	f.live(1, pre, lateBy)
-	f.live(2, pre, lateBy)
-	f.advance(10 * time.Millisecond)
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, laneOf(f, 1, pre).gap != nil, true, "session 1 asks for what it may have missed")
-	r := f.lastSnapshot(pre)
-	f.complete(r, 1, 2)
-	expect(t, f.m.byID[pre].settleOpen, true, "the window is open")
-	quietFor(f, lateBy+time.Second, 1)
-	f.live(1, pre, lateBy)
-	f.live(2, pre, lateBy)
-	f.advance(10 * time.Millisecond)
-	expect(t, laneOf(f, 1, pre).relapsed, true, "session 1 relapsed")
-	expect(t, laneOf(f, 2, pre).lateSet, true, "session 2 is late")
-	return f
-}
-
-// A lane is charged for its own relapse only: another lane that was late already and
-// catches up first is not, and the one that relapsed is charged when it catches up.
-func TestDelay_RelapseIsChargedToTheLaneThatRelapsed(t *testing.T) {
-	f := relapsedPair(t)
-	tr := f.m.byID[pre]
-	expect(t, laneOf(f, 2, pre).relapsed, false, "session 2's lateness was not covered by that recovery")
-	f.advance(time.Second)
-	f.live(2, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, tr.failures, 0, "the other lane's catching up costs nothing")
-	expect(t, laneOf(f, 1, pre).relapsed, true, "the relapse is still session 1's")
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, tr.failures, 1, "charged when session 1 catches up")
-}
-
-// The relapse goes with the lane that had it: when its session closes, another lane that
-// is late is not charged for it.
-func TestDelay_RelapseIsForgottenWithItsLane(t *testing.T) {
-	f := relapsedPair(t)
-	tr := f.m.byID[pre]
-	f.close(1)
-	f.advance(time.Second)
-	f.live(2, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, tr.failures, 0, "nothing charged for a lane that is gone")
-}
-
-// The same for a lane whose queue is lost.
-func TestDelay_RelapseIsForgottenWithItsQueue(t *testing.T) {
-	f := relapsedPair(t)
-	tr := f.m.byID[pre]
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
-	expect(t, laneOf(f, 1, pre).relapsed, false, "the queue the relapse was seen on is gone")
-	f.advance(time.Second)
-	f.live(2, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, tr.failures, 0, "nothing charged")
-}
-
-// Evidence taken before a recovery completed cannot show that it failed to settle the
-// lane: a late delivery taken before it was asked for, handled after it completed, is
-// not a relapse.
-func TestDelay_DeliveryTakenBeforeTheRecoveryIsNoRelapse(t *testing.T) {
-	f, _ := lateLane(t)
-	tr := f.m.byID[pre]
-	f.advance(time.Second)
-	taken := f.stamp()
-	generated := f.now().Add(-lateBy)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	r := f.lastSnapshot(pre)
-	f.complete(r, 1)
-	f.m.processed(sid(1), pre, generated, generated, taken, 0) // taken before it was asked for
-	expect(t, laneOf(f, 1, pre).lateSet, true, "it is late evidence")
-	expect(t, laneOf(f, 1, pre).relapsed, false, "but no relapse")
-	f.advance(10 * time.Millisecond) // the lane is on time again
-	expect(t, tr.failures, 0, "nothing charged")
-}
-
-// A delivery taken inside the window and handled after the tick ended it is a relapse
-// all the same: it is judged by when it was taken.
-func TestDelay_DeliveryTakenInTheWindowAndHandledAfterItIsARelapse(t *testing.T) {
-	f, _ := lateLane(t)
-	tr := f.m.byID[pre]
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	f.complete(f.lastSnapshot(pre), 1)
-	f.runWithAlives(tr.settleUntil - f.m.mono() - 2*time.Second)
-	taken := f.stamp()
-	generated := f.now().Add(-lateBy)
-	f.runWithAlives(5 * time.Second)
-	expect(t, tr.settleOpen, false, "the tick ended the window")
-	f.m.processed(sid(1), pre, generated, generated, taken, 0)
-	expect(t, laneOf(f, 1, pre).relapsed, true, "a relapse")
-	f.advance(10 * time.Millisecond) // the lane is on time again
-	expect(t, tr.failures, 1, "charged")
 }
 
 // ---- where a lost queue's gap starts
@@ -1535,38 +1234,6 @@ func TestDelay_LiveMessageTakenBeforeTheCompletionWasHandledEndsInANormalState(t
 	f.advance(10 * time.Millisecond)
 	expect(t, tr.down, false, "up")
 	expect(t, f.m.hasGaps(tr) || tr.active != nil, false, "nothing is left")
-}
-
-// A late sample still queued when a waiting delay recovery's backoff ends: the recovery
-// goes out into the backlog, and covers the gap, so the late start the sample sets is
-// kept. The producer stays down when it completes, and one more recovery follows once
-// the lane is on time, after which the producer is up.
-func TestDelay_LateSampleHandledAfterTheBackoffEndedEndsInANormalState(t *testing.T) {
-	f, _ := lateLane(t)
-	tr := f.m.byID[pre]
-	tr.retryAt = f.m.mono() + 10*time.Second
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	l := laneOf(f, 1, pre)
-	expect(t, l.gap != nil && l.gap.onlyLate, true, "the gap waits for its backoff")
-	taken := f.stamp()
-	generated := f.now().Add(-lateBy)
-	quietFor(f, 15*time.Second) // the backoff ends and the recovery goes out
-	r := f.lastSnapshot(pre)
-	expect(t, f.inFlight(pre), r.requestID, "sent before the sample was handled")
-	f.m.processed(sid(1), pre, generated, generated, taken, 0)
-	expect(t, l.lateSet, true, "the late start is kept")
-	f.complete(r, 1)
-	expect(t, tr.down, true, "down: the late start is not recovered")
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	second := f.lastSnapshot(pre)
-	expect(t, second.requestID != r.requestID, true, "one more recovery once on time")
-	f.complete(second, 1)
-	expect(t, tr.down, false, "up")
-	expect(t, f.m.hasGaps(tr) || tr.active != nil || f.m.anyLateStart(tr), false, "nothing is left")
 }
 
 // ---- a replay delays the whole queue
@@ -1790,4 +1457,125 @@ func TestDelay_LateSessionAliveOfALostQueueRecordsNothing(t *testing.T) {
 			expect(t, l.hasAge, false, "no age of the new queue")
 		})
 	}
+}
+
+// ---- at most one delay recovery a minute
+
+// delayCycle is a lane that was late, on time again and recovered, then late again after
+// the replay of that recovery: it keeps a late start, and the next recovery of what the
+// lateness may have dropped is held back for a minute from the last one sent.
+func delayCycle(t *testing.T) *feed {
+	t.Helper()
+	f, _ := lateLane(t)
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	f.complete(f.lastSnapshot(pre), 1)
+	quietFor(f, lateBy+time.Second, 1)
+	f.live(1, pre, lateBy)
+	f.advance(10 * time.Millisecond)
+	expect(t, laneOf(f, 1, pre).lateSet, true, "late again")
+	return f
+}
+
+// A lane on time again within a minute of the last delay recovery asks nothing, keeps
+// where it was late from, and the producer stays down for the processing delay; it asks
+// once the minute has passed.
+func TestDelay_OnTimeAgainWithinAMinuteOfTheLastDelayRecoveryWaitsForTheMinute(t *testing.T) {
+	f := delayCycle(t)
+	tr := f.m.byID[pre]
+	l := laneOf(f, 1, pre)
+	from := l.lateFrom
+	before := len(f.snapshots(pre))
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, len(f.snapshots(pre)), before, "nothing asked inside the minute")
+	expect(t, l.lateSet && l.gap == nil, true, "the start is kept, no gap is held open")
+	expectDown(t, f, pre, true, "down")
+	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "for the processing delay")
+	until := tr.delayNotBefore
+	for f.m.mono() < until {
+		quietFor(f, time.Second, 1)
+		f.live(1, pre, time.Second)
+		if f.m.mono() < until {
+			expect(t, len(f.snapshots(pre)), before, "still nothing")
+		}
+	}
+	f.advance(time.Second)
+	expect(t, len(f.snapshots(pre)), before+1, "asked once the minute has passed")
+	expectTime(t, f.lastSnapshot(pre).after, from, "from the late start")
+}
+
+// A recovery for another reason inside the minute goes out as today, and covers the
+// late start of a lane that is on time.
+func TestDelay_RecoveryForAnotherReasonInsideTheMinuteCoversTheLateStart(t *testing.T) {
+	f := delayCycle(t)
+	tr := f.m.byID[pre]
+	from := laneOf(f, 1, pre).lateFrom
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	before := len(f.snapshots(pre))
+	f.unsubscribed(pre)
+	expect(t, len(f.snapshots(pre)), before+1, "it goes out")
+	r := f.lastSnapshot(pre)
+	expectTime(t, r.after, from, "from the late start, which it covers")
+	f.complete(r, 1)
+	expect(t, laneOf(f, 1, pre).lateSet, false, "nothing is left of the late start")
+	expect(t, tr.down, false, "up")
+	expect(t, len(f.snapshots(pre)), before+1, "no second recovery")
+}
+
+// The first delay recovery after a quiet period goes out at once.
+func TestDelay_FirstDelayRecoveryAfterAQuietPeriodGoesOutAtOnce(t *testing.T) {
+	f, _ := lateLane(t)
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.runWithAlives(90 * time.Second) // on time throughout
+	before := len(f.snapshots(pre))
+	f.live(1, pre, lateBy)
+	f.advance(10 * time.Millisecond)
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, len(f.snapshots(pre)), before+1, "asked at once")
+}
+
+// A consumer that flaps for ten minutes gets at most one delay recovery a minute, is
+// never down as "recovery failed" for it, and is down for the processing delay for as
+// long as a lane keeps a late start.
+func TestDelay_FlappingConsumerGetsOneDelayRecoveryAMinute(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	started := f.m.mono()
+	for step := range 600 {
+		f.clock.advance(time.Second)
+		if step%10 == 9 {
+			f.alive(pre)
+			f.alive(live)
+		}
+		if step%12 < 6 {
+			f.live(1, pre, lateBy)
+		} else {
+			f.live(1, pre, time.Second)
+		}
+		f.m.tick()
+		if tr.active != nil {
+			f.complete(f.lastSnapshot(pre), 1)
+		}
+		if f.m.anyLateStart(tr) {
+			expect(t, tr.down, true, "down while a lane keeps a late start")
+		}
+	}
+	n := len(f.snapshots(pre))
+	elapsed := f.m.mono() - started
+	expect(t, n >= 4, true, fmt.Sprintf("the consumer flaps and is recovered now and then: %d", n))
+	expect(t, n <= int(elapsed/time.Minute)+3, true, fmt.Sprintf("at most one a minute: %d in %s", n, elapsed))
+	for _, c := range f.statusesOf(pre) {
+		expect(t, c.cause != causeRecoveryFailed, true, "never down as failed")
+	}
+	expect(t, tr.failures, 0, "no failure count")
 }

@@ -538,17 +538,13 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   it is on time again after such a lateness it asks for a
   recovery from there, which repeats what a broker queue length limit may have
   dropped meanwhile, and the producer stays down, with the same reason, until that
-  recovery completes; the status then says it is no longer delayed. A subscription
-  that the recovery covered and a message taken after the completion, within three
-  times `WithMaxInactivity` of it, finds late again counts as one failure of that
-  recovery, when that subscription catches up, even if that is after the window (a
-  message generated after the completion is found late no sooner than
-  `WithMaxInactivity` after it); another subscription's catching up costs it nothing,
-  and one recovery is charged once: it is asked for again after the 5, 10 and 20
-  seconds of any failed recovery, then every 60 seconds with the producer down
-  (`OtherProducerStatusReason`), and the count starts over once the subscription
-  has stayed on time that long. A recovery that waits for such a backoff is not
-  sent if the subscription turns late again meanwhile: it asks once it is on time.
+  recovery completes; the status then says it is no longer delayed. A producer is asked for
+  such a recovery at most once every three times `WithMaxInactivity` (60 seconds by
+  default), whatever became of the last: a subscription that is on time again sooner
+  keeps where it was late from, the producer stays down for the processing delay, and
+  it asks when the time is up; a recovery that goes out for another reason meanwhile
+  covers it. A consumer that keeps falling behind therefore costs one recovery a minute
+  and is never reported down as a failed recovery for it.
   A subscription is on time again only on the evidence of a message taken on its
   queue after it was last found late, within `WithMaxInactivity`, with the producer's
   clock offset fresh; a lapsed offset, an older measure or a snapshot message leaves
@@ -647,7 +643,7 @@ What a client that relied on the earlier behaviour will see differently:
   the producer came back with no recovery of what the broker's queue limit may have
   dropped. Is: each subscription is judged on its own, and once it is on time again
   the producer stays down until a recovery from where it was first late completes
-  (see Processing delay above for the failure bound and the queue limit).
+  (see Processing delay above for the pace of such recoveries and the queue limit).
 - **The loss of the SDK's own alive channel alone opens no gap.** Was: it counted
   as a loss for every producer, with a recovery. Is: a connection drop still loses
   every subscription's channel, and that is what recovers.

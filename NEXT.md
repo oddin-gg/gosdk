@@ -1128,19 +1128,17 @@ is achieved structurally instead:
   compares, and what `loseLane` takes into the gap (reset, lost channel, lost
   connection), which then clears `lateFrom`. A producer disabled keeps `lateFrom`; the
   tick skips it, and the gap opens once it is enabled and judged on time. The net is not
-  held back by a late lane: there is no gap to hold it. A completion of a recovery that
-  covered a lane's `fromLate` gap keeps the failures in a row, numbers itself
-  (`track.settleSeq`), marks the lanes it covered (`lane.settledBy`) and sets the window
-  `[settleFrom, settleUntil)`, `settleUntil` three times `MaxInactivity` ahead (a message
-  generated after the completion is found late no sooner than `MaxInactivity` after it).
-  A covered lane that a delivery taken inside the window finds late, whenever the actor
-  handles it, has relapsed (`lane.relapsed`); the window's bounds are kept after the tick
-  ends it for that. The lane's catching up (`lateAgain`) charges one failure for it
-  (`escalate`: the 5, 10, 20 s backoff, then 60 s with `causeRecoveryFailed`) and moves
-  `settleSeq` on, so one completion is charged once; another lane's catching up charges
-  nothing, and a lane's relapse goes with its queue (`loseLane`) or its session. The tick
-  forgets the failures when the window ends with no gap open and no lane relapsed. Any
-  other completion resets them and ends the window (`rearm`). A gap that only a lane's lateness opened (`gap.onlyLate`) and
+  held back by a late lane: there is no gap to hold it. At most one recovery of what a
+  lane's lateness may have dropped is asked for each `delayRecoveryEvery` x `MaxInactivity`
+  (60 s by default) per producer, whatever becomes of it: `request` sets
+  `track.delayNotBefore` when the recovery it sends covers a `fromLate` gap, and
+  `checkDelay` opens a lane's gap (`lateAgain`) only from that time. Until then the lane
+  keeps its late start (no gap is held open, so the net is not held back), the producer
+  stays down for the processing delay (`held`), and a lane seen late again just keeps the
+  start. A recovery that goes out for another reason inside the minute opens the gap of a
+  lane that is on time on evidence first (`request`), and covers it. No failure count and
+  no backoff come from lateness; a delay recovery that fails (refusal, no
+  snapshot_complete) is any failed recovery. A gap that only a lane's lateness opened (`gap.onlyLate`) and
   nothing has asked for goes back into the late start whenever the lane is seen late
   (`seenLate`: a sample of age over the limit, or `lane.late` at the tick, whether or not
   the sample may set a new start), so a request that waited for its backoff or for the
