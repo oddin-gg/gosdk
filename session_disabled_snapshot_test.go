@@ -182,11 +182,13 @@ func (c *callLog) all() []string {
 	return slices.Clone(c.calls)
 }
 
-func (c *callLog) OnFeedChannelLost(uuid.UUID)                          { c.add("channel lost") }
-func (c *callLog) OnFeedChannelRestored(uuid.UUID)                      { c.add("channel restored") }
+func (c *callLog) OnFeedChannelLost(uuid.UUID, uint64)                  { c.add("channel lost") }
+func (c *callLog) OnFeedChannelRestored(uuid.UUID, uint64)              { c.add("channel restored") }
 func (c *callLog) OnFeedSessionGone(uuid.UUID)                          { c.add("session gone") }
 func (c *callLog) RegisterSessionResetter(uuid.UUID, recovery.Resetter) { c.add("resetter") }
-func (c *callLog) OnFeedChannelResetDone(uuid.UUID, uint64, bool)       { c.add("reset done") }
+func (c *callLog) OnFeedChannelResetDone(uuid.UUID, uint64, bool, uint64, uint64) {
+	c.add("reset done")
+}
 func (c *callLog) OnClientSessionOpened(uuid.UUID, types.MessageInterest, recovery.Stamp) {
 	c.add("session opened")
 }
@@ -194,10 +196,10 @@ func (c *callLog) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {
 	c.add("processing started")
 }
 func (c *callLog) OnMessageProcessingEnded(uuid.UUID, int, time.Time) { c.add("processing ended") }
-func (c *callLog) OnMessageProcessed(uuid.UUID, int, time.Time, recovery.Stamp, int) {
+func (c *callLog) OnMessageProcessed(uuid.UUID, int, time.Time, recovery.Stamp, uint64, int) {
 	c.add("processed")
 }
-func (c *callLog) OnSessionAlive(uuid.UUID, int, time.Time, recovery.Stamp, bool, bool) {
+func (c *callLog) OnSessionAlive(uuid.UUID, int, time.Time, recovery.Stamp, uint64, bool, bool) {
 	c.add("session alive")
 }
 func (c *callLog) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
@@ -207,7 +209,7 @@ func (c *callLog) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) erro
 	c.add("discarded")
 	return nil
 }
-func (c *callLog) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (c *callLog) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	c.add("snapshot complete")
 	return nil
 }

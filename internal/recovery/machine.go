@@ -577,8 +577,11 @@ func (m *machine) connectionDown() {
 	}
 	for _, s := range m.sessions {
 		s.pending = nil
+		// every queue the session has bound is gone: the newest one the machine knows
+		// is the last of them
+		s.deadGen = max(s.deadGen, s.gen)
 		for _, l := range s.lanes {
-			m.loseLane(l, causeConnectionLost)
+			m.loseLane(l, causeConnectionLost, s.gen)
 		}
 	}
 	m.giveUpEvents(nil)
@@ -609,13 +612,18 @@ func (m *machine) connectionUp() {
 //
 // Only a session's own channel is a fact: the SDK's internal alive channel is
 // no session, and losing it alone opens no gap.
-func (m *machine) channelLost(id uuid.UUID) {
+//
+// gen is the generation of the queue that was lost: a delivery of it or of an
+// earlier one is of a queue that is gone, whenever it is handled; one of a later
+// generation is of the replacement, also when it is handled before channelReopened.
+func (m *machine) channelLost(id uuid.UUID, gen uint64) {
 	s := m.session(id)
 	if s == nil {
 		return
 	}
 	s.pending = nil
 	s.lost = true
+	s.deadGen = max(s.deadGen, gen)
 	// another session's reset that waits for a recovery of a producer this one
 	// receives goes with it, whether or not this session had seen that recovery's
 	// snapshot_complete: its queue is gone, and its follow-up cannot be asked for
@@ -626,23 +634,24 @@ func (m *machine) channelLost(id uuid.UUID) {
 			m.log.Warnf("The safety net did not reset session %s: the channel of session %s, which receives a producer it asked for, was lost", o.id, s.id)
 		}
 	}
-	m.queueLost(s, causeChannelLost, m.mono())
+	m.queueLost(s, causeChannelLost, m.mono(), gen)
 }
 
 // channelReopened says a new channel replaced the one lost: its queue is bound,
-// and what the session misses is asked for now, or at the next alives.
-func (m *machine) channelReopened(id uuid.UUID) {
+// and what the session misses is asked for now, or at the next alives. gen is the
+// generation of the queue bound, which the session's first bind reports too.
+func (m *machine) channelReopened(id uuid.UUID, gen uint64) {
 	s := m.session(id)
-	if s == nil || !s.lost {
+	if s == nil {
+		return
+	}
+	s.gen = max(s.gen, gen)
+	if !s.lost {
 		return
 	}
 	s.lost = false
 	mono := m.mono()
 	for _, l := range s.lanes {
-		// the new queue is bound: what a straggler of the old one was handled with says
-		// nothing of it
-		l.taken, l.hasAge = false, false
-		l.queueSince = mono
 		m.maybeRequest(m.byID[l.producer], mono)
 	}
 	m.releaseDeferred()
@@ -668,12 +677,16 @@ func (m *machine) channelReopened(id uuid.UUID) {
 // one the transport could not make (replaced is false, nothing was dropped) leaves
 // the cap alone, and the backoff as long as after the last reset made, but the
 // snapshot_completes ignored meanwhile are gone, and recovered by asking again.
-func (m *machine) resetDone(id uuid.UUID, number uint64, replaced bool) {
+//
+// ended is the generation of the queue the reset closed and gen that of the queue
+// bound now; when nothing was replaced they are the same generation and no queue is gone.
+func (m *machine) resetDone(id uuid.UUID, number uint64, replaced bool, ended, gen uint64) {
 	s := m.session(id)
 	if s == nil || s.underway == 0 || s.underway != number {
 		return
 	}
 	s.underway = 0
+	s.gen = max(s.gen, gen)
 	mono := m.mono()
 	m.pruneResets(s, mono)
 	if replaced {
@@ -684,7 +697,8 @@ func (m *machine) resetDone(id uuid.UUID, number uint64, replaced bool) {
 			s.lagging = false
 			m.log.Infof("Session %s caught up", id)
 		}
-		m.loseQueue(s, causeSafetyNetReset)
+		s.deadGen = max(s.deadGen, ended)
+		m.loseQueue(s, causeSafetyNetReset, ended)
 		// every recovery still in flight for a producer the session receives was asked
 		// before the reset, and cannot cover the gap the reset opened, whether the
 		// session awaited it or saw its snapshot_complete already: it is given up,
@@ -710,8 +724,10 @@ func (m *machine) pruneResets(s *session, mono time.Duration) {
 }
 
 // loseLane opens the lane's gap from its checkpoint, and remembers where the loss
-// began: a start the client sets later replaces the seed, never this.
-func (m *machine) loseLane(l *lane, cause statusCause) {
+// began: a start the client sets later replaces the seed, never this. gen is the
+// generation of the queue that ended: what the lane took of a later one, handled before
+// the end was, is evidence of the queue that took its place, and stays.
+func (m *machine) loseLane(l *lane, cause statusCause, gen uint64) {
 	l.above = false
 	// the queue that held the backlog of a late lane is gone, and the gap starts
 	// where that backlog may have lost messages; what the new queue holds says
@@ -719,11 +735,13 @@ func (m *machine) loseLane(l *lane, cause statusCause) {
 	start := l.start()
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.lose(start)
+	if l.evGen > gen {
+		return
+	}
 	l.lateSet, l.lateFrom = false, time.Time{}
 	// what the lane took, and how old, was of the queue that is gone: the new one has
 	// none yet, and a lane that has taken nothing counts as on time
 	l.taken, l.hasAge = false, false
-	l.queueSince = m.mono()
 }
 
 // lose says the lane misses what came after from whatever the client's start: its gap
@@ -739,15 +757,16 @@ func (l *lane) lose(from time.Time) {
 // queueLost says the session's queue lost what it held: it misses everything
 // after its checkpoints, and a recovery that waited for its snapshot_complete
 // will not see it.
-func (m *machine) queueLost(s *session, cause statusCause, mono time.Duration) {
-	m.loseQueue(s, cause)
+func (m *machine) queueLost(s *session, cause statusCause, mono time.Duration, gen uint64) {
+	m.loseQueue(s, cause, gen)
 	m.notSeen(s, mono)
 }
 
-// loseQueue opens the session's lanes' gaps and takes its producers down, for cause.
-func (m *machine) loseQueue(s *session, cause statusCause) {
+// loseQueue opens the session's lanes' gaps and takes its producers down, for cause;
+// gen is the generation of the queue that ended.
+func (m *machine) loseQueue(s *session, cause statusCause, gen uint64) {
 	for _, l := range s.lanes {
-		m.loseLane(l, cause)
+		m.loseLane(l, cause, gen)
 		if cause == causeSafetyNetReset {
 			l.gap.afterReset = true
 		}
@@ -861,14 +880,15 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 // producer's now at receipt when the message is stamped ahead of it. taken is
 // when the session began processing it. requestID is the recovery's request id a
 // snapshot message carries, 0 for a live one.
-func (m *machine) processed(id uuid.UUID, producerID int, generatedAt, markAt time.Time, taken Stamp, requestID int) {
+func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedAt, markAt time.Time, taken Stamp, requestID int) {
 	s, t, l := m.laneOf(id, producerID)
 	if l == nil {
 		return
 	}
-	current := m.current(s, l, taken.mono)
+	current := m.current(s, gen)
 	if current {
 		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
+		l.evGen = max(l.evGen, gen)
 	}
 	if !validStamp(generatedAt) {
 		// not a time: as the sample it would read as an age from the epoch. A
@@ -903,7 +923,7 @@ func (m *machine) processed(id uuid.UUID, producerID int, generatedAt, markAt ti
 // would skip it. The alive is heard all the same, for liveness and for the age of
 // the session, but it moves no checkpoint; the next alive, or the message when it
 // settles, does.
-func (m *machine) sessionAlive(id uuid.UUID, producerID int, generatedAt, markAt time.Time, taken Stamp, subscribed, held bool) {
+func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generatedAt, markAt time.Time, taken Stamp, subscribed, held bool) {
 	if !validStamp(generatedAt) {
 		return
 	}
@@ -911,9 +931,10 @@ func (m *machine) sessionAlive(id uuid.UUID, producerID int, generatedAt, markAt
 	if l == nil {
 		return
 	}
-	current := m.current(s, l, taken.mono)
+	current := m.current(s, gen)
 	if current {
 		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
+		l.evGen = max(l.evGen, gen)
 	}
 	m.heard(t, id, generatedAt, 0)
 	if current {
@@ -1138,8 +1159,11 @@ func (m *machine) gapCause(t *track) statusCause {
 }
 
 // snapshotComplete says a session has seen a snapshot_complete; an id the
-// machine has not in flight is counted, and ignored.
-func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int) {
+// machine has not in flight is counted, and ignored. taken is when the session took
+// the marker: the replay it ends is over from then, not from when the machine
+// handles the fact, so a live message taken after the marker and handled after it
+// is behind no replay.
+func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, taken Stamp) {
 	t := m.known(producerID)
 	s := m.session(id)
 	if t == nil || (s != nil && s.underway != 0) {
@@ -1151,7 +1175,7 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int) {
 		if a.awaited[id] {
 			a.seen[id] = true
 			if s != nil {
-				s.replay.finish(requestID, m.mono())
+				s.replay.finish(requestID, taken.mono)
 			}
 			if s != nil && s.pending != nil && s.pending.asked[producerID] == a {
 				// the session has what the recovery sent: a reset now would drop it; no
@@ -1179,7 +1203,7 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int) {
 			first := !e.seen[id]
 			e.seen[id] = true
 			if s != nil {
-				s.replay.finish(requestID, m.mono())
+				s.replay.finish(requestID, taken.mono)
 			}
 			// a snapshot_complete says the API took the request, whatever it answers later
 			e.accepted = true
@@ -2659,7 +2683,7 @@ func (m *machine) reset(s *session, p *pendingReset) {
 		// so a recovery asked before the reset (one of a producer the net did not ask
 		// for, say) does not cover it and cannot bring the producer up while the
 		// queue is replaced
-		m.loseLane(l, causeSafetyNetReset)
+		m.loseLane(l, causeSafetyNetReset, s.gen)
 		l.gap.afterReset = true
 	}
 	m.log.Warnf("The safety net resets session %s, %s behind producer %d", s.id, p.age, p.producerID)
@@ -3130,6 +3154,10 @@ type session struct {
 	// lost says its channel was lost, or has not been bound yet, and no queue
 	// is bound.
 	lost bool
+	// gen is the newest generation of a queue the machine was told is bound, 0 for
+	// none; deadGen the newest it was told is gone. A delivery is evidence of the
+	// current queue by its generation against them (see current).
+	gen, deadGen uint64
 	// processing says a message of the client is in processing in the session,
 	// since processingSince on the monotonic clock.
 	processing      bool
@@ -3216,9 +3244,9 @@ type lane struct {
 	// sample taken after it is the evidence that it is on time again, one measured
 	// before it is not.
 	lateAt time.Duration
-	// queueSince is when the lane's current queue began, on the monotonic clock: a
-	// delivery taken before it is of a queue that is gone and says nothing of this one.
-	queueSince time.Duration
+	// evGen is the newest generation of a queue the lane took a delivery from as
+	// evidence: what a queue that ends later than that says nothing of it.
+	evGen uint64
 	// jumpFrom is the checkpoint the completion of the lane's last recovery moved, and
 	// jumpAt when it did, on the monotonic clock, zero for never: a delivery taken before
 	// it and handled after started from the checkpoint it had before.
@@ -3452,10 +3480,19 @@ type deferredEvent struct {
 	deferredAt time.Duration
 }
 
-// current reports whether a delivery taken at taken is of the lane's current queue: not
-// while the session's channel is lost or its queue is being replaced, and not one taken
-// before the queue began. What a queue that is gone had in flight is handled all the
-// same, for the checkpoint, but says nothing of the queue that took its place.
-func (m *machine) current(s *session, l *lane, taken time.Duration) bool {
-	return !s.lost && s.underway == 0 && taken >= l.queueSince
+// current reports whether a delivery of the generation gen is evidence of the session's
+// current queue: it is of a queue not known to be gone, and while a reset is under way
+// of one later than the newest the machine has been told bound, the replacement, since
+// the one it knows is the queue being replaced. What a queue that is gone had in
+// flight is handled all the same, for the checkpoint and for the recovery it hears,
+// but says nothing of the queue that took its place; the generation says which queue it
+// is of, in whatever order the facts are handled.
+func (m *machine) current(s *session, gen uint64) bool {
+	return gen > s.deadGen && (s.underway == 0 || gen > s.gen)
+}
+
+// bound reports whether the session has a queue bound now: the channel is not lost and
+// no reset is replacing it.
+func (m *machine) bound(s *session) bool {
+	return !s.lost && s.underway == 0
 }

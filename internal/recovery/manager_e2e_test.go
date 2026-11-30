@@ -103,7 +103,7 @@ func TestManager_ChannelLostAndReopenedRecoversFromTheCheckpoint(t *testing.T) {
 	r.processed(s1, liveID) // session 1 is ahead of it
 
 	r.sync() // what the sessions finished is taken before the loss
-	r.mgr.OnFeedChannelLost(s2)
+	r.mgr.OnFeedChannelLost(s2, 1)
 	eventually(t, "the producer down for the lost channel", func() bool {
 		s, ok := r.status(liveID)
 		return ok && s.IsDown() && s.ProducerStatusReason() == types.ConnectionDownProducerStatusReason
@@ -120,7 +120,7 @@ func TestManager_ChannelLostAndReopenedRecoversFromTheCheckpoint(t *testing.T) {
 		t.Fatalf("recoveries asked for while the channel awaits its queue: %d, want the first only", got)
 	}
 
-	r.mgr.OnFeedChannelRestored(s2)
+	r.mgr.OnFeedChannelRestored(s2, 2)
 	r.alive(liveID)
 	second := r.waitSnapshots(2)[1]
 	if second.requestID == first.requestID {
@@ -240,7 +240,7 @@ func TestManager_EventRecoveryFailsOnTheLossOfAQueueOnly(t *testing.T) {
 		t.Fatalf("an alive-interval down ended the event recovery: %v", h.Snapshot())
 	}
 
-	r.mgr.OnFeedChannelLost(s1)
+	r.mgr.OnFeedChannelLost(s1, 1)
 	select {
 	case <-h.Done():
 	case <-time.After(5 * time.Second):
@@ -299,7 +299,7 @@ func TestManager_EventRecoveryAskedForWhileASessionAwaitsItsQueueWaitsForIt(t *t
 	if h.IsTerminal() {
 		t.Fatalf("the handle ended while it waits: %v", h.Snapshot())
 	}
-	r.mgr.OnFeedChannelRestored(s2)
+	r.mgr.OnFeedChannelRestored(s2, 2)
 	eventually(t, "the request once the queue is bound", func() bool { return r.hits.eventRecover.Load() == 1 })
 	if got := r.hits.all()[len(r.hits.all())-1].requestID; got != h.RequestID() {
 		t.Fatalf("sent under id %d, the caller has %d", got, h.RequestID())
@@ -412,8 +412,8 @@ func TestManager_RecoveryStartSetAfterTheFeedOpenedRewindsTheNextRecovery(t *tes
 	}
 
 	r.sync()
-	r.mgr.OnFeedChannelLost(s1)
-	r.mgr.OnFeedChannelRestored(s1)
+	r.mgr.OnFeedChannelLost(s1, 1)
+	r.mgr.OnFeedChannelRestored(s1, 2)
 	r.alive(liveID)
 	second := r.waitSnapshots(2)[1]
 	if second.afterMillis != rewound.UnixMilli() {
@@ -577,7 +577,7 @@ func TestManager_SessionAliveAndProcessedMessagesMoveTheResumePoint(t *testing.T
 	r.clock.advance(10 * time.Second)
 	r.alive(liveID)
 	now := r.clock.Now()
-	r.mgr.OnSessionAlive(s1, liveID, now.Wall(), now, true, false)
+	r.mgr.OnSessionAlive(s1, liveID, now.Wall(), now, 1, true, false)
 	r.processed(s2, liveID)
 	r.sync()
 	if got := r.timestampForRecovery(liveID); !got.Equal(now.Wall()) {
@@ -588,7 +588,7 @@ func TestManager_SessionAliveAndProcessedMessagesMoveTheResumePoint(t *testing.T
 	r.clock.advance(10 * time.Second)
 	later := r.clock.Now()
 	r.alive(liveID)
-	r.mgr.OnSessionAlive(s1, liveID, later.Wall(), later, true, false)
+	r.mgr.OnSessionAlive(s1, liveID, later.Wall(), later, 1, true, false)
 	r.sync()
 	if got := r.timestampForRecovery(liveID); !got.Equal(now.Wall()) {
 		t.Fatalf("resume point = %v, want session 2's older checkpoint %v", got, now.Wall())
@@ -611,8 +611,8 @@ func TestManager_LossOfTheSDKsOwnAliveChannelOpensNoGap(t *testing.T) {
 	// the alive-only session is never registered; its channel's loss and rebind are no facts of a session
 	aliveOnly := uuid.New()
 	r.mgr.OnClientSessionOpened(aliveOnly, types.SystemAliveOnly, r.clock.Now())
-	r.mgr.OnFeedChannelLost(aliveOnly)
-	r.mgr.OnFeedChannelRestored(aliveOnly)
+	r.mgr.OnFeedChannelLost(aliveOnly, 1)
+	r.mgr.OnFeedChannelRestored(aliveOnly, 2)
 	r.mgr.OnFeedSessionGone(aliveOnly)
 	r.alive(liveID)
 	r.sync()
@@ -629,11 +629,11 @@ func TestManager_FeedCallbacksBeforeOpenAreNoOps(t *testing.T) {
 	s1 := uuid.New()
 	now := r.clock.Now()
 	r.mgr.OnClientSessionOpened(s1, types.AllMessageInterest, now)
-	r.mgr.OnFeedChannelLost(s1)
-	r.mgr.OnFeedChannelRestored(s1)
+	r.mgr.OnFeedChannelLost(s1, 1)
+	r.mgr.OnFeedChannelRestored(s1, 2)
 	r.mgr.OnFeedSessionGone(s1)
-	r.mgr.OnMessageProcessed(s1, liveID, now.Wall(), now, 0)
-	r.mgr.OnSessionAlive(s1, liveID, now.Wall(), now, true, false)
+	r.mgr.OnMessageProcessed(s1, liveID, now.Wall(), now, 1, 0)
+	r.mgr.OnSessionAlive(s1, liveID, now.Wall(), now, 1, true, false)
 	r.mgr.OnAliveReceived(liveID, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, true, r.enableEpoch(liveID))
 	if _, ok := r.mgr.ProducerStatus(liveID); ok {
 		t.Fatal("a status exists before Open")
@@ -711,7 +711,7 @@ func TestManager_EventRecoveryThatEndsHasItsRequestCancelled(t *testing.T) {
 		t.Fatal("the request never reached the server")
 	}
 	r.sync()
-	r.mgr.OnFeedChannelLost(s1) // the queue the recovery waits for is gone: it ends
+	r.mgr.OnFeedChannelLost(s1, 1) // the queue the recovery waits for is gone: it ends
 	select {
 	case <-h.Done():
 	case <-time.After(5 * time.Second):

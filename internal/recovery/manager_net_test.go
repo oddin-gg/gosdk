@@ -41,7 +41,7 @@ func TestManager_StaleSessionIsResetOnceItsRecoveryIsAcceptedAndRecoveredAgain(t
 			r.alive(mixedID)
 		}
 		now := r.clock.Now()
-		r.mgr.OnMessageProcessed(s1, liveID, now.Wall().Add(-3*time.Minute), now, 0)
+		r.mgr.OnMessageProcessed(s1, liveID, now.Wall().Add(-3*time.Minute), now, 1, 0)
 		r.tick()
 		r.sync()
 	}
@@ -74,7 +74,7 @@ func TestManager_StaleSessionIsResetOnceItsRecoveryIsAcceptedAndRecoveredAgain(t
 	}
 
 	// the channel is replaced: the same recovery is asked for again
-	r.mgr.OnFeedChannelResetDone(s1, numbers[0], true)
+	r.mgr.OnFeedChannelResetDone(s1, numbers[0], true, 1, 2)
 	third := lastOf(r.waitSnapshots(6), "live")
 	if third.requestID == second.requestID {
 		t.Fatal("the recovery was asked for again under the same request id")

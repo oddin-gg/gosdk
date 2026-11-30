@@ -107,7 +107,7 @@ func TestNet_ProducerEnabledWhileTheResetIsUnderWayIsAskedForOnceItIsDone(t *tes
 	// the session's live checkpoint moves while the reset is under way: the follow-up
 	// starts where it was when the reset was made, the gap the reset opened for the lane
 	later := f.now().Add(time.Hour)
-	f.m.sessionAlive(sid(1), live, later, later, f.stamp(), true, false)
+	f.m.sessionAlive(sid(1), f.gen(1), live, later, later, f.stamp(), true, false)
 
 	f.resetDone()
 	expect(t, f.calls(), underway+2, "requests in the step that ends the reset")
@@ -204,7 +204,7 @@ func TestNet_ProducerWaitingForAnAliveAfterTheGiveUpHoldsTheNetBack(t *testing.T
 	before := f.calls()
 	sample := func() {
 		at := f.now().Add(-oldAge)
-		f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
 	}
 	// the window of two seconds has long elapsed
 	for range 8 {
@@ -245,7 +245,7 @@ func TestNet_LostConnectionLeavesTheNetsBackoffAsItWas(t *testing.T) {
 	f.stale(1, oldAge, 3*time.Minute, f.untilAsked(again))
 	expect(t, s.pending != nil, true, "a reset waiting for the API")
 	afterRefusal := s.nextResetAt
-	f.m.connectionDown()
+	f.connectionDown()
 	expect(t, s.pending == nil, true, "a reset pending after the loss")
 	expect(t, s.nextResetAt, afterRefusal, "the net's backoff after the loss")
 }
@@ -261,7 +261,7 @@ func TestNet_AnotherSessionsChannelLostBeforeTheLastAcceptanceCancelsTheResetWit
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
 	f.accept(preReq)
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	s := f.m.session(sid(1))
 	expect(t, s.pending == nil, true, "a reset pending")
 	expect(t, s.nextResetAt, time.Duration(0), "the net's backoff")
@@ -288,7 +288,7 @@ func TestNet_StaleSampleAtTheRetryDeadlineOfAnOpenGapStartsNoReset(t *testing.T)
 	expect(t, f.m.hasGaps(f.m.byID[pre]), true, "a gap of the prematch producer open")
 	sample := func() {
 		at := f.now().Add(-oldAge)
-		f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
 	}
 	before := f.calls()
 	// the backoff is five seconds: the window of two has passed by the fourth
@@ -333,7 +333,7 @@ func TestNet_BacklogBeyondTheWindowOfAnotherProducerThanTheSampledOneMakesTheSes
 	f := upNetWithWindow(t, 60)
 	f.runFor(70 * time.Minute)
 	at := f.now()
-	f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
+	f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
 	before := f.calls()
 	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
 	expect(t, f.calls(), before, "requests")
@@ -378,7 +378,7 @@ func TestNet_ProducerWithAGapHoldsTheNetBackAndItsOrdinaryRetryGoesFirst(t *test
 	before := f.calls()
 	sample := func() {
 		at := f.now().Add(-oldAge)
-		f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
 	}
 	for range 4 {
 		f.clock.advance(time.Second)
@@ -411,7 +411,7 @@ func (n *netFeed) staleOf(session, producer int, age time.Duration, limit time.D
 			n.aliveBoth()
 		}
 		at := n.now().Add(-age)
-		n.m.processed(sid(session), producer, at, at, n.stamp(), 0)
+		n.m.processed(sid(session), n.gen(session), producer, at, at, n.stamp(), 0)
 		n.m.tick()
 		if until() {
 			return second
@@ -457,7 +457,7 @@ func TestNet_SessionAlivesAloneStartTheNetAfterTheFullWindowAndNotAtTheLimit(t *
 				f.aliveBoth()
 			}
 			at := f.now().Add(-age)
-			f.m.sessionAlive(sid(1), pre, at, at, f.stamp(), true, held)
+			f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, f.stamp(), true, held)
 			f.m.tick()
 			if until() {
 				return second
@@ -604,7 +604,7 @@ func TestNet_SiblingChannelLostAfterItSawTheSnapshotCompleteCancelsTheResetWitho
 	liveReq := f.lastSnapshot(live)
 	f.snapshotComplete(2, live, liveReq.requestID)
 	expect(t, f.m.session(sid(1)).pending != nil, true, "a reset waiting for the API")
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	expect(t, f.inFlight(live), liveReq.requestID, "the live recovery: its session had seen it, it stays")
 	s := f.m.session(sid(1))
 	expect(t, s.pending == nil, true, "a reset pending")
@@ -711,7 +711,7 @@ func TestNet_CheckpointOfTheOtherProducerLeavesTheWindowBeforeTheLastAcceptanceC
 	f.accept(preReq)
 	f.clock.advance(10 * time.Minute)
 	f.aliveBoth()
-	f.m.processed(sid(1), pre, f.now(), f.now(), f.stamp(), 0) // the sampled producer's checkpoint is current
+	f.m.processed(sid(1), f.gen(1), pre, f.now(), f.now(), f.stamp(), 0) // the sampled producer's checkpoint is current
 	f.accept(liveReq)
 	expect(t, len(f.out.resets), 0, "resets")
 	expect(t, f.logCount("reaches back past the producer's recovery window of 60 minutes"), 1, "warnings of the window")
@@ -739,7 +739,7 @@ func TestNet_ProducerEnabledWhileTheLastAcceptanceIsCheckedIsOneEnabledDuringThe
 	f.runFor(70 * time.Minute)
 	// the session is up to date with prematch; its backlog of live reaches past the window
 	at := f.now()
-	f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
+	f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	expect(t, f.calls(), before+1, "requests: prematch only")
@@ -984,7 +984,7 @@ func TestNet_TimestampFarInTheFutureHasNoAgeAndStartsNothing(t *testing.T) {
 			f.aliveBoth()
 		}
 		future := f.now().AddDate(1000, 0, 0)
-		f.m.processed(sid(1), pre, future, f.start, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, future, f.start, f.stamp(), 0)
 		f.m.tick()
 	}
 	expect(t, f.calls(), before, "requests")
@@ -1289,7 +1289,7 @@ func TestNet_ChannelLostOfASessionSharingNoProducerLeavesTheResetPending(t *test
 	before := f.calls()
 	f.staleOf(1, live, oldAge, 5*time.Minute, f.untilAsked(before))
 	expect(t, f.m.session(sid(1)).pending != nil, true, "a reset waiting for the API")
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	expect(t, f.m.session(sid(1)).pending != nil, true, "a reset pending after the other session's loss")
 	f.accept(f.lastSnapshot(live))
 	expectSessions(t, f.resetSessions(), []int{1}, "resets")
@@ -1361,9 +1361,9 @@ func TestNet_StaleSampleSettledAfterANewerOnTimeOneDoesNotStartTheWindow(t *test
 		f.aliveBoth()
 	}
 	at := f.now()
-	f.m.processed(sid(1), pre, at, at, f.stamp(), 0) // on time, taken now
+	f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0) // on time, taken now
 	stale := takenEarly.wall.Add(-oldAge)
-	f.m.processed(sid(1), pre, stale, stale, takenEarly, 0) // taken 70 s before, settled now
+	f.m.processed(sid(1), f.gen(1), pre, stale, stale, takenEarly, 0) // taken 70 s before, settled now
 	before := f.calls()
 	// the first stale sample taken after the on-time one: not yet a window since
 	if f.stale(1, oldAge, 5*time.Second, f.untilAsked(before)) >= 0 {

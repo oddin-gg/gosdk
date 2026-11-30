@@ -37,8 +37,8 @@ func (r *sessionHookRecorder) OnClientSessionOpened(s uuid.UUID, mi types.Messag
 	r.events = append(r.events, sessionHookEvent{kind: "opened", session: s, interest: mi, at: at})
 }
 
-func (r *sessionHookRecorder) RegisterSessionResetter(uuid.UUID, recovery.Resetter) {}
-func (r *sessionHookRecorder) OnFeedChannelResetDone(uuid.UUID, uint64, bool)       {}
+func (r *sessionHookRecorder) RegisterSessionResetter(uuid.UUID, recovery.Resetter)           {}
+func (r *sessionHookRecorder) OnFeedChannelResetDone(uuid.UUID, uint64, bool, uint64, uint64) {}
 func (r *sessionHookRecorder) OnFeedSessionGone(s uuid.UUID) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -51,13 +51,13 @@ func (r *sessionHookRecorder) snapshot() []sessionHookEvent {
 	return append([]sessionHookEvent(nil), r.events...)
 }
 
-func (*sessionHookRecorder) OnFeedChannelLost(uuid.UUID)                               {}
-func (*sessionHookRecorder) OnFeedChannelRestored(uuid.UUID)                           {}
+func (*sessionHookRecorder) OnFeedChannelLost(uuid.UUID, uint64)                       {}
+func (*sessionHookRecorder) OnFeedChannelRestored(uuid.UUID, uint64)                   {}
 func (*sessionHookRecorder) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {}
 func (*sessionHookRecorder) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (*sessionHookRecorder) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
-func (*sessionHookRecorder) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (*sessionHookRecorder) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }
 

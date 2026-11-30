@@ -31,27 +31,27 @@ func (d DummyManager) OnRecoveryDiscarded(ctx context.Context, session uuid.UUID
 }
 
 // OnSnapshotCompleteReceived ...
-func (d DummyManager) OnSnapshotCompleteReceived(ctx context.Context, session uuid.UUID, producerID int, requestID int) error {
+func (d DummyManager) OnSnapshotCompleteReceived(ctx context.Context, session uuid.UUID, producerID int, requestID int, taken Stamp) error {
 	return nil
 }
 
 // OnMessageProcessed ...
-func (d DummyManager) OnMessageProcessed(uuid.UUID, int, time.Time, Stamp, int) {}
+func (d DummyManager) OnMessageProcessed(uuid.UUID, int, time.Time, Stamp, uint64, int) {}
 
 // OnSessionAlive ...
-func (d DummyManager) OnSessionAlive(uuid.UUID, int, time.Time, Stamp, bool, bool) {
+func (d DummyManager) OnSessionAlive(uuid.UUID, int, time.Time, Stamp, uint64, bool, bool) {
 }
 
 // OnFeedChannelLost ...
-func (d DummyManager) OnFeedChannelLost(uuid.UUID) {}
+func (d DummyManager) OnFeedChannelLost(uuid.UUID, uint64) {}
 
-func (d DummyManager) OnFeedChannelRestored(uuid.UUID) {}
+func (d DummyManager) OnFeedChannelRestored(uuid.UUID, uint64) {}
 
 // RegisterSessionResetter ...
 func (d DummyManager) RegisterSessionResetter(uuid.UUID, Resetter) {}
 
 // OnFeedChannelResetDone ...
-func (d DummyManager) OnFeedChannelResetDone(uuid.UUID, uint64, bool) {}
+func (d DummyManager) OnFeedChannelResetDone(uuid.UUID, uint64, bool, uint64, uint64) {}
 
 func (d DummyManager) OnFeedSessionGone(uuid.UUID) {}
 

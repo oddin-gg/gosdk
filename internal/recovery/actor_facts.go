@@ -52,6 +52,9 @@ type factSnapshotComplete struct {
 	session   uuid.UUID
 	producer  int
 	requestID int
+	// taken is when the session took the marker: its replay ended then, whenever
+	// the actor handles the fact.
+	taken Stamp
 }
 
 // factDiscarded is a session dropping, for a producer the client has disabled, a message of
@@ -62,11 +65,20 @@ type factDiscarded struct {
 	requestID int
 }
 
-// factChannelLost is a session's channel lost, and the queue it held with it.
-type factChannelLost struct{ session uuid.UUID }
+// factChannelLost is a session's channel lost, and the queue it held with it. gen
+// is the generation of that queue: the consumer's own count of the channels it
+// bound, which each delivery carries.
+type factChannelLost struct {
+	session uuid.UUID
+	gen     uint64
+}
 
-// factChannelReopened is a session's queue bound: after its first open, and after a loss.
-type factChannelReopened struct{ session uuid.UUID }
+// factChannelReopened is a session's queue bound: after its first open, and after a
+// loss. gen is the generation of the queue bound.
+type factChannelReopened struct {
+	session uuid.UUID
+	gen     uint64
+}
 
 // factResetDone is the end of a reset of a session's channel: replaced says the
 // channel was closed and a new one is bound, and not when there was no channel to
@@ -75,6 +87,9 @@ type factResetDone struct {
 	session  uuid.UUID
 	number   uint64
 	replaced bool
+	// ended is the generation of the queue the reset closed and gen that of the
+	// queue bound now: one more when replaced, the same when it was not.
+	ended, gen uint64
 }
 
 // factAnswered is a REST worker's answer to a request: err is nil when the API
@@ -119,7 +134,9 @@ type factProcessed struct {
 	producer    int
 	generatedAt time.Time
 	taken       Stamp
-	requestID   int
+	// gen is the generation of the queue the message was taken from.
+	gen       uint64
+	requestID int
 }
 
 // factSessionAlive is an alive a session of the client finished.
@@ -128,7 +145,9 @@ type factSessionAlive struct {
 	producer    int
 	generatedAt time.Time
 	taken       Stamp
-	subscribed  bool
+	// gen is the generation of the queue the alive was taken from.
+	gen        uint64
+	subscribed bool
 	// held says a message of the session handed to the client had not settled
 	// when the alive was finished: the alive counts as heard, but it does not
 	// move the session's checkpoint past that message.

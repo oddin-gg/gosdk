@@ -185,10 +185,10 @@ func newResetProbe(seq *atomic.Int32) *resetProbe {
 }
 
 func (p *resetProbe) install(c *ChannelConsumer) {
-	c.SetChannelLostHook(func(types.MessageInterest, time.Time) { p.lost.Add(1) })
-	c.SetChannelRestoredHook(func() { p.restored.Add(1) })
+	c.SetChannelLostHook(func(types.MessageInterest, time.Time, uint64) { p.lost.Add(1) })
+	c.SetChannelRestoredHook(func(uint64) { p.restored.Add(1) })
 	c.SetConsumerGoneHook(func() { p.gone.Add(1) })
-	c.SetChannelResetDoneHook(func(number uint64, replaced bool) {
+	c.SetChannelResetDoneHook(func(number uint64, replaced bool, _, _ uint64) {
 		p.doneAt.Store(p.seq.Add(1))
 		p.done <- resetDone{number, replaced}
 	})
@@ -688,10 +688,10 @@ func (l *eventLog) get() []string {
 }
 
 func (l *eventLog) install(c *ChannelConsumer, doneDelay time.Duration) {
-	c.SetChannelLostHook(func(types.MessageInterest, time.Time) { l.add("lost") })
-	c.SetChannelRestoredHook(func() { l.add("restored") })
+	c.SetChannelLostHook(func(types.MessageInterest, time.Time, uint64) { l.add("lost") })
+	c.SetChannelRestoredHook(func(uint64) { l.add("restored") })
 	c.SetConsumerGoneHook(func() { l.add("gone") })
-	c.SetChannelResetDoneHook(func(number uint64, replaced bool) {
+	c.SetChannelResetDoneHook(func(number uint64, replaced bool, _, _ uint64) {
 		// the report is recorded when the hook returns: a watcher armed before
 		// the hook returns has time to report its loss meanwhile
 		time.Sleep(doneDelay)

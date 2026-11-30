@@ -131,12 +131,13 @@ type lossCall struct {
 	interest types.MessageInterest
 	lostAt   time.Time
 	ordinal  int32
+	gen      uint64
 }
 
-func (l *lossRecorder) hook(mi types.MessageInterest, lostAt time.Time) {
+func (l *lossRecorder) hook(mi types.MessageInterest, lostAt time.Time, gen uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.calls = append(l.calls, lossCall{mi, lostAt, l.seq.Add(1)})
+	l.calls = append(l.calls, lossCall{mi, lostAt, l.seq.Add(1), gen})
 }
 
 func (l *lossRecorder) snapshot() []lossCall {
@@ -175,7 +176,7 @@ func TestChannelConsumer_ChannelLost_HookBeforeCloseAndReopen(t *testing.T) {
 	c := NewChannelConsumer(opener, &factory.FeedMessageFactory{}, discardConsumerLogger(), "ex", "od:sport:", 0)
 	c.SetChannelLostHook(rec.hook)
 	var restoredAt, goneCalls atomic.Int32
-	c.SetChannelRestoredHook(func() { restoredAt.Store(opener.seq.Add(1)) })
+	c.SetChannelRestoredHook(func(uint64) { restoredAt.Store(opener.seq.Add(1)) })
 	c.SetConsumerGoneHook(func() { goneCalls.Add(1) })
 	closeConsumer(t, c)
 	if !c.ChannelLostHookInstalled() {
@@ -362,7 +363,7 @@ func TestChannelConsumer_ReportChannelLost_AfterGoneIsSilent(t *testing.T) {
 	logger := log.New(slog.New(slog.NewTextHandler(&logged, nil)))
 	c := NewChannelConsumer(newSequencedOpener(1, false), &factory.FeedMessageFactory{}, logger, "ex", "od:sport:", 0)
 	var hookCalls atomic.Int32
-	c.SetChannelLostHook(func(types.MessageInterest, time.Time) { hookCalls.Add(1) })
+	c.SetChannelLostHook(func(types.MessageInterest, time.Time, uint64) { hookCalls.Add(1) })
 
 	c.ReportChannelLost(time.Now())
 	if got := hookCalls.Load(); got != 1 {
@@ -402,7 +403,7 @@ func TestChannelConsumer_LongLivedChannelReopensImmediately(t *testing.T) {
 	t.Cleanup(func() { minChannelDwell = oldDwell })
 	opener := newSequencedOpener(2, false)
 	c := NewChannelConsumer(opener, &factory.FeedMessageFactory{}, discardConsumerLogger(), "ex", "od:sport:", 0)
-	c.SetChannelLostHook(func(types.MessageInterest, time.Time) {})
+	c.SetChannelLostHook(func(types.MessageInterest, time.Time, uint64) {})
 	closeConsumer(t, c)
 	mi := types.AllMessageInterest
 	if _, err := c.Open(context.Background(), []string{"k"}, &mi); err != nil {
@@ -510,7 +511,7 @@ func TestChannelConsumer_CloseDuringReopenBackoffDoesNotPanic(t *testing.T) {
 	for _, graceful := range []bool{false, true} {
 		opener := newSequencedOpener(2, false)
 		c := NewChannelConsumer(opener, &factory.FeedMessageFactory{}, discardConsumerLogger(), "ex", "od:sport:", 0)
-		c.SetChannelLostHook(func(types.MessageInterest, time.Time) {})
+		c.SetChannelLostHook(func(types.MessageInterest, time.Time, uint64) {})
 		mi := types.AllMessageInterest
 		if _, err := c.Open(context.Background(), []string{"k"}, &mi); err != nil {
 			t.Fatalf("Open: %v", err)
@@ -548,7 +549,7 @@ func TestChannelConsumer_CloseDuringFailingReopenDoesNotPanic(t *testing.T) {
 
 	opener := &failAfterOpener{sequencedOpener: *newSequencedOpener(1, false)}
 	c := NewChannelConsumer(opener, &factory.FeedMessageFactory{}, discardConsumerLogger(), "ex", "od:sport:", 0)
-	c.SetChannelLostHook(func(types.MessageInterest, time.Time) {})
+	c.SetChannelLostHook(func(types.MessageInterest, time.Time, uint64) {})
 	var goneCalls atomic.Int32
 	c.SetConsumerGoneHook(func() { goneCalls.Add(1) })
 	mi := types.AllMessageInterest
@@ -593,7 +594,7 @@ func TestChannelConsumer_ReplacementLostAtOnce_ReportsLossAfterRestore(t *testin
 	c.SetChannelLostHook(rec.hook)
 	var restored []int32
 	var restoredMu sync.Mutex
-	c.SetChannelRestoredHook(func() {
+	c.SetChannelRestoredHook(func(uint64) {
 		restoredMu.Lock()
 		restored = append(restored, opener.seq.Add(1))
 		restoredMu.Unlock()
@@ -648,7 +649,7 @@ func TestChannelConsumer_GoneIsOrderedAfterAnInFlightLoss(t *testing.T) {
 	release := make(chan struct{})
 	var lossDone, goneAt atomic.Int32
 	var hookOnce sync.Once
-	c.SetChannelLostHook(func(types.MessageInterest, time.Time) {
+	c.SetChannelLostHook(func(types.MessageInterest, time.Time, uint64) {
 		hookOnce.Do(func() { close(inHook) })
 		<-release
 		lossDone.Store(opener.seq.Add(1))
@@ -746,7 +747,7 @@ func TestChannelConsumer_BoundHookRunsOnceBeforeAnyLossIsReported(t *testing.T) 
 	c := NewChannelConsumer(opener, &factory.FeedMessageFactory{}, discardConsumerLogger(), "ex", "od:sport:", 0)
 	c.SetChannelLostHook(rec.hook)
 	var boundAt, boundCalls atomic.Int32
-	c.SetChannelBoundHook(func() {
+	c.SetChannelBoundHook(func(uint64) {
 		boundCalls.Add(1)
 		boundAt.Store(opener.seq.Add(1))
 	})
@@ -782,7 +783,7 @@ func TestChannelConsumer_OpenFailureDoesNotReportBound(t *testing.T) {
 	opener := newSequencedOpener(0, false)
 	c := NewChannelConsumer(opener, &factory.FeedMessageFactory{}, discardConsumerLogger(), "ex", "od:sport:", 0)
 	var boundCalls atomic.Int32
-	c.SetChannelBoundHook(func() { boundCalls.Add(1) })
+	c.SetChannelBoundHook(func(uint64) { boundCalls.Add(1) })
 	mi := types.LiveOnlyMessageInterest
 	if _, err := c.Open(context.Background(), []string{"k"}, &mi); err == nil {
 		t.Fatal("Open succeeded without a channel")
@@ -796,7 +797,7 @@ func TestChannelConsumer_OpenFailureDoesNotReportBound(t *testing.T) {
 func TestChannelConsumer_GoneConsumerReportsNoBound(t *testing.T) {
 	c := NewChannelConsumer(newSequencedOpener(0, false), &factory.FeedMessageFactory{}, discardConsumerLogger(), "ex", "od:sport:", 0)
 	var calls atomic.Int32
-	c.SetChannelBoundHook(func() { calls.Add(1) })
+	c.SetChannelBoundHook(func(uint64) { calls.Add(1) })
 	c.ReportChannelBound()
 	if calls.Load() != 1 {
 		t.Fatalf("bound hook calls = %d, want 1", calls.Load())

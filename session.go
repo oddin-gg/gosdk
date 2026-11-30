@@ -121,12 +121,15 @@ type recoveryMessageProcessor interface {
 	// recovery manager takes the producers the session receives down and
 	// recovers what it missed once the queue is back, whatever order the
 	// alives around the loss arrive in. Raised at the moment of loss, before
-	// the rebind.
-	OnFeedChannelLost(session uuid.UUID)
+	// the rebind. gen is the generation of the queue that was lost: the
+	// consumer's own count of the channels it bound, which every delivery
+	// carries (see feed.QueueEnvelope.Gen).
+	OnFeedChannelLost(session uuid.UUID, gen uint64)
 	// OnFeedChannelRestored reports that the session's queue is bound: after
 	// its first open, and after a loss, when the consumer has re-declared and
-	// re-bound it. Nothing is asked for the session's producers before.
-	OnFeedChannelRestored(session uuid.UUID)
+	// re-bound it. Nothing is asked for the session's producers before. gen is
+	// the generation of the queue that is bound.
+	OnFeedChannelRestored(session uuid.UUID, gen uint64)
 	// OnFeedSessionGone reports that the session's consumer has exited
 	// for good, or never opened; it needs no queue and must not hold
 	// recoveries back.
@@ -137,7 +140,10 @@ type recoveryMessageProcessor interface {
 	// OnFeedChannelResetDone reports the end of a reset the handle was asked
 	// for, with the number it was given: replaced when the channel was
 	// closed and a new one is bound, and not when there was none to close.
-	OnFeedChannelResetDone(session uuid.UUID, number uint64, replaced bool)
+	// ended is the generation of the queue the reset closed and gen that of the
+	// queue bound now: they differ by one when replaced, and are the same
+	// generation when it was not.
+	OnFeedChannelResetDone(session uuid.UUID, number uint64, replaced bool, ended, gen uint64)
 	// OnClientSessionOpened reports a session of the client about to
 	// consume with the given interest; OnFeedSessionGone ends it. openedAt is
 	// a reading of the clock taken before the session's queue is bound, so no
@@ -155,7 +161,8 @@ type recoveryMessageProcessor interface {
 	// message's timestamp by the producer's clock, taken the instant the
 	// session began processing it (both clock readings: its age includes
 	// the time it waited in the broker's queue), requestID the recovery it
-	// belongs to, 0 for a live message. Posted once per message handed to
+	// belongs to, 0 for a live message. gen is the generation of the queue the
+	// delivery was taken from. Posted once per message handed to
 	// the client; nothing for an alive, a snapshot_complete, an unparsable
 	// message, or the SDK's own alive session.
 	//
@@ -164,14 +171,15 @@ type recoveryMessageProcessor interface {
 	// been acknowledged. The session counts the messages it handed to the pump
 	// that have not settled, and an alive reported meanwhile says so (held):
 	// it counts as heard, but it moves no checkpoint past the message.
-	OnMessageProcessed(sessionID uuid.UUID, producerID int, generatedAt time.Time, taken recovery.Stamp, requestID int)
+	OnMessageProcessed(sessionID uuid.UUID, producerID int, generatedAt time.Time, taken recovery.Stamp, gen uint64, requestID int)
 	// OnSessionAlive reports an alive that a session of the client has
-	// handled, with the instant it was taken. held says a message of the session
+	// handled, with the instant it was taken and the generation of the queue it
+	// was taken from. held says a message of the session
 	// handed to the client has not settled yet: the alive is heard as usual, but it
 	// moves no checkpoint. The alives of the alive-only
 	// interest (the SDK's own alive session, or a client subscription of
 	// that interest) are not the session's: they go to OnAliveReceived.
-	OnSessionAlive(sessionID uuid.UUID, producerID int, generatedAt time.Time, taken recovery.Stamp, isSubscribed, held bool)
+	OnSessionAlive(sessionID uuid.UUID, producerID int, generatedAt time.Time, taken recovery.Stamp, gen uint64, isSubscribed, held bool)
 	// OnAliveReceived reports an alive of the SDK's own alive channel, taken
 	// by the session at received. enableEpoch is the producer's enable epoch,
 	// read with the enabled check that let the alive through.
@@ -189,8 +197,10 @@ type recoveryMessageProcessor interface {
 	// its deadline. It returns a non-nil error when the completion could NOT
 	// be admitted (the recovery manager is closed); the caller must then
 	// leave the AMQP delivery UNACKED so the broker redelivers. A nil error
-	// means the completion was admitted and the delivery may be acked.
-	OnSnapshotCompleteReceived(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int) error
+	// means the completion was admitted and the delivery may be acked. taken is
+	// when the session took the marker: the replay it ends is over from then,
+	// whenever the recovery handles the fact.
+	OnSnapshotCompleteReceived(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int, taken recovery.Stamp) error
 }
 
 type oddsFeedSessionImpl struct {
@@ -492,7 +502,7 @@ func (o *oddsFeedSessionImpl) processMessage(ctx context.Context, env feed.Queue
 		return
 	}
 
-	o.processFeedMessage(ctx, msg.FeedMessage, *messageInterest, env.Ack, emitRaw, msg.RawFeedMessage, enableEpoch)
+	o.processFeedMessage(ctx, msg.FeedMessage, *messageInterest, env.Ack, emitRaw, msg.RawFeedMessage, enableEpoch, env.Gen)
 }
 
 // reportDiscard tells the recovery what the session drops of a producer the client has
@@ -506,6 +516,8 @@ func (o *oddsFeedSessionImpl) processMessage(ctx context.Context, env feed.Queue
 // It reports whether the delivery may be acked.
 func (o *oddsFeedSessionImpl) reportDiscard(ctx context.Context, producerID int, feedMessage *types.FeedMessage) bool {
 	if complete, ok := feedMessage.Message.(*feedXML.SnapshotComplete); ok {
+		// the replay the marker ends is over from when the session took it
+		taken := o.stamp()
 		// Every snapshot_complete of a disabled producer is forwarded, a repeat of a request
 		// id seen before included: the machine ignores one it has not in flight or has seen,
 		// but each forwarded marker takes a place in the recovery actor's queue. Anyone able to
@@ -516,7 +528,7 @@ func (o *oddsFeedSessionImpl) reportDiscard(ctx context.Context, producerID int,
 			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
 			return false
 		}
-		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID); err != nil {
+		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID, taken); err != nil {
 			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
 			return false
 		}
@@ -571,8 +583,9 @@ func (o *oddsFeedSessionImpl) logSnapshotNotAdmitted(err error, producerID, requ
 }
 
 // processFeedMessage hands a message of an enabled producer in scope on; enableEpoch is the
-// producer's enable epoch, read with the enabled check of the delivery.
-func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessage *types.FeedMessage, messageInterest types.MessageInterest, ack func(), emitRaw bool, rawMsg *types.RawFeedMessage, enableEpoch uint64) {
+// producer's enable epoch, read with the enabled check of the delivery, and gen the
+// generation of the queue it was taken from, which the facts about it carry to the recovery.
+func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessage *types.FeedMessage, messageInterest types.MessageInterest, ack func(), emitRaw bool, rawMsg *types.RawFeedMessage, enableEpoch, gen uint64) {
 	producerID := feedMessage.Message.Product()
 	// The alive-only session is the SDK's own (it feeds the recovery state
 	// machine, nothing reaches the client through it), so its messages are
@@ -636,7 +649,7 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 			// without a lock; an alive that sees it unsettled a moment before
 			// it settles only leaves the checkpoint to the next one.
 			held := o.unsettled.Load() > 0
-			o.recoveryMessageProcessor.OnSessionAlive(o.sessionID, producerID, feedMessage.Timestamp.Created, taken, subscribed, held)
+			o.recoveryMessageProcessor.OnSessionAlive(o.sessionID, producerID, feedMessage.Timestamp.Created, taken, gen, subscribed, held)
 		}
 		endProcessing(feedMessage.Timestamp.Created)
 		// Terminal handling: consumed by the recovery machinery, never
@@ -651,7 +664,7 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 		// (default 6h), so if admission fails (ctx cancelled / recovery
 		// manager shutting down) we leave the delivery unacked and let
 		// the broker redeliver.
-		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID); err != nil {
+		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID, taken); err != nil {
 			o.logger.WithError(err).
 				WithField("producer_id", producerID).
 				WithField("request_id", msg.RequestID).
@@ -712,7 +725,7 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 			reqID = requestID
 		}
 		settled = func() {
-			o.recoveryMessageProcessor.OnMessageProcessed(o.sessionID, producerID, generatedAt, taken, reqID)
+			o.recoveryMessageProcessor.OnMessageProcessed(o.sessionID, producerID, generatedAt, taken, gen, reqID)
 		}
 	}
 	var admitted bool
@@ -922,14 +935,14 @@ func newSession(
 		// gap once the queue is back. Replay traffic is historical — a
 		// replay queue loss has no live gap to recover, so replay
 		// sessions stay silent.
-		consumer.SetChannelLostHook(func(types.MessageInterest, time.Time) {
-			recoverMessageProcessor.OnFeedChannelLost(sessionID)
+		consumer.SetChannelLostHook(func(_ types.MessageInterest, _ time.Time, gen uint64) {
+			recoverMessageProcessor.OnFeedChannelLost(sessionID, gen)
 		})
-		consumer.SetChannelBoundHook(func() { recoverMessageProcessor.OnFeedChannelRestored(sessionID) })
-		consumer.SetChannelRestoredHook(func() { recoverMessageProcessor.OnFeedChannelRestored(sessionID) })
+		consumer.SetChannelBoundHook(func(gen uint64) { recoverMessageProcessor.OnFeedChannelRestored(sessionID, gen) })
+		consumer.SetChannelRestoredHook(func(gen uint64) { recoverMessageProcessor.OnFeedChannelRestored(sessionID, gen) })
 		consumer.SetConsumerGoneHook(func() { recoverMessageProcessor.OnFeedSessionGone(sessionID) })
-		consumer.SetChannelResetDoneHook(func(number uint64, replaced bool) {
-			recoverMessageProcessor.OnFeedChannelResetDone(sessionID, number, replaced)
+		consumer.SetChannelResetDoneHook(func(number uint64, replaced bool, ended, gen uint64) {
+			recoverMessageProcessor.OnFeedChannelResetDone(sessionID, number, replaced, ended, gen)
 		})
 	}
 	return &oddsFeedSessionImpl{

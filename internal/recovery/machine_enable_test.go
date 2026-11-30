@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // A producer that is down and is disabled at the moment its recovery completes is not
@@ -51,9 +53,9 @@ func TestUpAfterDisabled_LiveDisabledBeforeItsFollowUpAfterAResetCompletesIsUpOn
 
 func TestUpAfterDisabled_ProducerDownForALostChannelAndDisabledUntilItsRecoveryCompletesIsUpOnceEnabled(t *testing.T) {
 	f := upWith(t, all)
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	expectDown(t, f, live, true, "the live producer with its channel lost")
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	f.alive(live)
 	if f.inFlight(live) == 0 {
 		t.Fatal("no recovery of the live producer in flight")
@@ -70,7 +72,7 @@ func TestUpAfterDisabled_ProducerDownForALostChannelAndDisabledUntilItsRecoveryC
 
 func TestUpAfterDisabled_ProducerDownForALostConnectionAndDisabledUntilItsRecoveryCompletesIsUpOnceEnabled(t *testing.T) {
 	f := upWith(t, all)
-	f.m.connectionDown()
+	f.connectionDown()
 	expectDown(t, f, live, true, "the live producer with the connection lost")
 	f.m.connectionUp()
 	f.alive(live)
@@ -91,7 +93,7 @@ func TestUpAfterDisabled_ProducerDownForALostConnectionAndDisabledUntilItsRecove
 
 func TestUpAfterDisabled_ProducerWithAGapOpenStaysDown(t *testing.T) {
 	f := upWith(t, all)
-	f.m.channelLost(sid(1)) // the channel is not reopened: nothing can be asked for
+	f.lost(1) // the channel is not reopened: nothing can be asked for
 	f.runWithAlives(2 * time.Minute)
 	expectDown(t, f, live, true, "the live producer with its gap open")
 	expectCalls(t, f, live, 1, "recoveries asked for")
@@ -106,8 +108,8 @@ func TestUpAfterDisabled_ProducerWithItsRecoveryInFlightAndNoGapStaysDown(t *tes
 	f.open(2, all)
 	f.startFeed()
 	f.bothUp(1, 2)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	if f.inFlight(live) != r.requestID {
@@ -173,8 +175,8 @@ func TestUpAfterDisabled_DisabledProducerStaysDownUntilEnabled(t *testing.T) {
 
 func TestUpAfterDisabled_ProducerStaysDownWhileTheFeedCloses(t *testing.T) {
 	f := upWith(t, all)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	f.cat.disabled[live] = true
 	f.complete(f.lastSnapshot(live), 1)
@@ -199,8 +201,8 @@ func TestUpAfterDisabled_ProducerDownForTheProcessingDelayIsLeftToTheDelayCheck(
 
 func TestUpAfterDisabled_ProducerUpIsToldOnceNoMatterHowLongTheTicksGoOn(t *testing.T) {
 	f := upWith(t, all)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	f.cat.disabled[live] = true
 	f.complete(f.lastSnapshot(live), 1)
@@ -424,7 +426,10 @@ func TestReportedCancel_LastAcceptanceChecksNameADisabledAskedProducer(t *testin
 			f.m.session(sid(1)).lane(pre).checkpoint = f.now().Add(-4 * 24 * time.Hour)
 		}},
 		{"window edge", "starts so near the edge", func(f *netFeed) {
-			f.m.session(sid(1)).pending.asked[pre].after = f.now().Add(-3 * 24 * time.Hour)
+			// a recovery that started before the session's checkpoint, as a client's rewind does
+			a := f.m.session(sid(1)).pending.asked[pre]
+			a.after = f.now().Add(-3 * 24 * time.Hour)
+			a.earlier = map[uuid.UUID]string{sid(1): "a client's rewind"}
 		}},
 	}
 	for _, c := range cases {
@@ -462,7 +467,7 @@ func liveDownForTheDelayWithItsChannelLostWhileDisabled(t *testing.T) *feed {
 	f.advance(10 * time.Millisecond)
 	expect(t, f.lastStatus(live).cause, causeProcessingDelay, "the cause")
 	f.cat.disabled[live] = true
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	delete(f.cat.disabled, live)
 	f.live(1, live, 0)
 	return f
@@ -482,7 +487,7 @@ func TestUpAfterDisabled_ProducerDownForTheDelayStaysDownWhileAGapIsOpenOnceTheD
 			t.Fatalf("the producer was told up with a gap open: %+v", st)
 		}
 	}
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	f.alive(live)
 	expectDown(t, f, live, true, "the live producer while its recovery is in flight")
 	f.complete(f.lastSnapshot(live), 1)
@@ -497,9 +502,9 @@ func TestUpAfterDisabled_TickPutsAProducerDownForWhatOpenedItsGap(t *testing.T) 
 		open func(f *feed)
 		want statusCause
 	}{
-		"channel": {func(f *feed) { f.m.channelLost(sid(1)) }, causeChannelLost},
+		"channel": {func(f *feed) { f.lost(1) }, causeChannelLost},
 		"connection": {func(f *feed) {
-			f.m.connectionDown()
+			f.connectionDown()
 			f.m.connectionUp()
 		}, causeConnectionLost},
 		"silence": {func(f *feed) {

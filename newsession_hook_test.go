@@ -19,31 +19,35 @@ type lossRecordingProcessor struct {
 	mu      sync.Mutex
 	session uuid.UUID
 	calls   int
+	// lostGens and restoredGens are the generations the hooks reported.
+	lostGens, restoredGens []uint64
 	// restored are the sessions whose queue was reported bound.
 	restored []uuid.UUID
 }
 
-func (p *lossRecordingProcessor) OnFeedChannelLost(session uuid.UUID) {
+func (p *lossRecordingProcessor) OnFeedChannelLost(session uuid.UUID, gen uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.session = session
 	p.calls++
+	p.lostGens = append(p.lostGens, gen)
 }
-func (p *lossRecordingProcessor) OnFeedChannelRestored(session uuid.UUID) {
+func (p *lossRecordingProcessor) OnFeedChannelRestored(session uuid.UUID, gen uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.restored = append(p.restored, session)
+	p.restoredGens = append(p.restoredGens, gen)
 }
-func (*lossRecordingProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter) {}
-func (*lossRecordingProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool)       {}
-func (*lossRecordingProcessor) OnFeedSessionGone(uuid.UUID)                          {}
+func (*lossRecordingProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter)           {}
+func (*lossRecordingProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool, uint64, uint64) {}
+func (*lossRecordingProcessor) OnFeedSessionGone(uuid.UUID)                                    {}
 func (*lossRecordingProcessor) OnClientSessionOpened(uuid.UUID, types.MessageInterest, recovery.Stamp) {
 }
 func (*lossRecordingProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {}
 func (*lossRecordingProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (*lossRecordingProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
-func (*lossRecordingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (*lossRecordingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }
 

@@ -426,7 +426,7 @@ func (a *recoveryActor) onDiscarded(session uuid.UUID, producerID, requestID int
 // it was taken in, or is of a request this feed never asked for, which completes
 // nothing; the delivery may be acked either way. ErrManagerClosed says it was
 // not: the delivery must stay unacked for the broker to redeliver.
-func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, requestID int) error {
+func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, requestID int, taken Stamp) error {
 	if a.isClosed() {
 		return ErrManagerClosed
 	}
@@ -440,7 +440,7 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 		}
 		return nil
 	}
-	if !a.postEssential(factSnapshotComplete{session: session, producer: producerID, requestID: requestID}) {
+	if !a.postEssential(factSnapshotComplete{session: session, producer: producerID, requestID: requestID, taken: taken}) {
 		return ErrManagerClosed
 	}
 	return nil
@@ -544,8 +544,17 @@ func (a *recoveryActor) run() {
 // back. The tick waits for at most the facts queued when it fired, which the drain after it
 // would have handled at once anyway. A close signalled meanwhile stops that drain, and the
 // tick is not handled: the facts left are the close's, and no deadline is judged without them.
+//
+// The samples already queued are seen by the tick's look at the clock too: a late one still
+// queued must not let a delay recovery go out into the backlog it shows. They yield to an
+// essential fact as always, and are bounded by a turn, so a flood of them cannot hold the
+// tick back.
 func (a *recoveryActor) tickTurn() {
 	a.drainEssentialUpTo(a.essentialQueued())
+	if a.stopping() {
+		return
+	}
+	a.drainSamples()
 	if a.stopping() {
 		return
 	}
@@ -748,19 +757,19 @@ func (a *recoveryActor) handle(f fact) {
 	case *factAlives:
 		a.takeAlives(f)
 	case factProcessed:
-		m.processed(f.session, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.requestID)
+		m.processed(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.requestID)
 	case factSessionAlive:
-		m.sessionAlive(f.session, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
+		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
 	case factSnapshotComplete:
-		m.snapshotComplete(f.session, f.producer, f.requestID)
+		m.snapshotComplete(f.session, f.producer, f.requestID, f.taken)
 	case factDiscarded:
 		m.recoveryDiscarded(f.session, f.producer, f.requestID)
 	case factChannelLost:
-		m.channelLost(f.session)
+		m.channelLost(f.session, f.gen)
 	case factChannelReopened:
-		m.channelReopened(f.session)
+		m.channelReopened(f.session, f.gen)
 	case factResetDone:
-		m.resetDone(f.session, f.number, f.replaced)
+		m.resetDone(f.session, f.number, f.replaced, f.ended, f.gen)
 	case factAnswered:
 		m.answeredAt(f.requestID, f.err, f.at.mono)
 	case factRewind:

@@ -279,6 +279,57 @@ type feed struct {
 	ids    int
 	// seenLogs are the log lines taken so far by logCount.
 	seenLogs []string
+	// gens is the generation of the queue each session's deliveries are taken from, by
+	// the session's number; a session with none is on the first. The helpers pass it, and
+	// the ones that lose or replace a queue move it, as the transport does. A test that
+	// means a delivery of a queue that is gone passes the old one by hand.
+	gens map[int]uint64
+}
+
+// gen is the generation of the queue session n takes from.
+func (f *feed) gen(n int) uint64 {
+	if g := f.gens[n]; g != 0 {
+		return g
+	}
+	return 1
+}
+
+// genOf is gen for a session's id.
+func (f *feed) genOf(id uuid.UUID) uint64 { return f.gen(int(id[15])) }
+
+// bind moves session n to the next queue, as a channel installed in place of the old one.
+func (f *feed) bind(n int) uint64 {
+	if f.gens == nil {
+		f.gens = map[int]uint64{}
+	}
+	f.gens[n] = f.gen(n) + 1
+	return f.gens[n]
+}
+
+// lost says session n's channel, the generation it takes from, was lost.
+func (f *feed) lost(n int) { f.m.channelLost(sid(n), f.gen(n)) }
+
+// reopened says the replacement of session n's lost channel is bound: the next generation.
+func (f *feed) reopened(n int) { f.m.channelReopened(sid(n), f.bind(n)) }
+
+// connectionDown says the connection is gone: every session's queue with it, and the
+// channels the transport binds in their place are of the next generations.
+func (f *feed) connectionDown() {
+	f.m.connectionDown()
+	for _, n := range f.opened {
+		f.bind(n)
+	}
+}
+
+// resetDoneOf says session n's reset numbered number ended: replaced, the channel of the
+// next generation is bound in place of the one closed; not, the queue is the same.
+func (f *feed) resetDoneOf(id uuid.UUID, number uint64, replaced bool) {
+	ended := f.genOf(id)
+	gen := ended
+	if replaced {
+		gen = f.bind(int(id[15]))
+	}
+	f.m.resetDone(id, number, replaced, ended, gen)
 }
 
 func defaultSettings() recoverySettings {
@@ -328,6 +379,8 @@ func (f *feed) open(n int, interest types.MessageInterest) {
 func (f *feed) openAt(n int, interest types.MessageInterest, at Stamp) {
 	f.opened = append(f.opened, n)
 	f.m.sessionOpened(sid(n), interest, at)
+	// the first queue is bound, which the transport reports as it does a replacement
+	f.m.channelReopened(sid(n), f.gen(n))
 }
 
 func (f *feed) close(n int) {
@@ -343,20 +396,22 @@ func (f *feed) unsubscribed(p int) { f.m.alive(p, f.now(), f.now(), f.stamp(), f
 // live is a live message generated agedBy ago that session n took now.
 func (f *feed) live(n, p int, agedBy time.Duration) {
 	at := f.now().Add(-agedBy)
-	f.m.processed(sid(n), p, at, at, f.stamp(), 0)
+	f.m.processed(sid(n), f.gen(n), p, at, at, f.stamp(), 0)
 }
 
 // processed is a message generated at at, not stamped ahead of its producer, of
 // the recovery requestID (0 for a live message).
 func (f *feed) processed(n, p int, at time.Time, requestID int) {
-	f.m.processed(sid(n), p, at, at, f.stamp(), requestID)
+	f.m.processed(sid(n), f.gen(n), p, at, at, f.stamp(), requestID)
 }
 
 func (f *feed) sessionAlive(n, p int) {
-	f.m.sessionAlive(sid(n), p, f.now(), f.now(), f.stamp(), true, false)
+	f.m.sessionAlive(sid(n), f.gen(n), p, f.now(), f.now(), f.stamp(), true, false)
 }
 
-func (f *feed) snapshotComplete(n, p, requestID int) { f.m.snapshotComplete(sid(n), p, requestID) }
+func (f *feed) snapshotComplete(n, p, requestID int) {
+	f.m.snapshotComplete(sid(n), p, requestID, f.stamp())
+}
 
 func (f *feed) resume(p int) (time.Time, bool) {
 	f.m.publishResumePoints()

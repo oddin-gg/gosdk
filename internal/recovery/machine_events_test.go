@@ -98,7 +98,7 @@ func (f *feed) expectNoEventState() {
 
 // sessionAliveAt is an alive of the session's queue generated at at.
 func (f *feed) sessionAliveAt(n, p int, at time.Time) {
-	f.m.sessionAlive(sid(n), p, at, at, f.stamp(), true, false)
+	f.m.sessionAlive(sid(n), f.gen(n), p, at, at, f.stamp(), true, false)
 }
 
 // ---- the request and its completion
@@ -183,7 +183,7 @@ func TestMachineEvents_EventRecoveryWhileTheConnectionIsDownIsRefused(t *testing
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.connectionDown()
+	f.connectionDown()
 	if _, err := f.askEvent(live, 1, false); !errors.Is(err, errEventRecoveryConnectionDown) {
 		t.Fatalf("its snapshot would have no queue to go to: %v", err)
 	}
@@ -747,7 +747,7 @@ func TestMachineEvents_LostConnectionGivesUpTheEventRecoveriesInFlight(t *testin
 	answered := f.event(live, 1)
 	f.acceptEvent(answered)
 	waiting := f.event(live, 2)
-	f.m.connectionDown()
+	f.connectionDown()
 	for _, id := range []int{answered, waiting} {
 		end := f.expectEnded(id, failedEnd)
 		expect(t, errors.Is(end.err, errLostQueue), true, "reason")
@@ -772,7 +772,7 @@ func TestMachineEvents_SessionsLostChannelGivesUpTheEventRecoveriesWaitingForIt(
 	f.snapshotComplete(2, live, seenByBoth)
 	f.snapshotComplete(1, live, seenByOne)
 
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	expect(t, f.m.counters.eventAbandoned, 1, "the one session 2 had yet to see")
 	end := f.expectEnded(seenByOne, failedEnd)
 	expect(t, errors.Is(end.err, errLostQueue), true, "reason")
@@ -789,7 +789,7 @@ func TestMachineEvents_ChannelLostOfASessionThatDoesNotReceiveTheProducerLeavesI
 	f.startFeed()
 	id := f.recoverEvent(live)
 	f.acceptEvent(id)
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	f.expectNotEnded(id)
 	// and it is not deferred by a channel it does not wait for
 	other := f.event(live, 2)
@@ -995,7 +995,7 @@ func TestMachineEvents_RequestIdOfAnEventRecoveryThatWaitsIsDrawnAgain(t *testin
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	waiting := f.event(live, 1)
 	drawn := []int{waiting, 901}
 	f.m.nextID = func() int {
@@ -1016,12 +1016,12 @@ func TestMachineEvents_EventRecoveryAskedForWhileASessionAwaitsItsChannelWaitsFo
 	f.open(1, all)
 	f.open(2, all)
 	f.startFeed()
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	id := f.recoverEvent(live)
 	expect(t, len(f.eventsAsked()), 0, "asked for before the channel is back")
 	expect(t, f.m.counters.eventRequested, 0, "requests counted before it is sent")
 	expect(t, len(f.m.deferred), 1, "waiting")
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	expect(t, len(f.eventsAsked()), 1, "asked for once the channel is back")
 	expect(t, f.m.counters.eventRequested, 1, "requests counted once it is sent")
 	expect(t, f.lastEventAsked().requestID, id, "under the id its caller has")
@@ -1041,7 +1041,7 @@ func TestMachineEvents_EventRecoveryThatWaitedForAChannelIsAskedForWhenTheSessio
 	f.open(1, all)
 	f.open(2, all)
 	f.startFeed()
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	id := f.recoverEvent(live)
 	f.close(2)
 	expect(t, len(f.eventsAsked()), 1, "asked for")
@@ -1056,7 +1056,7 @@ func TestMachineEvents_EventRecoveryThatWaitsIsCoalescedAndCountsAgainstTheCap(t
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	id := f.event(live, 1)
 	again, err := f.askEvent(live, 1, false)
 	if err != nil || again != id {
@@ -1068,7 +1068,7 @@ func TestMachineEvents_EventRecoveryThatWaitsIsCoalescedAndCountsAgainstTheCap(t
 	if _, err := f.askEvent(live, 1000, false); !errors.Is(err, ErrTooManyPendingEventRecoveries) {
 		t.Fatalf("the 129th: %v", err)
 	}
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	expect(t, len(f.eventsAsked()), 128, "asked for once the channel is back")
 }
 
@@ -1078,7 +1078,7 @@ func TestMachineEvents_LostChannelOfASessionThatDoesNotReceiveTheProducerDefersN
 	f.open(1, all)
 	f.open(2, prematch)
 	f.startFeed()
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	f.recoverEvent(live)
 	expect(t, len(f.eventsAsked()), 1, "asked for at once")
 	f.recoverEvent(pre)
@@ -1090,7 +1090,7 @@ func TestMachineEvents_DeferredEventRecoveryExpiresAtTheMaximumRecoveryTime(t *t
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	id := f.recoverEvent(live)
 	f.advance(6 * time.Hour)
 	f.expectNotEnded(id)
@@ -1101,7 +1101,7 @@ func TestMachineEvents_DeferredEventRecoveryExpiresAtTheMaximumRecoveryTime(t *t
 	}
 	expect(t, f.m.counters.eventExpired, 1, "expired")
 	f.expectNoEventState()
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	expect(t, len(f.eventsAsked()), 0, "never asked for")
 }
 
@@ -1111,11 +1111,11 @@ func TestMachineEvents_DeferredEventRecoveryIsRefusedWhenTheChannelIsBackWithThe
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	id := f.recoverEvent(live)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.expectNotEnded(id)
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	end := f.expectEnded(id, failedEnd)
 	expect(t, errors.Is(end.err, errEventRecoveryConnectionDown), true, "reason")
 	expect(t, len(f.eventsAsked()), 0, "requests")
@@ -1134,7 +1134,7 @@ func TestMachineEvents_CloseFailsTheEventRecoveriesInFlightAndTheDeferredOnes(t 
 	unanswered := f.event(live, 1)
 	accepted := f.event(live, 2)
 	f.acceptEvent(accepted)
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	waiting := f.event(pre, 1)
 	f.m.beginClosing()
 	f.m.close()
@@ -1179,13 +1179,13 @@ func TestMachineEvents_EveryEndingLeavesNothingBehind(t *testing.T) {
 		case 1: // refused
 			f.refuseEvent(id)
 		case 2: // given up with the connection
-			f.m.connectionDown()
+			f.connectionDown()
 			f.m.connectionUp()
 		case 3: // expired
 			f.advance(6*time.Hour + time.Second)
 		case 4: // given up with a channel
-			f.m.channelLost(sid(1))
-			f.m.channelReopened(sid(1))
+			f.lost(1)
+			f.reopened(1)
 		}
 		f.expectEnded(id, map[int]types.RecoveryRequestStatus{
 			0: completed, 1: failedEnd, 2: failedEnd, 3: timedOut, 4: failedEnd,
@@ -1240,7 +1240,7 @@ func TestMachineEvents_SnapshotCompleteWithNoAnswerFromTheApiTimesOutAfterTheSna
 // the last one back, or closed, releases it.
 func TestMachineEvents_DeferredEventRecoveryIsAskedForOnlyOnceEverySessionAwaitingItsChannelIsBackOrClosed(t *testing.T) {
 	for name, last := range map[string]func(f *feed){
-		"the channel returns": func(f *feed) { f.m.channelReopened(sid(2)) },
+		"the channel returns": func(f *feed) { f.reopened(2) },
 		"the session closes":  func(f *feed) { f.close(2) },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1248,11 +1248,11 @@ func TestMachineEvents_DeferredEventRecoveryIsAskedForOnlyOnceEverySessionAwaiti
 			f.open(1, all)
 			f.open(2, all)
 			f.startFeed()
-			f.m.channelLost(sid(1))
-			f.m.channelLost(sid(2))
+			f.lost(1)
+			f.lost(2)
 			id := f.recoverEvent(live)
 			expect(t, len(f.eventsAsked()), 0, "asked for while both wait")
-			f.m.channelReopened(sid(1))
+			f.reopened(1)
 			expect(t, len(f.eventsAsked()), 0, "asked for while one still waits")
 			expect(t, len(f.m.deferred), 1, "waiting")
 			last(f)
@@ -1269,7 +1269,7 @@ func TestMachineEvents_DeferredEventRecoveriesAreCoalescedPerProducerEventAndKin
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	odds := f.event(live, 1)
 	stateful, err := f.askEvent(live, 1, true)
 	if err != nil {
@@ -1283,7 +1283,7 @@ func TestMachineEvents_DeferredEventRecoveriesAreCoalescedPerProducerEventAndKin
 	expect(t, f.event(live, 1), odds, "the same producer, event and kind")
 	expect(t, len(f.m.deferred), 4, "waiting: still four")
 
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	asked := f.eventsAsked()
 	expect(t, len(asked), 4, "asked for")
 	expect(t, asked[1].stateful, true, "the stateful one is asked for as stateful")
@@ -1448,7 +1448,7 @@ func TestMachineEvents_MessageGeneratedBeforeTheRequestByTheProducersClockPutsOf
 // the ids: they run backwards here.
 func TestMachineEvents_EventRecoveriesEndingInTheSameStepAreReportedEarliestAskedForFirst(t *testing.T) {
 	for name, end := range map[string]func(f *feed){
-		"the connection is lost": func(f *feed) { f.m.connectionDown() },
+		"the connection is lost": func(f *feed) { f.connectionDown() },
 		"the feed closes":        func(f *feed) { f.m.beginClosing(); f.m.close() },
 		"they expire":            func(f *feed) { f.advance(7 * time.Hour) },
 	} {
@@ -1594,10 +1594,10 @@ func TestMachineEvents_ReleasedEventRecoveryKeepsItsMaximumRecoveryTimeFromWhenI
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	id := f.recoverEvent(live)
 	f.advance(5*time.Hour + 59*time.Minute)
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	expect(t, len(f.eventsAsked()), 1, "sent once the channel is back")
 	f.acceptEvent(id)
 	for range 4 {
@@ -1618,10 +1618,10 @@ func TestMachineEvents_DeferredEventRecoveryPastTheMaximumRecoveryTimeIsNotSentW
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	id := f.recoverEvent(live)
 	f.clock.advance(6*time.Hour + time.Second)
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	expect(t, len(f.eventsAsked()), 0, "requests")
 	end := f.expectEnded(id, timedOut)
 	if !strings.Contains(end.err.Error(), "6h0m0s") {
@@ -1683,7 +1683,7 @@ func TestMachineEvents_EventRecoveriesSentAtOneClockReadingAreReportedInTheOrder
 	for n := 1; n <= 3; n++ {
 		asked = append(asked, f.event(live, n))
 	}
-	f.m.connectionDown()
+	f.connectionDown()
 	reported := make([]int, 0, len(f.out.outcomes))
 	for _, o := range f.out.outcomes {
 		reported = append(reported, o.requestID)
@@ -1699,10 +1699,10 @@ func TestMachineEvents_ChannelReopenedOnceTheFeedIsClosingSendsNothingAndEndsThe
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	id := f.recoverEvent(live)
 	f.m.beginClosing()
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	expect(t, len(f.eventsAsked()), 0, "requests")
 	expect(t, f.m.counters.eventRequested, 0, "requests counted")
 	end := f.expectEnded(id, failedEnd)

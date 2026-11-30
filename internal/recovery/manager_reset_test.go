@@ -125,10 +125,10 @@ func TestManager_ResetDoneReachesTheActorAsAFactAndAGoneSessionDropsItsHandle(t 
 		}
 	})
 	s := uuid.New()
-	r.mgr.OnFeedChannelResetDone(s, 8, true)
+	r.mgr.OnFeedChannelResetDone(s, 8, true, 1, 2)
 	select {
 	case f := <-got:
-		if f != (factResetDone{session: s, number: 8, replaced: true}) {
+		if f != (factResetDone{session: s, number: 8, replaced: true, ended: 1, gen: 2}) {
 			t.Fatalf("fact = %+v", f)
 		}
 	case <-time.After(3 * time.Second):

@@ -134,8 +134,8 @@ func spentRetriesWithTheSlowRecoveryInFlight(t *testing.T) (*feed, snapshotReque
 	t.Helper()
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	for range recoveryReissues + 1 {
 		f.refuse(f.lastSnapshot(live))
@@ -167,8 +167,8 @@ func TestUpAfterDisabled_ProducerDownForSpentRetriesWhoseRecoveryCompletedWhileD
 func TestUpAfterDisabled_UnsubscribedOnlyWhileDisabledIsNotUpUntilAnAliveIsRead(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.disabled[live] = true
@@ -193,8 +193,8 @@ func TestUpAfterDisabled_UnsubscribedOnlyWhileDisabledIsNotUpUntilAnAliveIsRead(
 func TestUpAfterDisabled_SubscribedProducerIsUpAtTheTickAfterTheFirstAliveSinceTheEnabling(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.disabled[live] = true
@@ -215,8 +215,8 @@ func TestUpAfterDisabled_SubscribedProducerIsUpAtTheTickAfterTheFirstAliveSinceT
 func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaitsForAnAlive(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.setDisabled(live, true)
@@ -249,8 +249,8 @@ func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaits
 func TestUpAfterDisabled_AliveReceivedBeforeADisablingAndHandledAfterItDoesNotCount(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.setDisabled(live, true)

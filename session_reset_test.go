@@ -23,6 +23,8 @@ type resetReport struct {
 	session  uuid.UUID
 	number   uint64
 	replaced bool
+	ended    uint64
+	gen      uint64
 }
 
 func (r *resetRecorder) RegisterSessionResetter(s uuid.UUID, h recovery.Resetter) {
@@ -34,10 +36,10 @@ func (r *resetRecorder) RegisterSessionResetter(s uuid.UUID, h recovery.Resetter
 	r.registered[s] = h
 }
 
-func (r *resetRecorder) OnFeedChannelResetDone(s uuid.UUID, number uint64, replaced bool) {
+func (r *resetRecorder) OnFeedChannelResetDone(s uuid.UUID, number uint64, replaced bool, ended, gen uint64) {
 	r.rmu.Lock()
 	defer r.rmu.Unlock()
-	r.reports = append(r.reports, resetReport{s, number, replaced})
+	r.reports = append(r.reports, resetReport{s, number, replaced, ended, gen})
 }
 
 // A live session gives the recovery processor its own consumer as the handle
@@ -77,7 +79,7 @@ func TestSession_ConsumerResetDoneReachesTheProcessorUnderTheSessionID(t *testin
 
 	rec.rmu.Lock()
 	defer rec.rmu.Unlock()
-	if len(rec.reports) != 1 || rec.reports[0] != (resetReport{id, 21, false}) {
+	if len(rec.reports) != 1 || rec.reports[0] != (resetReport{id, 21, false, 0, 0}) {
 		t.Fatalf("reports = %+v, want session %s number 21 not replaced", rec.reports, id)
 	}
 }

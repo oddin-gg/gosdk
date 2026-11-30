@@ -309,7 +309,7 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		if l.late {
 			m.seenLate(t, l, mono)
 		}
-		if quiet && m.current(s, l, mono) && !s.replay.busy() {
+		if quiet && m.bound(s) && !s.replay.busy() {
 			m.lateFound(t, l, l.checkpoint, mono)
 		}
 		switch {

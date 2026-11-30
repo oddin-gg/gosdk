@@ -50,6 +50,11 @@ const (
 // by the broker.
 type QueueEnvelope struct {
 	Msg *types.QueueMessage
+	// Gen is the generation of the queue the delivery was taken from: 1 for the
+	// first channel the consumer bound, and one more for each channel that
+	// replaced a lost or reset one. It is the consumer's own count, and says
+	// which queue the delivery is evidence of whatever order it is handled in.
+	Gen uint64
 	// Ack acknowledges the underlying delivery (idempotence is NOT
 	// provided — call at most once). Errors are logged inside; nil only
 	// in tests that fabricate envelopes.
@@ -105,7 +110,8 @@ type ChannelConsumer struct {
 	// recovery layer takes the producers this consumer serves down and
 	// recovers from what the session had finished, so no alive processed
 	// after the loss can move the recovery past the gap.
-	onChannelLost func(mi types.MessageInterest, lostAt time.Time)
+	// gen is the generation of the channel that was lost.
+	onChannelLost func(mi types.MessageInterest, lostAt time.Time, gen uint64)
 
 	// onChannelRestored, when set, is called from run() right after a
 	// lost channel has been re-declared and re-bound — before any
@@ -113,12 +119,14 @@ type ChannelConsumer struct {
 	// recovery back until every lost consumer in the producer's scope
 	// has reported this: a replay published before the queue exists
 	// routes nowhere, and its snapshot_complete with it.
-	onChannelRestored func()
+	// gen is the generation of the replacement.
+	onChannelRestored func(gen uint64)
 
 	// onChannelBound, when set, is called once from Open, after the first
 	// channel is created and before the loop that can lose it starts: the
 	// queue is bound, and no loss is reported before this returns.
-	onChannelBound func()
+	// gen is the generation of the first channel.
+	onChannelBound func(gen uint64)
 
 	// onConsumerGone, when set, is called once when run() exits for
 	// good (close, drain, or a reopen abandoned on ctx). A consumer that
@@ -131,8 +139,12 @@ type ChannelConsumer struct {
 	// channel to close (never opened, closed, shutting down or draining),
 	// in which case nothing was reopened. For true it runs on run()'s
 	// goroutine after the queue is bound again and before the new
-	// channel's watcher is armed; for false it runs on Reset's caller.
-	onResetDone func(number uint64, replaced bool)
+	// channel's watcher is armed; for false it runs on Reset's caller. ended is
+	// the generation of the channel the reset closed and gen the generation of
+	// the channel that is bound now: for replaced they differ by one, and for a
+	// reset that replaced nothing both are the generation current then (0 when no
+	// channel was ever bound).
+	onResetDone func(number uint64, replaced bool, ended, gen uint64)
 
 	// Channel-loss log throttle, guarded by lossMu (the watcher and run
 	// goroutines both report). A peer that cancels the consumer as fast
@@ -192,6 +204,13 @@ type ChannelConsumer struct {
 	// while a Reset is closing the channel, after the Reset moved resetEpoch.
 	// Guarded by mu.
 	chanEpoch uint64
+
+	// gen is the generation of the current channel: 1 once the first is bound,
+	// and one more at each install of a replacement, a loss's or a reset's. Every
+	// delivery of a channel carries the generation it was installed with, and the
+	// hooks of its loss, its restoring and the reset that replaced it report it.
+	// Guarded by mu.
+	gen uint64
 
 	// resetSig is closed by the Reset that begins a round, and replaced
 	// (by nil, made again on demand) when that round's replacement is
@@ -266,14 +285,14 @@ var errConsumerClosed = errors.New("feed: consumer closed")
 // consumer's message interest, so the recovery layer can scope its
 // reaction to the producers this consumer serves, and the instant the
 // loss was detected. Must be called before Open.
-func (c *ChannelConsumer) SetChannelLostHook(fn func(mi types.MessageInterest, lostAt time.Time)) {
+func (c *ChannelConsumer) SetChannelLostHook(fn func(mi types.MessageInterest, lostAt time.Time, gen uint64)) {
 	c.onChannelLost = fn
 }
 
 // SetChannelRestoredHook installs the callback run() invokes after a
 // lost channel has been re-declared and re-bound (see onChannelRestored).
 // Must be called before Open.
-func (c *ChannelConsumer) SetChannelRestoredHook(fn func()) { c.onChannelRestored = fn }
+func (c *ChannelConsumer) SetChannelRestoredHook(fn func(gen uint64)) { c.onChannelRestored = fn }
 
 // ReportChannelBound tells the bound hook that the consumer's queue is bound. Open
 // calls it once; it is exported so the session's wiring can be exercised without a
@@ -282,13 +301,16 @@ func (c *ChannelConsumer) ReportChannelBound() {
 	if c.onChannelBound == nil || c.gone.Load() {
 		return
 	}
-	c.onChannelBound()
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
+	c.onChannelBound(gen)
 }
 
 // SetChannelBoundHook installs the callback Open invokes once the first
 // channel's queue is declared and bound, before the loop that can report its
 // loss starts. Must be called before Open.
-func (c *ChannelConsumer) SetChannelBoundHook(fn func()) { c.onChannelBound = fn }
+func (c *ChannelConsumer) SetChannelBoundHook(fn func(gen uint64)) { c.onChannelBound = fn }
 
 // SetConsumerGoneHook installs the callback run() invokes once on its
 // final exit (see onConsumerGone). Must be called before Open.
@@ -296,7 +318,7 @@ func (c *ChannelConsumer) SetConsumerGoneHook(fn func()) { c.onConsumerGone = fn
 
 // SetChannelResetDoneHook installs the callback that reports the end of a
 // Reset (see onResetDone). Must be called before Open.
-func (c *ChannelConsumer) SetChannelResetDoneHook(fn func(number uint64, replaced bool)) {
+func (c *ChannelConsumer) SetChannelResetDoneHook(fn func(number uint64, replaced bool, ended, gen uint64)) {
 	c.onResetDone = fn
 }
 
@@ -324,6 +346,9 @@ func (c *ChannelConsumer) ReportChannelLost(lostAt time.Time) {
 	if c.messageInterest != nil {
 		mi = *c.messageInterest
 	}
+	// the channel lost is the one installed: its replacement is installed after
+	// the watcher is joined, which is after this report
+	gen := c.gen
 	c.mu.Unlock()
 
 	c.lossMu.Lock()
@@ -341,7 +366,7 @@ func (c *ChannelConsumer) ReportChannelLost(lostAt time.Time) {
 	}
 	c.lossMu.Unlock()
 
-	c.onChannelLost(mi, lostAt)
+	c.onChannelLost(mi, lostAt, gen)
 }
 
 // minChannelDwell is how long a freshly (re)opened channel must have
@@ -528,6 +553,7 @@ func (c *ChannelConsumer) Open(ctx context.Context, routingKeys []string, messag
 	c.outgoing = make(chan QueueEnvelope)
 	c.current = ch
 	c.chanEpoch = c.resetEpoch.Load()
+	c.gen++
 
 	// Loop ctx must outlive the caller's Open ctx (which bounded the
 	// first channel setup only). WithoutCancel propagates caller metadata
@@ -780,8 +806,9 @@ func (c *ChannelConsumer) isResetting() bool {
 func (c *ChannelConsumer) Reset(number uint64) {
 	c.mu.Lock()
 	if c.outgoing == nil || c.shutdown || c.gone.Load() || c.draining() {
+		gen := c.gen
 		c.mu.Unlock()
-		c.reportResetDone(number, false)
+		c.reportResetDone(number, false, gen, gen)
 		return
 	}
 	joined := len(c.resetting) > 0
@@ -819,9 +846,9 @@ func (c *ChannelConsumer) resetSignal() <-chan struct{} {
 	return c.resetSignalLocked()
 }
 
-func (c *ChannelConsumer) reportResetDone(number uint64, replaced bool) {
+func (c *ChannelConsumer) reportResetDone(number uint64, replaced bool, ended, gen uint64) {
 	if c.onResetDone != nil {
-		c.onResetDone(number, replaced)
+		c.onResetDone(number, replaced, ended, gen)
 	}
 }
 
@@ -1014,6 +1041,8 @@ func (c *ChannelConsumer) run(ctx context.Context, deliveries <-chan amqp.Delive
 		}
 		c.current = ch
 		c.chanEpoch = c.resetEpoch.Load()
+		c.gen++
+		gen := c.gen
 		finished := c.resetting
 		c.resetting = nil
 		c.resetSig = nil
@@ -1036,10 +1065,10 @@ func (c *ChannelConsumer) run(ctx context.Context, deliveries <-chan amqp.Delive
 		// A reset alone told no loss, so there is nothing to restore; its own
 		// report follows the same rule.
 		if lossTold && c.onChannelRestored != nil {
-			c.onChannelRestored()
+			c.onChannelRestored(gen)
 		}
 		for _, number := range finished {
-			c.reportResetDone(number, true)
+			c.reportResetDone(number, true, gen-1, gen)
 		}
 		watch = c.watchChannel(ctx, ch)
 	}
@@ -1053,6 +1082,7 @@ func (c *ChannelConsumer) consume(ctx context.Context, deliveries <-chan amqp.De
 	// the deliveries taken meanwhile still belong to the closed channel.
 	c.mu.Lock()
 	epoch := c.chanEpoch
+	gen := c.gen
 	c.mu.Unlock()
 	for {
 		// Hard bound on post-drain intake: in the main select below,
@@ -1101,7 +1131,7 @@ func (c *ChannelConsumer) consume(ctx context.Context, deliveries <-chan amqp.De
 			// not-admitted paths settle explicitly below since their ack
 			// closure never fires.
 			c.addUnsettled()
-			if !c.admit(ctx, sig, d, QueueEnvelope{Msg: qm, Ack: c.ackFunc(d, epoch)}) {
+			if !c.admit(ctx, sig, d, QueueEnvelope{Msg: qm, Gen: gen, Ack: c.ackFunc(d, epoch)}) {
 				c.settleOne()
 				return
 			}

@@ -70,7 +70,7 @@ func (n *netFeed) staleRun(session int, age, limit time.Duration, until func() b
 			n.aliveBoth()
 		}
 		at := n.now().Add(-n.preSkew - age)
-		n.m.processed(sid(session), pre, at, at, n.stamp(), n.requestID)
+		n.m.processed(sid(session), n.gen(session), pre, at, at, n.stamp(), n.requestID)
 		if beforeTheTick && until() {
 			return second
 		}
@@ -113,7 +113,7 @@ func (f *feed) reportReset(replaced bool) {
 		f.t.Fatal("no reset was asked for")
 	}
 	last := len(f.out.resets) - 1
-	f.m.resetDone(f.out.resets[last], f.out.resetNumbers[last], replaced)
+	f.resetDoneOf(f.out.resets[last], f.out.resetNumbers[last], replaced)
 }
 
 // resetsOf are the numbers of the session's sessions the machine asked to reset,
@@ -205,7 +205,7 @@ func TestNet_SessionAliveWithoutAPositiveTimestampIsNoSampleAndMovesNothing(t *t
 			if second%10 == 0 {
 				f.aliveBoth()
 			}
-			f.m.sessionAlive(sid(1), pre, stamp, stamp, f.stamp(), second%2 == 0, false)
+			f.m.sessionAlive(sid(1), f.gen(1), pre, stamp, stamp, f.stamp(), second%2 == 0, false)
 			f.m.tick()
 		}
 		expect(t, f.calls(), before, "requests, with the session's alives stamped "+stamp.String())
@@ -441,7 +441,7 @@ func TestNet_WhatTheResetDropsStartsWhereTheSessionWasWhenTheResetWasMade(t *tes
 	expectSessions(t, f.resetSessions(), []int{1}, "resets")
 	// the new channel delivers before the transport reports the reset done
 	later := f.now().Add(2 * time.Hour)
-	f.m.sessionAlive(sid(1), live, later, later, f.stamp(), true, false)
+	f.m.sessionAlive(sid(1), f.gen(1), live, later, later, f.stamp(), true, false)
 	f.resetDone()
 
 	expectTime(t, f.lastSnapshot(pre).after, preAt, "prematch from where session 1 was when the reset was made")
@@ -493,11 +493,11 @@ func TestNet_ResetWithTheTransportWhenTheSessionsChannelGoesStillCountsWhenItIsD
 	f.accept(f.lastSnapshot(live))
 	expectSessions(t, f.resetSessions(), []int{1}, "resets")
 
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	f.alive(pre)
 	f.alive(live)
 	// the reset opens the new channel, and then reports itself done
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	expect(t, f.calls(), before+2, "requests while the reset may still drop the new channel's queue")
 	f.resetDone()
 	expect(t, f.calls(), before+4, "requests once it is done")
@@ -661,15 +661,15 @@ func TestNet_ReportOfNoResetUnderWayChangesNothing(t *testing.T) {
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
 	// while it still waits for the API, a report with the number it will have
 	f.accept(preReq)
-	f.m.resetDone(sid(1), 1, true)
-	f.m.resetDone(sid(1), 0, true)
+	f.resetDoneOf(sid(1), 1, true)
+	f.resetDoneOf(sid(1), 0, true)
 	expect(t, f.calls(), before+2, "requests before the reset is made")
 	f.accept(liveReq)
 	number := f.out.resetNumbers[len(f.out.resetNumbers)-1]
-	f.m.resetDone(sid(1), number+1, true)
-	f.m.resetDone(sid(1), 0, true)
+	f.resetDoneOf(sid(1), number+1, true)
+	f.resetDoneOf(sid(1), 0, true)
 	expect(t, f.calls(), before+2, "requests after reports of other resets")
-	f.m.resetDone(sid(1), number, true)
+	f.resetDoneOf(sid(1), number, true)
 	expect(t, f.calls(), before+4, "requests after its own report")
 }
 
@@ -677,7 +677,7 @@ func TestNet_ReportOfNoResetUnderWayChangesNothing(t *testing.T) {
 func TestNet_ResetWithTheTransportWhenTheConnectionGoesStillCountsWhenItIsDone(t *testing.T) {
 	f := resetUnderWay(t)
 	before := f.calls() - 2
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	f.alive(live)
@@ -784,7 +784,7 @@ func TestNet_SampleTakenBeforeTheCompletionButHandledAfterItIsStillTheRecoverys(
 	f.complete(recovery, 1, 2)
 	completedAt := f.now()
 	taken := NewStamp(completedAt.Add(-time.Second), f.clock.Now().Mono()-time.Second)
-	f.m.processed(sid(2), pre, completedAt.Add(-oldAge-time.Second), completedAt.Add(-oldAge-time.Second), taken, 0)
+	f.m.processed(sid(2), f.gen(2), pre, completedAt.Add(-oldAge-time.Second), completedAt.Add(-oldAge-time.Second), taken, 0)
 	expect(t, f.stale(2, oldAge, 3*time.Minute, f.untilAsked(before)), 61, "seconds from the completion to the net's request")
 }
 
@@ -1052,7 +1052,7 @@ func TestNet_LostConnectionWhileAResetWaitsMakesNone(t *testing.T) {
 	f := upNet(t, all)
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
-	f.m.connectionDown()
+	f.connectionDown()
 	f.accept(f.lastSnapshot(pre))
 	f.accept(f.lastSnapshot(live))
 	expect(t, len(f.out.resets), 0, "resets")
@@ -1071,7 +1071,7 @@ func TestNet_LostConnectionWhileAResetWaitsWithAnAskedProducerDisabledIsNoFailur
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	f.cat.disabled[live] = true
-	f.m.connectionDown()
+	f.connectionDown()
 	f.accept(f.lastSnapshot(pre))
 	f.accept(f.lastSnapshot(live))
 	expect(t, len(f.out.resets), 0, "resets")
@@ -1096,7 +1096,7 @@ func (f *feed) monoStale(session, limit int, until func() bool) int {
 			f.alive(live)
 		}
 		at := f.now().Add(-oldAge)
-		f.m.processed(sid(session), pre, at, at, f.stamp(), 0)
+		f.m.processed(sid(session), f.gen(session), pre, at, at, f.stamp(), 0)
 		f.m.tick()
 		if until() {
 			return second
@@ -1189,7 +1189,7 @@ func TestNetClock_SampleTakenBeforeTheCompletionOnTheMonotonicClockIsTheRecovery
 	wall, mono := f.now(), f.clock.Now().Mono()
 	// taken a second before the completion, though the wall clock, set back since, has it after
 	at := wall.Add(-oldAge - time.Second)
-	f.m.processed(sid(2), pre, at, at, NewStamp(wall.Add(5*time.Second), mono-time.Second), 0)
+	f.m.processed(sid(2), f.gen(2), pre, at, at, NewStamp(wall.Add(5*time.Second), mono-time.Second), 0)
 	expect(t, f.monoStale(2, 300, func() bool { return len(f.out.calls) > before }), 61,
 		"seconds from the completion to the net's request: the window starts again")
 }
@@ -1306,8 +1306,8 @@ func TestNet_PausedWhileARecoveryIsInFlightWhoseGapWentWithItsSession(t *testing
 	f.open(2, all)
 	f.startFeed()
 	f.bothUp(1, 2)
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
 	f.accept(preReq)
 	f.accept(liveReq)
@@ -1331,11 +1331,11 @@ func TestNet_PausedWhileAGapIsOpenWithNoRecoveryInFlight(t *testing.T) {
 	f.open(2, all)
 	f.startFeed()
 	f.bothUp(1, 2)
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	before := f.calls()
 	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request while session 2 awaits its channel")
 
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	f.complete(f.lastSnapshot(pre), 1, 2)
 	f.complete(f.lastSnapshot(live), 1, 2)
 	after := f.calls()
@@ -1549,8 +1549,8 @@ func TestNet_ChannelLostWhileTheResetWaitsCancelsIt(t *testing.T) {
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
 	f.accept(preReq)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending after the loss")
 	// the loss is no cancellation by the net: the recoveries given up for it find no
 	// reset to cancel, so the net's backoff does not start
@@ -1577,8 +1577,8 @@ func TestNet_StaleWindowDoesNotCountTheTimeOfARecoveryThatTookNoSampleOfTheLane(
 
 	// session 2 loses its channel: a recovery of each producer runs, and session 1
 	// takes nothing of them
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	for range 3 {
 		f.clock.advance(10 * time.Second)
 		f.aliveBoth()
@@ -1598,7 +1598,7 @@ func TestNet_BacklogBeyondTheWindowOfASilentProducerHoldsTheNetBackWithoutLaggin
 	f.runFor(70 * time.Minute)
 	// the session is up to date with prematch, and has taken nothing of live
 	at := f.now()
-	f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
+	f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
 	f.noLiveAlives = true
 	before := f.calls()
 	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
@@ -1629,7 +1629,7 @@ func (n *netFeed) finishedUpTo(session, producer int, at time.Time) {
 // checkpoint of that producer is as young as can be.
 func (n *netFeed) freshLive() {
 	at := n.now().Add(-n.liveSkew)
-	n.m.processed(sid(1), live, at, at, n.stamp(), 0)
+	n.m.processed(sid(1), n.gen(1), live, at, at, n.stamp(), 0)
 }
 
 // ---- the window's margin
@@ -1793,8 +1793,8 @@ func TestNet_LaggingStaysWhileAnotherLaneOfTheSessionIsStillAboveTheLimit(t *tes
 			f.aliveBoth()
 		}
 		at := f.now().Add(-70 * time.Minute)
-		f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
-		f.m.processed(sid(1), live, at, at, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), live, at, at, f.stamp(), 0)
 		f.m.tick()
 	}
 	expect(t, f.lagging(1), true, "the session lags")
@@ -1811,7 +1811,7 @@ func TestNet_LaggingStaysWhileAnotherLaneOfTheSessionIsStillAboveTheLimit(t *tes
 // freshLiveOf is session 1 taking a live message of the producer as of now.
 func (n *netFeed) freshLiveOf(producer int) {
 	at := n.now()
-	n.m.processed(sid(1), producer, at, at, n.stamp(), 0)
+	n.m.processed(sid(1), n.gen(1), producer, at, at, n.stamp(), 0)
 }
 
 // ---- the pause after a cancelled reset
@@ -1876,7 +1876,7 @@ func twoSessionNet(t *testing.T) *netFeed {
 // until that queue is back: the net waits for it, without lagging, a gap or a request.
 func TestNet_DoesNotStartAResetWhileAnotherSessionsQueueOfAProducerIsNotBound(t *testing.T) {
 	f := twoSessionNet(t)
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	before := f.calls()
 	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
 	expect(t, f.calls(), before, "requests")
@@ -1889,7 +1889,7 @@ func TestNet_DoesNotStartAResetWhileAnotherSessionsQueueOfAProducerIsNotBound(t 
 	}
 
 	// once the queue is back and recovered, the net acts on a later sample
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	f.complete(f.lastSnapshot(live), 1, 2)
 	f.complete(f.lastSnapshot(pre), 1, 2)
 	after := f.calls()
@@ -1962,12 +1962,12 @@ func TestNet_GapOfARealLossJoiningTheNetsStaysAfterTheResetIsCancelled(t *testin
 	l := s.lane(pre)
 	expect(t, l.gap != nil && l.gap.pendingReset, true, "the net's gap open")
 	checkpoint := l.checkpoint
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	expect(t, l.gap != nil, true, "a gap after the loss")
 	expect(t, l.gap.pendingReset, false, "the gap is not the net's after a real loss joined it")
 	f.m.cancelReset(s, f.m.mono())
 	expect(t, l.gap != nil, true, "a gap after the net's cancel")
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	expectTime(t, f.lastSnapshot(pre).after, checkpoint, "where the recovery after the loss starts")
 }
 
