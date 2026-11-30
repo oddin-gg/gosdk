@@ -378,7 +378,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   one is ignored, with a WARN.
 - **When it completes.** A recovery completes once every subscription that
   receives the producer has taken its `snapshot_complete`; a gap opened
-  meanwhile asks for one more, and the producer comes up when none is open. A
+  meanwhile asks for one more, and the producer comes up when none is open. A producer the
+  client had disabled when that happened comes up at the first tick after it is
+  enabled again, if nothing is missing. A
   subscription of the `SystemAliveOnly` interest has no lane and is not waited
   for. A producer no subscription receives has nothing to recover: it comes up
   on a fresh alive.

@@ -97,6 +97,7 @@ func (m *machine) tick() {
 				m.markDown(t, causeAliveIntervalViolation)
 			}
 			m.checkDelay(t, mono)
+			m.upIfNothingMissing(t)
 		}
 		m.maybeRequest(t, mono)
 	}

@@ -2305,6 +2305,12 @@ func (m *machine) underwayFor(t *track) bool {
 // away with a closed session, or for a lost connection that no session it has now
 // missed anything of. Not once the feed is closing: a request refused or a
 // connection back then recovered nothing.
+//
+// The tick calls it for every enabled producer too: what would have brought a
+// producer up, its recovery completing or its channel back, may have come while
+// the client had it disabled, and the status of a disabled producer is left alone.
+// Enabling is no event of the machine's, so the tick, which walks the enabled
+// producers, is where it is seen.
 func (m *machine) upIfNothingMissing(t *track) {
 	if t.down &&
 		m.connected &&
