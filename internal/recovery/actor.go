@@ -42,7 +42,8 @@ import (
 //
 // The actor looks at the clock once a second, whatever else it is doing: the
 // ticker counts on the monotonic clock, so a step of the wall clock neither
-// stops the ticks nor makes them come in a burst.
+// stops the ticks nor makes them come in a burst. It handles the samples already
+// queued first, a turn of them at most, so that the look sees a late one that waits.
 //
 // The REST requests run on goroutines of their own, bounded by the actor's
 // lifetime, never here, and their outcomes come back as facts.
@@ -545,10 +546,11 @@ func (a *recoveryActor) run() {
 // would have handled at once anyway. A close signalled meanwhile stops that drain, and the
 // tick is not handled: the facts left are the close's, and no deadline is judged without them.
 //
-// The samples already queued are seen by the tick's look at the clock too: a late one still
-// queued must not let a delay recovery go out into the backlog it shows. They yield to an
-// essential fact as always, and are bounded by a turn, so a flood of them cannot hold the
-// tick back.
+// The samples already queued are handled next, before the look at the clock: a late one that
+// is queued must not let a delay recovery go out into the backlog it shows. They yield to an
+// essential fact as everywhere, so none is handled before one posted earlier and none when an
+// essential fact waits, and a turn bounds them, so a flood of samples cannot hold the tick
+// back. A sample posted after this look at the queue is the machine's to meet after the tick.
 func (a *recoveryActor) tickTurn() {
 	a.drainEssentialUpTo(a.essentialQueued())
 	if a.stopping() {

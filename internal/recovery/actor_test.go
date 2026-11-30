@@ -2230,3 +2230,74 @@ func TestActor_TickIsNotHandledWhenTheCloseInterruptsItsDrain(t *testing.T) {
 	expect(t, strings.Join(kinds(h.all()), " "), "factChannelReopened", "the facts handled in the tick's turn")
 	expect(t, r.a.essentialQueued(), 1, "facts left for the close")
 }
+
+// The samples already queued are handled before the tick looks at the clock, so a late
+// one that waits is seen by the delay check of that tick.
+func TestActor_TickHandlesTheSamplesAlreadyQueuedFirst(t *testing.T) {
+	r := newActorRig(t)
+	h := r.record()
+	for range 3 {
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
+	}
+	r.a.tickTurn()
+	got := kinds(h.all())
+	want := []string{"factProcessed", "factProcessed", "factProcessed", "factTick"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("handled %v, want %v", got, want)
+	}
+}
+
+// A sample never goes before an essential fact. The one queued when the tick fired is the
+// tick's to handle first, then the samples; one posted while the tick's turn runs waits for
+// the drain after the tick, and so do the samples behind it: the tick handles none of them,
+// and the turn that follows takes the essential fact, then the samples.
+func TestActor_TickHandlesNoSampleBeforeAnEssentialFactThatWaits(t *testing.T) {
+	r := newActorRig(t)
+	h := r.record()
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
+	r.a.tickTurn()
+	if got, want := kinds(h.all()), []string{"factChannelLost", "factProcessed", "factTick"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("handled %v at the tick with the essential fact queued before it, want %v", got, want)
+	}
+
+	r = newActorRig(t)
+	var order []string
+	posted := false
+	r.a.setBeforeHandle(func(f fact) {
+		order = append(order, kinds([]fact{f})[0])
+		if !posted {
+			posted = true
+			r.a.postEssential(factChannelReopened{session: sid(1), gen: 2})
+		}
+	})
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+	r.a.postSample(factProcessed{gen: 2, session: sid(1), producer: liveID, taken: r.stamp()})
+	r.a.tickTurn()
+	if got, want := order, []string{"factChannelLost", "factTick"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("handled %v at the tick with an essential fact posted during its turn, want %v", got, want)
+	}
+	r.drainAll()
+	want := []string{"factChannelLost", "factTick", "factChannelReopened", "factProcessed"}
+	if fmt.Sprint(order) != fmt.Sprint(want) {
+		t.Fatalf("handled %v, want %v", order, want)
+	}
+}
+
+// A flood of samples does not hold the tick back: it takes a turn of them, no more, and
+// the rest wait for the turns after it.
+func TestActor_TickIsNotStarvedByAFloodOfSamples(t *testing.T) {
+	r := newActorRig(t)
+	h := r.record()
+	for range samplesPerTurn * 3 {
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
+	}
+	r.a.tickTurn()
+	got := kinds(h.all())
+	if len(got) != samplesPerTurn+1 || got[len(got)-1] != "factTick" {
+		t.Fatalf("handled %d facts, the last %q, want %d samples and then the tick", len(got), got[len(got)-1], samplesPerTurn)
+	}
+	if left := len(r.a.samples); left != samplesPerTurn*2 {
+		t.Fatalf("%d samples left, want %d", left, samplesPerTurn*2)
+	}
+}
