@@ -1235,3 +1235,50 @@ func TestDelay_ReplayOfAFailedRecoveryEnds(t *testing.T) {
 	f.live(1, pre, 22*time.Second)
 	expect(t, laneOf(f, 1, pre).lateSet, true, "generated after it ended")
 }
+
+// ---- the producer is not up while a lane keeps a late start
+
+// A late delivery sets the lane's late start between two ticks, while the producer's
+// delay flag still holds what the last tick found: a recovery of another reason that
+// completes then does not bring the producer up. It stays down for the processing
+// delay until the lane is on time again and what it may have missed is recovered.
+func TestDelay_CompletionBetweenTicksKeepsTheProducerDownForALateStart(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	tr := f.m.byID[pre]
+	f.live(1, pre, lateBy) // no tick since: the delay flag is still false
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	expect(t, laneOf(f, 1, pre).lateSet, true, "the lane keeps a late start")
+	expect(t, tr.delayed, false, "the last tick found no delay")
+	f.snapshotComplete(1, pre, r.requestID)
+	expect(t, tr.down, true, "a completion does not bring it up")
+	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "it is down for the delay")
+	f.advance(10 * time.Millisecond)
+	expect(t, tr.down, true, "and stays down at the tick")
+	// the lane is on time again: it asks from its late start, and the producer is up when that completes
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, f.lastSnapshot(pre).requestID != r.requestID, true, "asked for what the lateness may have dropped")
+	expect(t, tr.down, true, "down until it completes")
+	f.complete(f.lastSnapshot(pre), 1)
+	expect(t, tr.down, false, "up")
+}
+
+// The same when the clock offset lapses: the delay flag is false because no age can be
+// judged, and the late start is still there when a recovery completes.
+func TestDelay_CompletionWithALapsedOffsetKeepsTheProducerDownForALateStart(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	f.advance(45 * time.Second) // no alive: the offset lapses and the producer goes silent
+	expect(t, tr.delayed, false, "no age can be judged")
+	expect(t, laneOf(f, 1, pre).lateSet, true, "the late start is kept")
+	f.alive(pre) // the producer is back; its gap is asked for
+	r := f.lastSnapshot(pre)
+	f.complete(r, 1)
+	expect(t, laneOf(f, 1, pre).lateSet, true, "the lane has given no evidence since")
+	expect(t, tr.down, true, "not up")
+	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "down for the delay")
+}

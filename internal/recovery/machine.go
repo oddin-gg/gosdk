@@ -2731,9 +2731,12 @@ func (m *machine) subscribedNow(t *track) bool {
 const unknownEpoch = ^uint64(0)
 
 // bringUp says nothing is missing any more: the producer is up, unless a session
-// processes it late, which keeps it down for that until the session catches up.
+// processes it late, or keeps where it was late from (a late delivery since the last
+// tick, a clock offset that lapsed), which holds it down for that until the session is
+// on time again and what its queue may have lost is recovered. Every way up but the delay
+// check's own, which reads the same, goes through here.
 func (m *machine) bringUp(t *track, cause statusCause) {
-	if t.delayed {
+	if t.delayed || m.anyLateStart(t) {
 		m.markDown(t, causeProcessingDelay)
 	} else {
 		m.markUp(t, cause)
