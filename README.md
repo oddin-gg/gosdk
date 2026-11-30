@@ -569,17 +569,19 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   plus `WithAMQPPrefetch` is itself cut at its head, and no recovery can refill
   that; size the limit for the replay a delay of a few `WithMaxInactivity` makes.
   A queue limit that keeps the age under `WithMaxInactivity` is not seen at all.
-  **Known limits.** The SDK takes each delivery's stamp on the consuming goroutine and
-  handles it on the recovery actor, and it cannot tell three orderings between them from
-  the right one without each delivery carrying its queue's generation and each
-  snapshot_complete the consumer's own stamp: a delivery of a replacement queue that the
-  actor handles before the fact that announces the replacement is not counted as evidence
-  of that queue; a live message the consumer takes between seeing snapshot_complete and
-  the actor handling it is counted as queued behind the replay; and a late message still
-  queued when a recovery for a subscription that is on time again goes out is handled
-  after the recovery was sent. Each costs one delay recovery that is not asked for, or one that is sent into
-  a backlog, and the subscription and the producer end in the normal state, up once the
-  recoveries complete. A replay that another client asks for on a shared feed delays this
+  **Known limits.** Each delivery carries the generation of the queue it was taken from,
+  and each snapshot_complete the stamp it was taken at, so the order in which the
+  recovery actor handles them says nothing different from the order they were taken in:
+  a delivery of a replacement queue counts as evidence of it whether it is handled before
+  or after the fact that announces the replacement, one of a queue that is gone does not,
+  and a live message taken after snapshot_complete is not behind its replay however late
+  the actor handles it. One ordering remains. The actor handles the messages already
+  queued before each look at the clock, but a late message that has not reached its queue
+  by then, or that waits behind an essential fact, behind more than one turn of a flood of
+  messages (1000), or was dropped from a full queue, is handled after a recovery for a
+  subscription that is on time again went out. That recovery is sent into a backlog, one
+  at most a minute, and the subscription and the producer end in the normal state, up once
+  the recoveries complete. A replay that another client asks for on a shared feed delays this
   client's live messages as a local replay does, but the SDK knows only its own requests:
   it takes that delay for possible loss, and one recovery follows when the subscription is
   on time again.

@@ -1051,7 +1051,9 @@ type recoveryActor struct {
 
 The actor takes the essential facts first, then the commands, then the samples;
 the lesser queues yield as soon as an essential fact waits, so nothing posted after
-an essential fact is handled before it. It looks at the clock every second.
+an essential fact is handled before it. It looks at the clock every second, and handles
+the samples already queued (a turn of them at most, none while an essential fact waits)
+first, so the look sees a late sample that waits.
 
 The machine models, per producer and per session of the client with a lane, a
 checkpoint (the newest live message or subscribed alive the session finished) and
@@ -1093,16 +1095,23 @@ is achieved structurally instead:
   - `observeLate`, run on each delivery before it moves the checkpoint and apart from the
     newest-sample bookkeeping, records one over `MaxInactivity` old by the producer's clock
     with the offset fresh. A delivery counts when `session.replay.counts` says so, and the
-    lane's queue is the current one (`machine.current`: the channel not lost, no reset
-    under way, taken at or after `lane.queueSince`, which `loseLane` and `channelReopened`
-    set). A late delivery of a queue that is gone records nothing, however late it is
-    handled, and neither moves `lane.lastAt` (which is kept monotonic) nor sets an age.
+    delivery is of the session's current queue (`machine.current`: its generation is
+    later than the newest queue the session was told is gone, `session.deadGen`, and while
+    a reset is under way later than the newest it was told is bound, `session.gen`: the
+    one it knows is being replaced). Each delivery carries the generation of the channel
+    the consumer took it from, and `channelLost`, `channelReopened` and `resetDone` the
+    generation they end or begin, so the order the actor handles them in does not matter.
+    A late delivery of a queue that is gone records nothing, however late it is
+    handled, and neither moves `lane.lastAt` (which is kept monotonic) nor sets an age;
+    its checkpoint, and the recovery it is heard for, move as for any delivery.
+    `lane.evGen` is the newest generation the lane took evidence from: the end of an older
+    queue (`loseLane`) takes none of it away.
   - `session.replay` is the session's own record of the replays delivered to its queue,
     which is one for every producer it receives: the snapshots of a recovery of any of
     them (`request`) and of an event recovery it awaits (`issueEvent`) are queued with
     the live messages of all. It keeps the request ids whose replay has not reached the
-    session (`open`; `snapshotComplete`, `endReplays` for a failed recovery and
-    `endEvent` close one), when the episode began (`issued`: the first request of
+    session (`open`; `snapshotComplete`, at the stamp the session took the marker at, not when the
+    actor handles it, `endReplays` for a failed recovery and `endEvent` close one), when the episode began (`issued`: the first request of
     overlapping ones), and the monotonic time it ended (`end`, `prevEnd` for the episode
     before): a message's generation time is taken to that clock with its own producer's
     offset. A delivery of any producer taken before the episode counts (it was ahead of
