@@ -245,6 +245,41 @@ func TestGunzipBody_InflationStopsAtCap(t *testing.T) {
 	}
 }
 
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+// Exactly MaxFeedMessageBytes+1 bytes are inflated, not one more, however
+// large the body decodes to (counted between the gzip reader and the bound).
+func TestGunzipBody_InflatesNoMoreThanLimitPlusOne(t *testing.T) {
+	for name, body := range map[string][]byte{
+		"zeros 64 MiB":    gz(t, make([]byte, 64<<20)),
+		"over by one":     gz(t, make([]byte, 8<<20+1)),
+		"corrupt trailer": func() []byte { b := gz(t, make([]byte, 64<<20)); b[len(b)-8] ^= 1; return b }(),
+	} {
+		var cr *countingReader
+		_, err := gunzipBody(body, func(r io.Reader) io.Reader { cr = &countingReader{r: r}; return cr })
+		if !errors.Is(err, ErrPayloadTooLarge) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if cr.n != 8<<20+1 {
+			t.Errorf("%s: %d bytes inflated, want exactly %d", name, cr.n, 8<<20+1)
+		}
+	}
+	// At the limit the whole body is inflated and no more.
+	var cr *countingReader
+	if _, err := gunzipBody(gz(t, make([]byte, 8<<20)), func(r io.Reader) io.Reader { cr = &countingReader{r: r}; return cr }); err != nil || cr.n != 8<<20 {
+		t.Errorf("at the limit: %d bytes, %v", cr.n, err)
+	}
+}
+
 // The standard library's gzip reader reads a header name or comment into a
 // 512-byte buffer, so one that does not end within it is refused; the feed's
 // writer sets neither. Pinned so that a change of the library shows up.

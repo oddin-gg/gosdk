@@ -38,7 +38,12 @@ func IsGzipEncoding(contentEncoding string) bool {
 //     the cap; prefix holds the first MaxFeedMessageBytes+1 decoded bytes.
 //   - (nil, wrapped ErrBadGzip) for a damaged, cut short or reserved-flag
 //     header, a CRC or length mismatch, a second member or trailing bytes.
-func GunzipBody(body []byte) ([]byte, error) {
+func GunzipBody(body []byte) ([]byte, error) { return gunzipBody(body, nil) }
+
+// gunzipBody is GunzipBody; observe, when not nil, wraps the reader of the
+// inflated bytes right at the gzip reader, so that a test can count how much
+// was inflated (it must never exceed MaxFeedMessageBytes+1).
+func gunzipBody(body []byte, observe func(io.Reader) io.Reader) ([]byte, error) {
 	limit := MaxFeedMessageBytes
 	if len(body) > limit {
 		return nil, fmt.Errorf("xml: %w (%d bytes received)", ErrPayloadTooLarge, len(body))
@@ -57,7 +62,11 @@ func GunzipBody(body []byte) ([]byte, error) {
 	// first trailer, so what is left in src is checked below instead of
 	// being decoded as further members.
 	zr.Multistream(false)
-	decoded, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
+	var inflated io.Reader = zr
+	if observe != nil {
+		inflated = observe(zr)
+	}
+	decoded, err := io.ReadAll(io.LimitReader(inflated, int64(limit)+1))
 	if err != nil {
 		return nil, fmt.Errorf("xml: %w: stream", ErrBadGzip)
 	}

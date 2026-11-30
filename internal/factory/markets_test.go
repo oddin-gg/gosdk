@@ -1,8 +1,11 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
 	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
@@ -405,5 +408,53 @@ func TestResolveNames_DefaultResolves(t *testing.T) {
 	}
 	if built.outcomeCalls != 2 {
 		t.Fatalf("built outcome consulted the cache %d times, want 2", built.outcomeCalls)
+	}
+}
+
+func specifierLog(t *testing.T, in string) (map[string]string, []string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mf := MarketFactory{logger: log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))}
+	got := mf.extractSpecifiers(&in)
+	var lines []string
+	if buf.Len() > 0 {
+		lines = strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	}
+	return got, lines
+}
+
+// A specifiers value made of 100 000 separators gives the same (empty) map as
+// before and ONE bounded warning, however many fragments are malformed.
+func TestExtractSpecifiers_ManyMalformedFragmentsLogOnce(t *testing.T) {
+	in := strings.Repeat("|", 100_000) + "total=1.5|" + strings.Repeat("x", 1<<20) + "|a=b"
+	got, lines := specifierLog(t, in)
+	if len(got) != 2 || got["total"] != "1.5" || got["a"] != "b" {
+		t.Fatalf("map = %v", got)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("%d log lines, want 1", len(lines))
+	}
+	if len(lines[0]) > 1024 || strings.Contains(lines[0], strings.Repeat("x", 100)) {
+		t.Fatalf("line is %d bytes or holds the fragment: %.200s", len(lines[0]), lines[0])
+	}
+	if !strings.Contains(lines[0], "100001 malformed") || !strings.Contains(lines[0], "level=WARN") {
+		t.Fatalf("line lacks the count or the level: %s", lines[0])
+	}
+}
+
+func TestExtractSpecifiers_BadFragmentIsEscaped(t *testing.T) {
+	_, lines := specifierLog(t, "ok=1|bad\r\nlevel ERROR forged\x1b[31m")
+	if len(lines) != 1 {
+		t.Fatalf("%d log lines, want 1 (a raw CR/LF forged one): %q", len(lines), lines)
+	}
+	if strings.ContainsAny(lines[0], "\r\x1b") || !strings.Contains(lines[0], `\\r\\n`) {
+		t.Fatalf("not escaped: %q", lines[0])
+	}
+}
+
+func TestExtractSpecifiers_WellFormedLogsNothing(t *testing.T) {
+	got, lines := specifierLog(t, "score=1:1|opaque=a=b")
+	if len(got) != 2 || len(lines) != 0 {
+		t.Fatalf("map %v, log %q", got, lines)
 	}
 }

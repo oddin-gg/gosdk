@@ -6,6 +6,7 @@ import (
 
 	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
 	log "github.com/oddin-gg/gosdk/internal/log"
+	"github.com/oddin-gg/gosdk/internal/utils"
 	"github.com/oddin-gg/gosdk/types"
 )
 
@@ -99,6 +100,11 @@ func (m MarketFactory) extractSpecifiers(specifiers *string) map[string]string {
 		return result
 	}
 	parts := strings.Split(*specifiers, "|")
+	// Malformed fragments are counted and reported once per call, with a
+	// bounded escaped preview of the first: a specifiers value is
+	// publisher-controlled and may hold any number of fragments of any size.
+	var bad int
+	var firstBad string
 	for _, part := range parts {
 		// strings.Cut splits on the FIRST '=' so a specifier value
 		// containing '=' (e.g. an opaque base64-ish payload from a
@@ -107,10 +113,16 @@ func (m MarketFactory) extractSpecifiers(specifiers *string) map[string]string {
 		// length check rejected the whole specifier.
 		key, value, ok := strings.Cut(part, "=")
 		if !ok || key == "" {
-			m.logger.Warnf("bad specifier %s", part)
+			if bad == 0 {
+				firstBad = part
+			}
+			bad++
 			continue
 		}
 		result[key] = value
+	}
+	if bad > 0 {
+		m.logger.Warnf("bad specifiers: %d malformed fragment(s), first %s", bad, utils.IdentifierPreview(firstBad))
 	}
 	return result
 }

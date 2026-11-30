@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,6 +22,7 @@ import (
 
 	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
 	log "github.com/oddin-gg/gosdk/internal/log"
+	"github.com/oddin-gg/gosdk/internal/utils"
 	"github.com/oddin-gg/gosdk/types"
 )
 
@@ -109,9 +113,10 @@ func TestProcessDelivery_OtherEncodingsTakeThePlainPath(t *testing.T) {
 	}
 }
 
-// The ack and the epoch handling are those of the plain twin: the envelope
-// of a gzip delivery carries the ack and fires the delivery's Ack once, for
-// a message that parses and for one that is unparsable.
+// The envelope of a gzip delivery carries the ack, and the consumer fires
+// nothing on admission: the delivery's Ack fires once, when the envelope's Ack
+// is called, for a message that parses and for one that is unparsable. (The
+// late ack after a channel reset is pinned in channel_reset_test.go.)
 func TestConsume_Gzip_AckLikePlainTwin(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -291,65 +296,88 @@ func leaksExcept(out string, src, except []byte) []string {
 	return found
 }
 
-// The log line of a gzip body that could NOT be decoded names the level, the
-// route, the size received and the kind of failure, and holds nothing of the
-// body: no fragment of the compressed bytes, and no preview.
-func TestProcessDelivery_Gzip_UndecodableBodyLogHoldsNoBody(t *testing.T) {
-	var buf bytes.Buffer
-	c := newConsumerForProcessDelivery()
-	c.logger = log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))
+// recordHandler keeps every slog record whole: level, message and all
+// attributes, those added with With included.
+type recordHandler struct {
+	recs  *[]logRecord
+	attrs []slog.Attr
+}
 
-	// 36 bytes at the START of the decoded body, a multiple of 3 so that its
-	// base64 form is verbatim.
+type logRecord struct {
+	level slog.Level
+	msg   string
+	attrs map[string]string
+}
+
+func (h recordHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h recordHandler) Handle(_ context.Context, r slog.Record) error {
+	rec := logRecord{level: r.Level, msg: r.Message, attrs: map[string]string{}}
+	for _, a := range h.attrs {
+		rec.attrs[a.Key] = a.Value.String()
+	}
+	r.Attrs(func(a slog.Attr) bool { rec.attrs[a.Key] = a.Value.String(); return true })
+	*h.recs = append(*h.recs, rec)
+	return nil
+}
+func (h recordHandler) WithAttrs(as []slog.Attr) slog.Handler {
+	return recordHandler{recs: h.recs, attrs: append(slices.Clone(h.attrs), as...)}
+}
+func (h recordHandler) WithGroup(string) slog.Handler { return h }
+
+// The log record of a gzip body that could NOT be decoded is exactly: the
+// level, the message naming the route and the size received, and one
+// attribute with the reason. Nothing else: no preview, hash or fragment of
+// the body. A scan for fragments of the compressed bytes is the second line
+// of defence.
+func TestProcessDelivery_Gzip_UndecodableBodyLogHoldsNoBody(t *testing.T) {
+	var recs []logRecord
+	c := newConsumerForProcessDelivery()
+	c.logger = log.New(slog.New(recordHandler{recs: &recs}))
+
 	marker := []byte("ZQXMARKER-0123456789-abcdefghijklmno")
 	good := gzipBytes(t, marker)
 	broken := bytes.Clone(good)
 	broken[len(broken)-6] ^= 1
 	recv := make([]byte, 8<<20+1024)
 	copy(recv, good)
+	const notOne = "xml: feed payload is not a single valid gzip member: "
 
 	for _, tc := range []struct {
 		name string
 		body []byte
-		src  []byte // the decoded payload, when there is one
-		kind string
+		err  string // the error text the record must carry
 	}{
-		{"received over the limit", recv, marker, "bytes received"},
-		{"reserved flag", reservedFlagBody(good), marker, "reserved header flags"},
-		{"cut short", good[:len(good)-3], marker, "stream"},
-		{"damaged stream", broken, marker, "stream"},
-		{"second member", append(bytes.Clone(good), good...), marker, "bytes after the member"},
-		{"trailing bytes", append(bytes.Clone(good), 1, 2, 3, 4, 5, 6, 7, 8, 9), marker, "bytes after the member"},
+		{"received over the limit", recv, fmt.Sprintf("xml: feed payload exceeds size cap (%d bytes received)", len(recv))},
+		{"reserved flag", reservedFlagBody(good), notOne + "reserved header flags"},
+		{"cut short", good[:len(good)-3], notOne + "stream"},
+		{"damaged stream", broken, notOne + "stream"},
+		{"second member", append(bytes.Clone(good), good...), notOne + "bytes after the member"},
+		{"trailing bytes", append(bytes.Clone(good), 1, 2, 3, 4, 5, 6, 7, 8, 9), notOne + "bytes after the member"},
 	} {
-		buf.Reset()
+		recs = nil
 		qm := process(t, c, gzipDelivery(gzipBadRoute, "gzip", tc.body))
 		if qm.UnparsableMessage == nil {
 			t.Fatalf("%s: not unparsable", tc.name)
 		}
-		out := buf.String()
-		if lines := strings.Split(strings.TrimSpace(out), "\n"); len(lines) != 1 {
-			t.Fatalf("%s: %d log lines, want 1: %q", tc.name, len(lines), out)
+		if len(recs) != 1 {
+			t.Fatalf("%s: %d log records, want 1: %+v", tc.name, len(recs), recs)
 		}
-		if !strings.Contains(out, "level=ERROR") {
-			t.Errorf("%s: not logged at error level: %s", tc.name, out)
+		r := recs[0]
+		wantMsg := fmt.Sprintf("failed to decode gzip body route %s (%d bytes received)", utils.RoutePreview(gzipBadRoute), len(tc.body))
+		if r.level != slog.LevelError || r.msg != wantMsg {
+			t.Errorf("%s: record = %v %q, want ERROR %q", tc.name, r.level, r.msg, wantMsg)
 		}
-		if !strings.Contains(out, "alive.-.-.-.-") {
-			t.Errorf("%s: the line does not name the route: %s", tc.name, out)
+		wantAttrs := map[string]string{"err": utils.ErrorPreview(errors.New(tc.err))}
+		if !maps.Equal(r.attrs, wantAttrs) {
+			t.Errorf("%s: attributes = %v, want exactly %v", tc.name, r.attrs, wantAttrs)
 		}
-		if want := strconv.Itoa(len(tc.body)) + " bytes received"; !strings.Contains(out, want) {
-			t.Errorf("%s: the line does not say %q: %s", tc.name, want, out)
+		// Second line of defence: no fragment of the compressed bytes anywhere.
+		all := r.msg
+		for k, v := range r.attrs {
+			all += " " + k + "=" + v
 		}
-		if !strings.Contains(out, tc.kind) {
-			t.Errorf("%s: the line does not name the failure kind %q: %s", tc.name, tc.kind, out)
-		}
-		for _, f := range leaks(out, tc.src) {
-			t.Errorf("%s: the log holds a fragment of the decoded payload as %s", tc.name, f)
-		}
-		for _, f := range leaks(out, tc.body) {
-			t.Errorf("%s: the log holds a fragment of the compressed bytes as %s", tc.name, f)
-		}
-		if strings.Contains(out, string(tc.body[:min(len(tc.body), 64)])) {
-			t.Errorf("%s: the log holds the start of the body", tc.name)
+		for _, f := range leaks(all, tc.body) {
+			t.Errorf("%s: the record holds a fragment of the compressed bytes as %s", tc.name, f)
 		}
 	}
 }
@@ -434,6 +462,50 @@ func TestDeliveryBody_OverLimitRetainsSmallCopy(t *testing.T) {
 	}
 	if !bytes.Equal(body, want) {
 		t.Error("the decoded prefix changed with the retained bytes")
+	}
+}
+
+// retainedCap is the capacity of the raw bytes the unparsable envelope holds
+// (not what RawMessage() returns, which is a clone).
+func retainedCap(t *testing.T, u types.UnparsableMessage) int {
+	t.Helper()
+	f := reflect.ValueOf(u).FieldByName("rawMessage")
+	if !f.IsValid() {
+		t.Fatalf("no rawMessage field in %T", u)
+	}
+	return f.Cap()
+}
+
+// The envelope processDelivery returns holds its own small copy for a body
+// over the limit: overwriting the oversized input afterwards does not change
+// it, and its capacity is that of the copy (RawMessage() clones, so the
+// envelope itself is inspected).
+func TestProcessDelivery_OverLimitEnvelopeHoldsIndependentCopy(t *testing.T) {
+	c := newConsumerForProcessDelivery()
+	for _, enc := range []string{"", "gzip"} {
+		in := bytes.Repeat([]byte{'a'}, 8<<20+1024)
+		copy(in, gzipBytes(t, []byte(oddsChangeXML)))
+		want := bytes.Clone(in[:oversizedRetainBytes])
+		qm := process(t, c, gzipDelivery(gzipBadRoute, enc, in))
+		for i := range in {
+			in[i] = 'Z'
+		}
+		if got := qm.UnparsableMessage.RawMessage(); !bytes.Equal(got, want) {
+			t.Errorf("%q: the envelope changed with the oversized input", enc)
+		}
+		if n := retainedCap(t, qm.UnparsableMessage); n > oversizedRetainBytes {
+			t.Errorf("%q: the envelope holds a slice of capacity %d", enc, n)
+		}
+	}
+	// Decoded over the limit: the decoded buffer is not reachable from here,
+	// so the capacity of what the envelope holds is the proof.
+	big := bytes.Repeat([]byte{'a'}, 9<<20)
+	qm := process(t, c, gzipDelivery(gzipBadRoute, "gzip", gzipBytes(t, big)))
+	if got := qm.UnparsableMessage.RawMessage(); !bytes.Equal(got, big[:oversizedRetainBytes]) {
+		t.Error("decoded over the limit: not the decoded prefix")
+	}
+	if n := retainedCap(t, qm.UnparsableMessage); n > oversizedRetainBytes {
+		t.Errorf("decoded over the limit: the envelope holds a slice of capacity %d", n)
 	}
 }
 
