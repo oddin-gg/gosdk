@@ -408,11 +408,32 @@ func TestDeliveryBody_OverLimitRetainsSmallCopy(t *testing.T) {
 		}
 	}
 
-	// Decoded over the limit.
+	// Decoded over the limit: the retained bytes and the decoded prefix the
+	// caller keeps are independent copies (a three-index subslice would pin
+	// the 8 MiB decoded buffer in every queued unparsable message).
 	big := bytes.Repeat([]byte{'a'}, 9<<20)
-	raw := check("decoded", gzipDelivery(gzipBadRoute, "gzip", gzipBytes(t, big)))
+	body, raw, err := c.deliveryBody(gzipDelivery(gzipBadRoute, "gzip", gzipBytes(t, big)))
+	if !errors.Is(err, feedXML.ErrPayloadTooLarge) {
+		t.Fatalf("decoded over the limit: %v", err)
+	}
+	if len(body) != 8<<20+1 {
+		t.Fatalf("decoded prefix is %d bytes, want the limit plus one", len(body))
+	}
+	if len(raw) != oversizedRetainBytes || cap(raw) > oversizedRetainBytes || !bytes.Equal(raw, big[:len(raw)]) {
+		t.Fatalf("retained len %d cap %d, want a %d byte copy of the decoded prefix", len(raw), cap(raw), oversizedRetainBytes)
+	}
+	for i := range body {
+		body[i] = 'Z'
+	}
 	if !bytes.Equal(raw, big[:len(raw)]) {
-		t.Error("decoded over the limit: not the decoded prefix")
+		t.Error("the retained bytes changed with the decoded prefix")
+	}
+	want := bytes.Clone(body)
+	for i := range raw {
+		raw[i] = 'Y'
+	}
+	if !bytes.Equal(body, want) {
+		t.Error("the decoded prefix changed with the retained bytes")
 	}
 }
 

@@ -300,6 +300,10 @@ go func() {
 > message is the first 64 KiB of the bytes as received; a body that decodes
 > to more than the limit has the first 64 KiB of the decoded bytes as its
 > raw message; any other gzip failure keeps the body as received.
+>
+> Two limits: a gzip header name or comment over 511 bytes is refused as
+> unparsable (Go's gzip reader), and the size limit is on bytes, not on the
+> number of XML elements.
 
 ```go
 

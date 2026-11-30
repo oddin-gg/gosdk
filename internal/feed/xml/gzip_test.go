@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 )
@@ -220,22 +221,46 @@ func TestGunzipBody_Cap(t *testing.T) {
 	}
 }
 
-// A body of zeros many times the cap is stopped at cap+1 decoded bytes.
-func TestGunzipBody_HugeZerosStopAtCap(t *testing.T) {
+// Inflation STOPS at the limit: a body of zeros many times the limit whose
+// trailer is corrupt is refused for its size, with the bounded prefix. A
+// decoder that read on to the trailer would report the damaged stream.
+func TestGunzipBody_InflationStopsAtCap(t *testing.T) {
 	huge := gz(t, make([]byte, 64<<20))
 	if len(huge) > 8<<20 {
 		t.Fatalf("premise: compressed body is %d bytes", len(huge))
 	}
-	start := time.Now()
-	got, err := GunzipBody(huge)
-	if !errors.Is(err, ErrPayloadTooLarge) {
-		t.Fatalf("err = %v", err)
+	if _, err := GunzipBody(bytes.Clone(huge)); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("premise: intact body: %v", err)
 	}
-	if len(got) != 8<<20+1 {
-		t.Fatalf("decoded %d bytes, want exactly cap+1 = %d", len(got), 8<<20+1)
+	for _, i := range []int{len(huge) - 8, len(huge) - 4} { // CRC, length
+		bad := bytes.Clone(huge)
+		bad[i] ^= 0xff
+		got, err := GunzipBody(bad)
+		if !errors.Is(err, ErrPayloadTooLarge) || errors.Is(err, ErrBadGzip) {
+			t.Fatalf("corrupt trailer byte %d: err = %v, want ErrPayloadTooLarge", i, err)
+		}
+		if len(got) != 8<<20+1 {
+			t.Fatalf("decoded %d bytes, want exactly cap+1 = %d", len(got), 8<<20+1)
+		}
 	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("took %v", d)
+}
+
+// The standard library's gzip reader reads a header name or comment into a
+// 512-byte buffer, so one that does not end within it is refused; the feed's
+// writer sets neither. Pinned so that a change of the library shows up.
+func TestGunzipBody_LongHeaderNameOrCommentIsRefused(t *testing.T) {
+	payload := []byte("<alive/>")
+	for _, c := range []struct {
+		name string
+		flg  byte
+	}{{"comment", 16}, {"name", 8}} {
+		short := rawMember(t, c.flg, nil, "n", "c", false, payload)
+		if got, err := GunzipBody(short); err != nil || !bytes.Equal(got, payload) {
+			t.Errorf("short %s: %q %v", c.name, got, err)
+		}
+		long := strings.Repeat("x", 600)
+		body := rawMember(t, c.flg, nil, long, long, false, payload)
+		mustBad(t, "600-byte "+c.name, body)
 	}
 }
 

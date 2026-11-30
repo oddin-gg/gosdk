@@ -615,6 +615,14 @@ lines are those of a plain body (a bounded escaped preview of the decoded bytes,
 plus the size received), and an error derived from a body is cut to a few
 hundred bytes.
 
+Two limits of the decoder: a gzip member whose header carries a file name or a
+comment longer than 511 bytes (Go's gzip reader keeps them in a 512-byte buffer,
+terminator included) is reported unparsable; the feed's writer sets neither
+field. And the size limit is on bytes, not on the number of XML elements: a body
+within the limit that holds a very large number of elements costs the memory of
+decoding it, a plain body as much as a gzip one; the feed is trusted not to send
+one.
+
 An unparsable message within the limit keeps its whole raw message, so a body of
 almost 8 MiB that cannot be parsed is retained whole, a gzip one included: the
 feed is trusted not to send such bodies. A reader that stops reading while the
