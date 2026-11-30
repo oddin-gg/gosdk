@@ -330,7 +330,8 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		switch {
 		case l.late:
 			delayed = true
-		case l.lateSet && l.hasAge && l.age <= limit && fresh && !m.closing && !m.closed:
+		// a sample on the lane's queue with the offset fresh, and the lane not late by it: within the limit
+		case l.lateSet && l.hasAge && fresh && !m.closing && !m.closed:
 			m.lateAgain(t, l, mono)
 			opened = true
 		}

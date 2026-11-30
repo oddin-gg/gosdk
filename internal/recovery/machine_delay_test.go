@@ -767,3 +767,141 @@ func TestDelay_LostConnectionLeavesNoQuietLaneToBeFoundLate(t *testing.T) {
 	expect(t, laneOf(f, 1, pre).lateSet, false, "no start for a queue that is gone")
 	expect(t, f.lastSnapshot(pre).requestID, r.requestID, "no second recovery after the one of the loss")
 }
+
+// ---- the delivery is an alive
+
+// aliveLate is a session alive generated 100 ms after the lane's checkpoint and taken
+// just over the limit after it, with the clock offset fresh, as quietThenLate's delivery.
+func aliveLate(f *feed, finished time.Time, held bool) {
+	at := finished.Add(100 * time.Millisecond)
+	f.m.sessionAlive(sid(1), pre, at, at, f.stamp(), true, held)
+}
+
+// A lane whose only evidence is a session alive records the start at the checkpoint
+// before that alive, and recovers from there once on time again.
+func TestDelay_LateAliveRecordsTheStartBeforeItAndTheLaneRecoversFromThere(t *testing.T) {
+	f, finished, _ := quietThenLate(t)
+	aliveLate(f, finished, false)
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet, true, "the alive is late")
+	expectTime(t, l.lateFrom, finished, "the start: before the alive")
+	expect(t, l.checkpoint.After(finished), true, "the alive moved the checkpoint")
+	f.advance(10 * time.Millisecond)
+	expect(t, l.late, true, "late for the status")
+	before := len(f.snapshots(pre))
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, len(f.snapshots(pre)), before+1, "asked once on time")
+	expectTime(t, f.lastSnapshot(pre).after, finished, "from the start before the alive")
+}
+
+// An alive held behind a delivery that has not settled moves no checkpoint, but a late
+// one is as much evidence that the queue backed up: the start is the checkpoint, which
+// the unsettled delivery keeps back.
+func TestDelay_HeldLateAliveRecordsTheStartAndMovesNoCheckpoint(t *testing.T) {
+	f, finished, _ := quietThenLate(t)
+	aliveLate(f, finished, true)
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet, true, "the held alive is late")
+	expectTime(t, l.lateFrom, finished, "the start")
+	expectTime(t, l.checkpoint, finished, "the checkpoint stays where the unsettled delivery keeps it")
+}
+
+// An alive generated before the last recovery of the producer ended was queued behind
+// its replay: it records nothing.
+func TestDelay_AliveGeneratedBeforeTheLastRecoveryEndedRecordsNothing(t *testing.T) {
+	f, finished, _ := quietThenLate(t)
+	f.unsubscribed(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	aliveLate(f, finished, false) // generated before the recovery completed
+	expect(t, laneOf(f, 1, pre).lateSet, false, "queued behind the replay")
+}
+
+// ---- the terms of the conditions
+
+// With the offset lapsed again before the tick, an on-time sample is no evidence either.
+func TestDelay_OnTimeSampleWithTheOffsetLapsedBeforeTheTickIsNoEvidence(t *testing.T) {
+	f, from := lateLane(t)
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second) // on time; no tick yet
+	f.clock.advance(25 * time.Second)
+	f.m.tick() // no alive since: the offset has lapsed
+	l := laneOf(f, 1, pre)
+	expect(t, f.m.offsetFresh(f.m.byID[pre], f.m.mono()), false, "the offset has lapsed")
+	expect(t, l.gap == nil, true, "no gap")
+	expectTime(t, l.lateFrom, from, "the start is kept")
+}
+
+// A lane with no age at all (its timing was forgotten) is not on time by that.
+func TestDelay_LaneWithNoAgeIsNotOnTimeAgain(t *testing.T) {
+	f, from := lateLane(t)
+	l := laneOf(f, 1, pre)
+	l.hasAge, l.age, l.taken = false, time.Second, false
+	f.advance(time.Second)
+	expect(t, l.gap == nil, true, "no gap")
+	expectTime(t, l.lateFrom, from, "the start is kept")
+}
+
+// Once the feed is closed nothing opens either.
+func TestDelay_ClosedFeedOpensNoGap(t *testing.T) {
+	f, _ := lateLane(t)
+	f.m.close()
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, laneOf(f, 1, pre).gap == nil, true, "no gap")
+}
+
+// A reset under way: what the session handles from the queue being replaced is no
+// quiet spell of the new one.
+func TestDelay_QuietLaneWhileAResetIsUnderWayRecordsNothing(t *testing.T) {
+	f, _ := upWithAliveTaken(t)
+	f.m.session(sid(1)).underway = 1
+	for second := 1; second <= 25; second++ {
+		f.clock.advance(time.Second)
+		if second%10 == 0 {
+			f.alive(pre)
+			f.alive(live)
+		}
+		f.m.tick()
+	}
+	expect(t, laneOf(f, 1, pre).lateSet, false, "no start for a queue being replaced")
+}
+
+// upWithAliveTaken is a feed whose session took a live message just now.
+func upWithAliveTaken(t *testing.T) (*feed, time.Time) {
+	t.Helper()
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	return f, laneOf(f, 1, pre).checkpoint
+}
+
+// A session past its own snapshot_complete that takes nothing is a quiet lane, though
+// another session's replay keeps the recovery in flight; the other session is not.
+func TestDelay_QuietSessionPastItsOwnCompletionRecordsTheStartWhileAnotherReplays(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	f.live(2, pre, 0)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	for second := 1; second <= 25; second++ {
+		f.clock.advance(time.Second)
+		if second%10 == 0 {
+			f.alive(pre)
+			f.alive(live)
+		}
+		f.m.tick()
+	}
+	expect(t, f.m.byID[pre].active != nil, true, "still in flight")
+	expect(t, laneOf(f, 1, pre).lateSet, true, "the session past its completion is quiet")
+	expect(t, laneOf(f, 2, pre).lateSet, false, "the session that replays is not")
+}
