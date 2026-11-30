@@ -554,9 +554,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   clock offset fresh; a lapsed offset, an older measure or a snapshot message leaves
   it as it was, and the producer stays down for the delay meanwhile. A message
   taken from a queue that was lost or replaced is of no use for a new one. Each
-  subscription's own replay is kept apart: what it took while a replay was on its way,
-  or that was generated before it ended, says nothing of its queue, whichever other
-  subscription's replay is still going. Lateness is judged by the message's own
+  subscription's own replays are kept apart from other subscriptions': what it took while
+  a replay was on its way to it, or that was generated before it ended, says nothing of
+  its queue, whichever producer the message is of: a recovery of any producer it receives
+  and an event recovery it awaits are delivered to the queue all its producers share,
+  and overlapping replays count as one, until the last has ended. Lateness is judged by the message's own
   timestamp against the producer's clock, which the feed is trusted to set, as
   everywhere else here: a message stamped long before it is published looks late and
   costs one recovery of the producer when the subscription is next on time, at most

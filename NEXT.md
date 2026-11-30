@@ -1092,20 +1092,24 @@ is achieved structurally instead:
   on fewer deliveries, each by its own take time and generation time:
   - `observeLate`, run on each delivery before it moves the checkpoint and apart from the
     newest-sample bookkeeping, records one over `MaxInactivity` old by the producer's clock
-    with the offset fresh. A delivery counts when `lane.replay.counts` says so, and the
+    with the offset fresh. A delivery counts when `session.replay.counts` says so, and the
     lane's queue is the current one (`machine.current`: the channel not lost, no reset
     under way, taken at or after `lane.queueSince`, which `loseLane` and `channelReopened`
     set). A late delivery of a queue that is gone records nothing, however late it is
     handled, and neither moves `lane.lastAt` (which is kept monotonic) nor sets an age.
-  - `lane.replay` is the session's own record of the replays it awaited, kept after the
-    request ends: when the last was asked for (`issued`), whether it has reached the
-    session (`open`; `snapshotComplete` or the end of a failed recovery closes it), and
-    where the producer's clock stood when it did (`end`, and `prevEnd` for the one
-    before). A delivery taken before the request went out counts (it was ahead of the
-    snapshot) unless generated before the replay before ended; one taken while it is on
-    its way, or generated before it ended, does not. A completion moves the checkpoint
-    (`jumpFrom`, `jumpAt`): a delivery taken before and handled after starts from the
-    checkpoint it had before.
+  - `session.replay` is the session's own record of the replays delivered to its queue,
+    which is one for every producer it receives: the snapshots of a recovery of any of
+    them (`request`) and of an event recovery it awaits (`issueEvent`) are queued with
+    the live messages of all. It keeps the request ids whose replay has not reached the
+    session (`open`; `snapshotComplete`, `endReplays` for a failed recovery and
+    `endEvent` close one), when the episode began (`issued`: the first request of
+    overlapping ones), and the monotonic time it ended (`end`, `prevEnd` for the episode
+    before): a message's generation time is taken to that clock with its own producer's
+    offset. A delivery of any producer taken before the episode counts (it was ahead of
+    the snapshot) unless generated before the episode before ended; one taken while a
+    replay is on its way, or generated before the last ended, does not. A completion
+    moves the lane's checkpoint (`lane.jumpFrom`, `jumpAt`): a delivery taken before and
+    handled after starts from the checkpoint it had before.
   - a lane that took nothing while alives flow, on a bound queue not behind a replay.
 
   It keeps the checkpoint the session had before that delivery, the earliest while it
@@ -1137,9 +1141,13 @@ is achieved structurally instead:
   nothing, and a lane's relapse goes with its queue (`loseLane`) or its session. The tick
   forgets the failures when the window ends with no gap open and no lane relapsed. Any
   other completion resets them and ends the window (`rearm`). A gap that only a lane's lateness opened (`gap.onlyLate`) and
-  nothing has asked for goes back into the late start when the lane turns late again, so
-  a request that waited for its backoff is not sent into the renewed backlog; a gap
-  another reason joined stays, and so does one a recovery in flight covers.
+  nothing has asked for goes back into the late start whenever the lane is seen late
+  (`seenLate`: a sample of age over the limit, or `lane.late` at the tick, whether or not
+  the sample may set a new start), so a request that waited for its backoff or for the
+  recovery in flight is not sent into the renewed backlog; a gap another reason joined
+  stays, and so does one a recovery in flight covers. `lateAgain` records the start it
+  uses as the lane's `lossFrom`, as a lost queue does, so a seed the client sets before
+  the first recovery completed does not move it.
   The lateness of a delivery is the message's own timestamp against the producer's clock:
   a message stamped long before it is published looks late, and leads to one recovery of
   the producer when the lane is next on time. The feed is trusted to stamp its messages,
