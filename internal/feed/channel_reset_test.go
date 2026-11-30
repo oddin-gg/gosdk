@@ -926,3 +926,53 @@ func TestChannelReset_ALossWithAParkedHandoffIsAsBefore(t *testing.T) {
 	}
 	p.noMoreDone(t)
 }
+
+// A delivery that consume takes while Reset is closing the old channel belongs
+// to that channel: its later ack on the closed channel is debug only. The
+// close is held open, so the delivery is taken after Reset moved the count.
+func TestChannelReset_ADeliveryTakenWhileTheOldChannelCloses_AcksAtDebugOnly(t *testing.T) {
+	// admit picks at random between the handoff and the closed reset signal,
+	// so a few rounds are needed to have one delivery handed on.
+	for round := 0; round < 40; round++ {
+		var buf bytes.Buffer
+		var bufMu sync.Mutex
+		logger := log.New(slog.New(slog.NewTextHandler(lockedWriter{&bufMu, &buf}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		o := newResetOpener()
+		c, p := newResetConsumer(t, o, logger)
+		out := openResetConsumer(t, c)
+		old := o.channel(0)
+		old.hang = make(chan struct{})
+
+		go c.Reset(1)
+		waitFor(t, "the reset to begin", func() bool { return c.resetEpoch.Load() == 1 })
+
+		select {
+		case old.deliveries <- testDelivery(closedChannelAcknowledger{}):
+		case <-time.After(3 * time.Second):
+			t.Fatal("the consumer takes no delivery")
+		}
+		var env QueueEnvelope
+		handed := false
+		select {
+		case env = <-out:
+			handed = true
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(old.hang)
+		p.waitDone(t)
+		if !handed {
+			closeNow(t, c)
+			continue
+		}
+		env.Ack()
+
+		bufMu.Lock()
+		text := buf.String()
+		bufMu.Unlock()
+		if strings.Contains(text, "level=WARN") || !strings.Contains(text, "ack after a channel reset") {
+			t.Fatalf("the late ack of a delivery of the old channel must be debug only:\n%s", text)
+		}
+		return
+	}
+	t.Fatal("no delivery was handed on in 40 rounds")
+}
