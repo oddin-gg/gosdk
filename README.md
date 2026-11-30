@@ -450,12 +450,17 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   subscription whose backlog reaches past the producer's stateful recovery window
   (its checkpoint of any enabled producer it receives is older than the start a
   recovery could have, or lies within ten minutes of it, at most half the window,
-  since the window moves on before the recovery asked into the new queue; the
-  client's pending recovery timestamp does not count, as the recovery after the
-  reset starts at the earlier of it and the checkpoint): the
+  since the window moves on before the recovery asked into the new queue): the
   recovery could not repeat what the reset would drop, so the subscription is
   logged as lagging (one WARN) and nothing is asked, until it catches up. The
-  margin is a margin, not a proof. It does not reset a subscription while
+  margin is a margin, not a proof. The client's pending recovery timestamp
+  does not count in that check, so one that stays does not keep the subscription
+  lagging; but the recoveries the net asks for start at the earlier of it and the
+  checkpoint, clamped to the window, and the last acceptance makes no reset when
+  the start of one of them lies within ten minutes of the window's start (at most
+  half the window), since what it replays before the checkpoint would be lost with
+  the queue. The recoveries then finish on the queue as it is, which clears the
+  timestamp, and the next episode of the subscription is reset as usual. It does not reset a subscription while
   another subscription that receives one of its enabled producers has lost its
   queue or has a reset under way: the recovery of that producer cannot be asked for
   until the other queue is back, and the window may move on meanwhile; the net
