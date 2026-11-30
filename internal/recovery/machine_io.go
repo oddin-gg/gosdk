@@ -112,7 +112,7 @@ type outbox interface {
 	// number identifies the reset: its end comes back as a fact carrying it, but not
 	// when the session's consumer closes or drains meanwhile (it is gone, with no
 	// end), and a reset that reaches a consumer already gone ends not replaced,
-	// after the session's close fact.
+	// before or after the session's close fact.
 	reset(session uuid.UUID, number uint64)
 }
 

@@ -562,7 +562,8 @@ type Resetter interface {
 	// that takes. Its end is reported to OnFeedChannelResetDone with the same
 	// number, except when the consumer closes or drains meanwhile, which
 	// reports it gone and no end. A Reset that reaches a consumer already gone
-	// is reported not replaced, after the session's close.
+	// is reported not replaced; that report and the session's close can arrive
+	// in either order.
 	Reset(number uint64)
 }
 

@@ -1412,3 +1412,37 @@ func TestNet_DisabledProducerEndsALaterLagAgainOnceItWasEnabledInBetween(t *test
 	expect(t, f.lagging(1), false, "the session lags after the second disable")
 	expect(t, f.logCount("caught up"), 2, "log lines of the catch-up")
 }
+
+// The end of a reset on a consumer that is gone and the session's close are two facts
+// that reach the machine in either order. Not replaced first: the session is still
+// there, the reset ends, and the close follows. Close first: the report names no
+// session and changes nothing.
+func TestNet_AResetNotReplacedAndTheSessionCloseArriveInEitherOrder(t *testing.T) {
+	for _, closeFirst := range []bool{false, true} {
+		name := "the reset's end first"
+		if closeFirst {
+			name = "the close first"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := upNet(t, all)
+			before := f.calls()
+			f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
+			f.accept(f.lastSnapshot(pre))
+			f.accept(f.lastSnapshot(live))
+			expectSessions(t, f.resetSessions(), []int{1}, "resets")
+			if closeFirst {
+				f.close(1)
+				expect(t, f.m.session(sid(1)) == nil, true, "the session after its close")
+				f.resetRefused()
+			} else {
+				f.resetRefused()
+				s := f.m.session(sid(1))
+				expect(t, s != nil && s.underway == 0, true, "the session's reset under way once it ended")
+				f.close(1)
+			}
+			expect(t, f.m.session(sid(1)) == nil, true, "the session")
+			expect(t, f.m.counters.resets, 0, "resets made")
+			f.m.tick()
+		})
+	}
+}
