@@ -48,8 +48,10 @@ func gunzipBody(body []byte, observe func(io.Reader) io.Reader) ([]byte, error) 
 	if len(body) > limit {
 		return nil, fmt.Errorf("xml: %w (%d bytes received)", ErrPayloadTooLarge, len(body))
 	}
-	// A header shorter than 4 bytes is rejected by gzip.NewReader below.
-	if len(body) > 3 && body[3]&gzipReservedFlags != 0 {
+	// The reserved flag bits are looked at only in something that starts like
+	// a gzip member (magic and method); anything else, a body that is not
+	// gzip at all included, is a header failure, reported by gzip.NewReader.
+	if len(body) > 3 && body[0] == 0x1f && body[1] == 0x8b && body[2] == 8 && body[3]&gzipReservedFlags != 0 {
 		return nil, fmt.Errorf("xml: %w: reserved header flags", ErrBadGzip)
 	}
 

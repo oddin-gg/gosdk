@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
@@ -414,7 +416,7 @@ func TestResolveNames_DefaultResolves(t *testing.T) {
 func specifierLog(t *testing.T, in string) (map[string]string, []string) {
 	t.Helper()
 	var buf bytes.Buffer
-	mf := MarketFactory{logger: log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))}
+	mf := MarketFactory{badSpecifiers: new(atomic.Int64), logger: log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))}
 	got := mf.extractSpecifiers(&in)
 	var lines []string
 	if buf.Len() > 0 {
@@ -423,8 +425,7 @@ func specifierLog(t *testing.T, in string) (map[string]string, []string) {
 	return got, lines
 }
 
-// A specifiers value made of 100 000 separators gives the same (empty) map as
-// before and ONE bounded warning, however many fragments are malformed.
+// One bounded warning, however many fragments are malformed.
 func TestExtractSpecifiers_ManyMalformedFragmentsLogOnce(t *testing.T) {
 	in := strings.Repeat("|", 100_000) + "total=1.5|" + strings.Repeat("x", 1<<20) + "|a=b"
 	got, lines := specifierLog(t, in)
@@ -456,5 +457,66 @@ func TestExtractSpecifiers_WellFormedLogsNothing(t *testing.T) {
 	got, lines := specifierLog(t, "score=1:1|opaque=a=b")
 	if len(got) != 2 || len(lines) != 0 {
 		t.Fatalf("map %v, log %q", got, lines)
+	}
+}
+
+// The megabyte fragment comes FIRST, so it is the one previewed: the warning
+// holds its cut preview and its original length.
+func TestExtractSpecifiers_FirstFragmentIsCutInTheWarning(t *testing.T) {
+	got, lines := specifierLog(t, strings.Repeat("x", 1<<20)+"|a=b")
+	if len(got) != 1 || got["a"] != "b" {
+		t.Fatalf("map = %v", got)
+	}
+	if len(lines) != 1 || len(lines[0]) > 1024 {
+		t.Fatalf("%d lines, first is %d bytes", len(lines), len(lines[0]))
+	}
+	if strings.Contains(lines[0], strings.Repeat("x", 100)) || !strings.Contains(lines[0], "(len=1048576)") || !strings.Contains(lines[0], "1 malformed") {
+		t.Fatalf("the warning does not hold the cut preview and the original length: %.300s", lines[0])
+	}
+}
+
+func TestExtractSpecifiers_ManySeparatorsKeepTheGoodPairs(t *testing.T) {
+	got, _ := specifierLog(t, "a=1"+strings.Repeat("|", 100_000)+"|b=2")
+	if len(got) != 2 || got["a"] != "1" || got["b"] != "2" {
+		t.Fatalf("map = %v", got)
+	}
+}
+
+type levelCounter struct{ warn, debug, other *atomic.Int64 }
+
+func (h levelCounter) Enabled(context.Context, slog.Level) bool { return true }
+func (h levelCounter) Handle(_ context.Context, r slog.Record) error {
+	switch r.Level {
+	case slog.LevelWarn:
+		h.warn.Add(1)
+	case slog.LevelDebug:
+		h.debug.Add(1)
+	default:
+		h.other.Add(1)
+	}
+	return nil
+}
+func (h levelCounter) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h levelCounter) WithGroup(string) slog.Handler      { return h }
+
+// 250 000 calls with one malformed fragment each (from 8 goroutines at once,
+// sharing the factory's counter, also through copies of the factory): the
+// first and every thousandth is a warning, the rest are debug.
+func TestExtractSpecifiers_WarnsOnTheFirstAndEveryThousandthCall(t *testing.T) {
+	lc := levelCounter{new(atomic.Int64), new(atomic.Int64), new(atomic.Int64)}
+	mf := NewMarketFactory(nil, nil, false, log.New(slog.New(lc)))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			cp := *mf // methods take the factory by value; copies share the counter
+			in := "a=1|broken"
+			for range 31_250 {
+				cp.extractSpecifiers(&in)
+			}
+		})
+	}
+	wg.Wait()
+	if lc.warn.Load() != 251 || lc.debug.Load() != 250_000-251 || lc.other.Load() != 0 {
+		t.Fatalf("warn %d debug %d other %d, want 251 / %d / 0", lc.warn.Load(), lc.debug.Load(), lc.other.Load(), 250_000-251)
 	}
 }

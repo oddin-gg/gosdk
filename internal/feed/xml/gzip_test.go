@@ -300,12 +300,43 @@ func TestGunzipBody_LongHeaderNameOrCommentIsRefused(t *testing.T) {
 }
 
 func TestGunzipBody_ReceivedBodyOverCapNotDecoded(t *testing.T) {
-	// 8 MiB + 1 bytes that start like a gzip member: refused on size.
+	// 8 MiB + 1 bytes that start like a gzip member (a valid header): refused
+	// on size, and not one byte of it is inflated.
 	body := make([]byte, 8<<20+1)
 	copy(body, gz(t, []byte("<alive/>")))
-	got, err := GunzipBody(body)
+	var cr *countingReader
+	got, err := gunzipBody(body, func(r io.Reader) io.Reader { cr = &countingReader{r: r}; return cr })
 	if !errors.Is(err, ErrPayloadTooLarge) || got != nil {
 		t.Fatalf("got %d bytes, %v", len(got), err)
+	}
+	if cr != nil && cr.n != 0 {
+		t.Fatalf("%d bytes inflated of a body over the limit as received", cr.n)
+	}
+}
+
+// Something that is not a gzip member at all is a header failure, not a
+// reserved-flag one, even when byte 3 happens to have the reserved bits set.
+func TestGunzipBody_ReservedFlagsOnlyInAGzipMember(t *testing.T) {
+	reason := func(body []byte) string {
+		_, err := GunzipBody(body)
+		if !errors.Is(err, ErrBadGzip) {
+			t.Fatalf("err = %v", err)
+		}
+		return err.Error()
+	}
+	for name, body := range map[string][]byte{
+		"plain XML":        []byte("<alive timestamp=\"1\"/>"), // byte 3 is 'i' (0x69)
+		"wrong magic":      {0x1f, 0x8c, 8, 0xE0, 0, 0, 0, 0, 0, 0},
+		"wrong method":     {0x1f, 0x8b, 9, 0xE0, 0, 0, 0, 0, 0, 0},
+		"first byte wrong": {0x1e, 0x8b, 8, 0xE0, 0, 0, 0, 0, 0, 0},
+	} {
+		if got := reason(body); !strings.HasSuffix(got, ": header") {
+			t.Errorf("%s: reason %q, want the header failure", name, got)
+		}
+	}
+	member := rawMember(t, 0x20, nil, "", "", false, []byte("<alive/>"))
+	if got := reason(member); !strings.HasSuffix(got, "reserved header flags") {
+		t.Errorf("a member with a reserved bit: reason %q", got)
 	}
 }
 

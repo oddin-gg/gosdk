@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -296,33 +295,42 @@ func leaksExcept(out string, src, except []byte) []string {
 	return found
 }
 
-// recordHandler keeps every slog record whole: level, message and all
-// attributes, those added with With included.
+// recordHandler keeps every slog record whole: level, message and ALL
+// attributes in order, as "group.key=value" entries - those added with With
+// and the groups opened with WithGroup included, duplicates kept.
 type recordHandler struct {
-	recs  *[]logRecord
-	attrs []slog.Attr
+	recs   *[]logRecord
+	groups []string
+	attrs  []string
 }
 
 type logRecord struct {
 	level slog.Level
 	msg   string
-	attrs map[string]string
+	attrs []string
+}
+
+func (h recordHandler) qualify(a slog.Attr) string {
+	return strings.Join(append(slices.Clone(h.groups), a.Key), ".") + "=" + a.Value.String()
 }
 
 func (h recordHandler) Enabled(context.Context, slog.Level) bool { return true }
 func (h recordHandler) Handle(_ context.Context, r slog.Record) error {
-	rec := logRecord{level: r.Level, msg: r.Message, attrs: map[string]string{}}
-	for _, a := range h.attrs {
-		rec.attrs[a.Key] = a.Value.String()
-	}
-	r.Attrs(func(a slog.Attr) bool { rec.attrs[a.Key] = a.Value.String(); return true })
+	rec := logRecord{level: r.Level, msg: r.Message, attrs: slices.Clone(h.attrs)}
+	r.Attrs(func(a slog.Attr) bool { rec.attrs = append(rec.attrs, h.qualify(a)); return true })
 	*h.recs = append(*h.recs, rec)
 	return nil
 }
 func (h recordHandler) WithAttrs(as []slog.Attr) slog.Handler {
-	return recordHandler{recs: h.recs, attrs: append(slices.Clone(h.attrs), as...)}
+	n := recordHandler{recs: h.recs, groups: h.groups, attrs: slices.Clone(h.attrs)}
+	for _, a := range as {
+		n.attrs = append(n.attrs, h.qualify(a))
+	}
+	return n
 }
-func (h recordHandler) WithGroup(string) slog.Handler { return h }
+func (h recordHandler) WithGroup(name string) slog.Handler {
+	return recordHandler{recs: h.recs, groups: append(slices.Clone(h.groups), name), attrs: h.attrs}
+}
 
 // The log record of a gzip body that could NOT be decoded is exactly: the
 // level, the message naming the route and the size received, and one
@@ -367,15 +375,13 @@ func TestProcessDelivery_Gzip_UndecodableBodyLogHoldsNoBody(t *testing.T) {
 		if r.level != slog.LevelError || r.msg != wantMsg {
 			t.Errorf("%s: record = %v %q, want ERROR %q", tc.name, r.level, r.msg, wantMsg)
 		}
-		wantAttrs := map[string]string{"err": utils.ErrorPreview(errors.New(tc.err))}
-		if !maps.Equal(r.attrs, wantAttrs) {
+		wantAttrs := []string{"err=" + utils.ErrorPreview(errors.New(tc.err))}
+		if !slices.Equal(r.attrs, wantAttrs) {
 			t.Errorf("%s: attributes = %v, want exactly %v", tc.name, r.attrs, wantAttrs)
 		}
-		// Second line of defence: no fragment of the compressed bytes anywhere.
-		all := r.msg
-		for k, v := range r.attrs {
-			all += " " + k + "=" + v
-		}
+		// Second line of defence: no fragment of the compressed bytes anywhere
+		// in the message or in any attribute.
+		all := r.msg + " " + strings.Join(r.attrs, " ")
 		for _, f := range leaks(all, tc.body) {
 			t.Errorf("%s: the record holds a fragment of the compressed bytes as %s", tc.name, f)
 		}
