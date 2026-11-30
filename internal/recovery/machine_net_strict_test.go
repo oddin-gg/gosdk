@@ -840,23 +840,46 @@ func TestNet_GapOpenedBeforeAnAcceptanceBySiblingsSnapshotCompleteCancelsTheRese
 	expect(t, f.logCount("has a gap open"), 1, "warnings of the gap")
 }
 
-// A pending client rewind inside the margin of the window's edge makes the session lag:
-// a recovery starts at the rewind, and the window would move past it before the follow-up.
-func TestNet_RewindInsideTheWindowMarginMakesTheSessionLag(t *testing.T) {
+// A pending client rewind that reaches into the margin of the window's edge does not
+// hold the net back: the checkpoint alone is checked, the session is asked and reset,
+// and the follow-up starts at the earlier of the rewind and the checkpoint.
+func TestNet_RewindInsideTheWindowMarginDoesNotHoldTheNetBack(t *testing.T) {
 	f := upNetWithWindow(t, 60)
 	f.runFor(40 * time.Minute)
+	cp, _ := f.checkpoint(1, pre)
 	pn := f.m.byID[pre].producerNow(f.clock.Now())
-	f.m.rewind(pre, pn.Add(-55*time.Minute))
+	rewind := pn.Add(-55 * time.Minute) // inside the margin of the window's edge
+	if edge, _ := f.m.windowStart(f.m.byID[pre]); !rewind.Before(edge.Add(resetWindowMargin)) || !cp.After(edge.Add(resetWindowMargin+5*time.Minute)) {
+		t.Fatalf("the rewind %v must lie inside the margin of the window's edge %v and the checkpoint %v well outside it", rewind, edge, cp)
+	}
+	f.m.rewind(pre, rewind)
 	expect(t, f.m.byID[pre].rewind != nil, true, "a rewind pending")
 	before := f.calls()
-	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
-	expect(t, f.calls(), before, "requests")
-	expect(t, len(f.out.resets), 0, "resets")
-	expect(t, f.lagging(1), true, "the session lags")
+	f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before))
+	expect(t, f.calls() > before, true, "requests")
+	preReq := f.lastSnapshot(pre)
+	f.accept(preReq)
+	f.accept(f.lastSnapshot(live))
+	expectSessions(t, f.resetSessions(), []int{1}, "resets")
+	expect(t, f.lagging(1), false, "the session lags")
+	expect(t, f.logCount("reaches back past the producer's recovery window"), 0, "warnings of the window")
+	f.clock.advance(time.Second)
+	f.aliveBoth()
+	asked := len(f.snapshots(pre))
+	f.resetDone()
+	expect(t, len(f.snapshots(pre)), asked+1, "prematch requests in the step that ends the reset")
+	again := f.lastSnapshot(pre)
+	if again.requestID == preReq.requestID {
+		t.Fatal("the follow-up is the preflight request")
+	}
+	start, _ := f.m.windowStart(f.m.byID[pre])
+	if again.after.Before(start) || !again.after.Before(cp) {
+		t.Fatalf("the follow-up starts at %v: want the rewind's replay, clamped to the window start %v, before the checkpoint %v", again.after, start, cp)
+	}
 }
 
-// A rewind that arrives after the net asked, inside the margin, cancels the reset.
-func TestNet_RewindInsideTheWindowMarginBeforeTheLastAcceptanceCancelsTheReset(t *testing.T) {
+// A rewind that arrives after the net asked, inside the margin, does not cancel the reset.
+func TestNet_RewindInsideTheWindowMarginBeforeTheLastAcceptanceDoesNotCancelTheReset(t *testing.T) {
 	f := upNetWithWindow(t, 60)
 	f.runFor(40 * time.Minute)
 	before := f.calls()
@@ -866,8 +889,8 @@ func TestNet_RewindInsideTheWindowMarginBeforeTheLastAcceptanceCancelsTheReset(t
 	f.m.rewind(pre, pn.Add(-55*time.Minute))
 	f.accept(preReq)
 	f.accept(liveReq)
-	expect(t, len(f.out.resets), 0, "resets")
-	expect(t, f.logCount("reaches back past the producer's recovery window"), 1, "warnings of the window")
+	expectSessions(t, f.resetSessions(), []int{1}, "resets")
+	expect(t, f.logCount("reaches back past the producer's recovery window"), 0, "warnings of the window")
 }
 
 // A rewind comfortably inside the window does not hold the net back: the reset is made,

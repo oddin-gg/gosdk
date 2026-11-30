@@ -117,11 +117,14 @@ import (
 // come from the queue being replaced, and the reset gives every lane of the session a
 // new gap, so that no recovery asked before it can close it.
 //
-// A session is not reset when its checkpoint of any producer the catalog has enabled,
-// or the client's pending rewind of it when that is earlier, lies before where that
-// producer's recovery would start, clamped to its stateful
+// A session is not reset when its checkpoint of any producer the catalog has enabled
+// lies before where that producer's recovery would start, clamped to its stateful
 // recovery window, or within resetWindowMargin of that start (at most half the
-// window): what the reset drops of it no recovery repeats. The margin covers the
+// window): what the reset drops of it no recovery repeats. A client's pending rewind
+// of the producer does not count: the recovery asked after the reset starts at the
+// earlier of the rewind and the checkpoint, clamped, so it repeats everything after
+// the checkpoint, and what the rewind's replay would reach before the window is out
+// of reach with or without the reset. The margin covers the
 // time from the last acceptance to the recovery asked into the new queue, during
 // which the window moves on; it is a margin, not a proof. The session is lagging
 // instead, with a warning of its own for the episode, and nothing is asked. The same
@@ -2058,8 +2061,8 @@ func windowMargin(t *track) time.Duration {
 }
 
 // producerOutsideWindow finds, among the producers the session receives that the
-// catalog has enabled, one whose checkpoint for the session, or the client's pending
-// rewind of it when that is earlier, lies before where a recovery of it would start now, clamped to its stateful recovery window, plus the
+// catalog has enabled, one whose checkpoint for the session lies before where a
+// recovery of it would start now, clamped to its stateful recovery window, plus the
 // margin (windowMargin): the window moves on before the recovery asked into the new
 // queue, and a checkpoint at its edge would be outside it by then. A reset
 // replaces the whole queue, so it drops the backlog of every producer of the
@@ -2072,13 +2075,7 @@ func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int
 			continue
 		}
 		t := m.byID[l.producer]
-		point := l.checkpoint
-		if t.rewind != nil && t.rewind.from.Before(point) {
-			// a recovery of the producer starts at the client's rewind when it is the
-			// earlier: what the reset drops of that replay must lie inside the window too
-			point = t.rewind.from
-		}
-		if start, ok := m.windowStart(t); ok && point.Before(start.Add(windowMargin(t))) {
+		if start, ok := m.windowStart(t); ok && l.checkpoint.Before(start.Add(windowMargin(t))) {
 			return l.producer, true
 		}
 	}
