@@ -183,9 +183,15 @@ type ChannelConsumer struct {
 	resetting []uint64
 
 	// resetEpoch counts the channels Reset closed. A delivery remembers the
-	// count it was taken at: its late ack on a closed channel is expected
-	// when the count has moved. Atomic.
+	// count of the channel generation it came from: its late ack on a closed
+	// channel is expected when the count has moved. Atomic.
 	resetEpoch atomic.Uint64
+
+	// chanEpoch is the value of resetEpoch when the current channel was
+	// installed. Every delivery of that channel carries it, also one taken
+	// while a Reset is closing the channel, after the Reset moved resetEpoch.
+	// Guarded by mu.
+	chanEpoch uint64
 
 	// resetSig is closed by the Reset that begins a round, and replaced
 	// (by nil, made again on demand) when that round's replacement is
@@ -521,6 +527,7 @@ func (c *ChannelConsumer) Open(ctx context.Context, routingKeys []string, messag
 	// pipeline is ever falsely acknowledged.
 	c.outgoing = make(chan QueueEnvelope)
 	c.current = ch
+	c.chanEpoch = c.resetEpoch.Load()
 
 	// Loop ctx must outlive the caller's Open ctx (which bounded the
 	// first channel setup only). WithoutCancel propagates caller metadata
@@ -1006,6 +1013,7 @@ func (c *ChannelConsumer) run(ctx context.Context, deliveries <-chan amqp.Delive
 			return
 		}
 		c.current = ch
+		c.chanEpoch = c.resetEpoch.Load()
 		finished := c.resetting
 		c.resetting = nil
 		c.resetSig = nil
@@ -1040,6 +1048,12 @@ func (c *ChannelConsumer) run(ctx context.Context, deliveries <-chan amqp.Delive
 // consume drives a single AMQP-channel session. Returns when the delivery
 // channel closes (typical reason: connection drop) or ctx cancels.
 func (c *ChannelConsumer) consume(ctx context.Context, deliveries <-chan amqp.Delivery, ch amqpChannel) {
+	// The epoch of this channel generation, fixed while it is consumed: a
+	// Reset moves resetEpoch before the close of the channel returns, and
+	// the deliveries taken meanwhile still belong to the closed channel.
+	c.mu.Lock()
+	epoch := c.chanEpoch
+	c.mu.Unlock()
 	for {
 		// Hard bound on post-drain intake: in the main select below,
 		// drainCh and deliveries can BOTH be ready, and Go picks
@@ -1073,7 +1087,6 @@ func (c *ChannelConsumer) consume(ctx context.Context, deliveries <-chan amqp.De
 			// successful decode) builds and returns one. It does NOT
 			// touch the AMQP Acknowledger; ack ownership travels with
 			// the envelope, nack on abort is admit's responsibility.
-			epoch := c.resetEpoch.Load()
 			sig := c.resetSignal()
 			qm := c.processDelivery(ctx, d)
 
@@ -1115,9 +1128,9 @@ func (c *ChannelConsumer) consume(ctx context.Context, deliveries <-chan amqp.De
 // connection teardown, which is benign for the same reason. Logged at
 // Debug (not Warn) so clean shutdowns stay quiet.
 //
-// epoch is the reset count read when the delivery was received, before it was
-// processed: a Reset that closes the channel while the delivery is in hand
-// must still count as one that happened after the delivery was taken.
+// epoch is the reset count of the channel generation the delivery came from:
+// a Reset that closes that channel, also while the delivery is in hand, moves
+// the count past it.
 func (c *ChannelConsumer) ackFunc(d amqp.Delivery, epoch uint64) func() {
 	return func() {
 		defer c.settleOne() // settle: terminal disposition reached

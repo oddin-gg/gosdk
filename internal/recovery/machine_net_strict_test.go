@@ -133,6 +133,25 @@ func TestNet_ProducerEnabledBeforeTheLastAcceptanceCancelsTheReset(t *testing.T)
 	}
 }
 
+// The same, with the producer enabled since sending an alive before the last
+// acceptance: it can be asked for now, and still the net asked for no recovery of
+// it, so nothing covers what the reset drops of it.
+func TestNet_ProducerEnabledAndAliveBeforeTheLastAcceptanceCancelsTheReset(t *testing.T) {
+	f := upNet(t, all)
+	f.cat.disabled[live] = true
+	before := f.calls()
+	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
+	expect(t, f.calls(), before+1, "requests: prematch only")
+	delete(f.cat.disabled, live)
+	f.clock.advance(time.Second)
+	f.alive(live)
+	f.accept(f.lastSnapshot(pre))
+	expect(t, len(f.out.resets), 0, "resets")
+	s := f.m.session(sid(1))
+	expect(t, s.pending == nil, true, "a reset pending")
+	expect(t, s.nextResetAt > f.m.mono(), true, "the net waits before it tries again")
+}
+
 // The producers are down before the transport is told to replace the queue, which
 // it may do at once.
 func TestNet_ProducersAreDownBeforeTheTransportIsToldToReplaceTheQueue(t *testing.T) {
@@ -840,23 +859,78 @@ func TestNet_GapOpenedBeforeAnAcceptanceBySiblingsSnapshotCompleteCancelsTheRese
 	expect(t, f.logCount("has a gap open"), 1, "warnings of the gap")
 }
 
-// A pending client rewind inside the margin of the window's edge makes the session lag:
-// a recovery starts at the rewind, and the window would move past it before the follow-up.
-func TestNet_RewindInsideTheWindowMarginMakesTheSessionLag(t *testing.T) {
+// A pending client rewind that reaches into the margin of the window's edge does not
+// keep the session lagging: the checkpoint alone starts the net, which asks. The
+// recovery it asks for starts at the rewind, near the window's edge, so the last
+// acceptance makes no reset: the recoveries finish on the queue as it is, which
+// clears the rewind, and a later episode of the session is reset as usual.
+func TestNet_RewindInsideTheWindowMarginIsAskedButNotResetAndAFollowingEpisodeIs(t *testing.T) {
+	f := upNetWithWindow(t, 60)
+	f.runFor(40 * time.Minute)
+	cp, _ := f.checkpoint(1, pre)
+	pn := f.m.byID[pre].producerNow(f.clock.Now())
+	rewind := pn.Add(-55 * time.Minute) // inside the margin of the window's edge
+	if edge, _ := f.m.windowStart(f.m.byID[pre]); !rewind.Before(edge.Add(resetWindowMargin)) || !cp.After(edge.Add(resetWindowMargin+5*time.Minute)) {
+		t.Fatalf("the rewind %v must lie inside the margin of the window's edge %v and the checkpoint %v well outside it", rewind, edge, cp)
+	}
+	f.m.rewind(pre, rewind)
+	expect(t, f.m.byID[pre].rewind != nil, true, "a rewind pending")
+	before := f.calls()
+	f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before))
+	expect(t, f.calls() > before, true, "requests")
+	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
+	expectTime(t, preReq.after, rewind, "the recovery starts at the rewind")
+	f.accept(preReq)
+	f.accept(liveReq)
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
+	expect(t, f.lagging(1), false, "the session lags")
+	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
+	expect(t, f.m.counters.resetRequestsFailed, 1, "net requests failed")
+
+	// the recoveries finish on the queue as it is, and the rewind is cleared
+	f.snapshotComplete(1, pre, preReq.requestID)
+	f.snapshotComplete(1, live, liveReq.requestID)
+	expect(t, f.m.byID[pre].rewind == nil, true, "the rewind pending")
+	expect(t, f.m.byID[pre].active == nil && f.m.byID[live].active == nil, true, "recoveries in flight")
+
+	// a later episode is reset normally
+	f.runFor(5 * time.Minute)
+	before = f.calls()
+	f.stale(1, 3*time.Minute, 5*time.Minute, f.untilAsked(before))
+	expect(t, f.calls() > before, true, "requests of the next episode")
+	f.accept(f.lastSnapshot(pre))
+	f.accept(f.lastSnapshot(live))
+	expectSessions(t, f.resetSessions(), []int{1}, "resets")
+}
+
+// A rewind older than the window, with the checkpoint inside it: the net starts, and
+// its recovery is clamped to the window's start then, which the window leaves before
+// the follow-up. The checkpoint rule does not see it; the start of the recovery does.
+func TestNet_RewindOlderThanTheWindowIsAskedFromTheWindowEdgeAndNotReset(t *testing.T) {
 	f := upNetWithWindow(t, 60)
 	f.runFor(40 * time.Minute)
 	pn := f.m.byID[pre].producerNow(f.clock.Now())
-	f.m.rewind(pre, pn.Add(-55*time.Minute))
-	expect(t, f.m.byID[pre].rewind != nil, true, "a rewind pending")
+	f.m.rewind(pre, pn.Add(-70*time.Minute))
 	before := f.calls()
-	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
-	expect(t, f.calls(), before, "requests")
+	f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before))
+	expect(t, f.calls() > before, true, "requests")
+	preReq := f.lastSnapshot(pre)
+	start, _ := f.m.windowStart(f.m.byID[pre])
+	if preReq.after.After(start.Add(time.Minute)) || preReq.after.Before(start.Add(-time.Minute)) {
+		t.Fatalf("the recovery starts at %v, want the window's start %v", preReq.after, start)
+	}
+	f.accept(preReq)
+	f.accept(f.lastSnapshot(live))
 	expect(t, len(f.out.resets), 0, "resets")
-	expect(t, f.lagging(1), true, "the session lags")
+	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
+	expect(t, f.logCount("reaches back past the producer's recovery window"), 0, "warnings of the checkpoint")
+	expect(t, f.lagging(1), false, "the session lags")
 }
 
-// A rewind that arrives after the net asked, inside the margin, cancels the reset.
-func TestNet_RewindInsideTheWindowMarginBeforeTheLastAcceptanceCancelsTheReset(t *testing.T) {
+// A rewind that arrives after the net asked, inside the margin, does not cancel the
+// reset: the recovery was asked from the checkpoint, and the follow-up covers the rewind.
+func TestNet_RewindSetAfterTheNetAskedInsideTheMarginDoesNotCancelTheReset(t *testing.T) {
 	f := upNetWithWindow(t, 60)
 	f.runFor(40 * time.Minute)
 	before := f.calls()
@@ -866,8 +940,8 @@ func TestNet_RewindInsideTheWindowMarginBeforeTheLastAcceptanceCancelsTheReset(t
 	f.m.rewind(pre, pn.Add(-55*time.Minute))
 	f.accept(preReq)
 	f.accept(liveReq)
-	expect(t, len(f.out.resets), 0, "resets")
-	expect(t, f.logCount("reaches back past the producer's recovery window"), 1, "warnings of the window")
+	expectSessions(t, f.resetSessions(), []int{1}, "resets")
+	expect(t, f.logCount("reaches back past the producer's recovery window"), 0, "warnings of the window")
 }
 
 // A rewind comfortably inside the window does not hold the net back: the reset is made,
@@ -1337,4 +1411,38 @@ func TestNet_DisabledProducerEndsALaterLagAgainOnceItWasEnabledInBetween(t *test
 	f.m.tick()
 	expect(t, f.lagging(1), false, "the session lags after the second disable")
 	expect(t, f.logCount("caught up"), 2, "log lines of the catch-up")
+}
+
+// The end of a reset on a consumer that is gone and the session's close are two facts
+// that reach the machine in either order. Not replaced first: the session is still
+// there, the reset ends, and the close follows. Close first: the report names no
+// session and changes nothing.
+func TestNet_AResetNotReplacedAndTheSessionCloseArriveInEitherOrder(t *testing.T) {
+	for _, closeFirst := range []bool{false, true} {
+		name := "the reset's end first"
+		if closeFirst {
+			name = "the close first"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := upNet(t, all)
+			before := f.calls()
+			f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
+			f.accept(f.lastSnapshot(pre))
+			f.accept(f.lastSnapshot(live))
+			expectSessions(t, f.resetSessions(), []int{1}, "resets")
+			if closeFirst {
+				f.close(1)
+				expect(t, f.m.session(sid(1)) == nil, true, "the session after its close")
+				f.resetRefused()
+			} else {
+				f.resetRefused()
+				s := f.m.session(sid(1))
+				expect(t, s != nil && s.underway == 0, true, "the session's reset under way once it ended")
+				f.close(1)
+			}
+			expect(t, f.m.session(sid(1)) == nil, true, "the session")
+			expect(t, f.m.counters.resets, 0, "resets made")
+			f.m.tick()
+		})
+	}
 }

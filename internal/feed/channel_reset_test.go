@@ -926,3 +926,197 @@ func TestChannelReset_ALossWithAParkedHandoffIsAsBefore(t *testing.T) {
 	}
 	p.noMoreDone(t)
 }
+
+// A delivery that consume takes while Reset is closing the old channel belongs
+// to that channel: its later ack on the closed channel is debug only. The
+// close is held open, so the delivery is taken after Reset moved the count.
+func TestChannelReset_ADeliveryTakenWhileTheOldChannelCloses_AcksAtDebugOnly(t *testing.T) {
+	// admit picks at random between the handoff and the closed reset signal,
+	// so a few rounds are needed to have one delivery handed on.
+	for round := 0; round < 40; round++ {
+		var buf bytes.Buffer
+		var bufMu sync.Mutex
+		logger := log.New(slog.New(slog.NewTextHandler(lockedWriter{&bufMu, &buf}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		o := newResetOpener()
+		c, p := newResetConsumer(t, o, logger)
+		out := openResetConsumer(t, c)
+		old := o.channel(0)
+		old.hang = make(chan struct{})
+
+		go c.Reset(1)
+		waitFor(t, "the reset to begin", func() bool { return c.resetEpoch.Load() == 1 })
+
+		select {
+		case old.deliveries <- testDelivery(closedChannelAcknowledger{}):
+		case <-time.After(3 * time.Second):
+			t.Fatal("the consumer takes no delivery")
+		}
+		var env QueueEnvelope
+		handed := false
+		select {
+		case env = <-out:
+			handed = true
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(old.hang)
+		p.waitDone(t)
+		if !handed {
+			closeNow(t, c)
+			continue
+		}
+		env.Ack()
+
+		bufMu.Lock()
+		text := buf.String()
+		bufMu.Unlock()
+		if strings.Contains(text, "level=WARN") || !strings.Contains(text, "ack after a channel reset") {
+			t.Fatalf("the late ack of a delivery of the old channel must be debug only:\n%s", text)
+		}
+		return
+	}
+	t.Fatal("no delivery was handed on in 40 rounds")
+}
+
+// Reset closes the old channel through the ack-safe path: while an ack holds the
+// lock, the channel stays open; it is closed once the lock is released.
+func TestChannelReset_ClosesTheOldChannelThroughTheAckSafePath(t *testing.T) {
+	o := newResetOpener()
+	c, p := newResetConsumer(t, o, nil)
+	openResetConsumer(t, c)
+	old := o.channel(0)
+
+	c.ackMu.Lock()
+	released := false
+	defer func() {
+		if !released {
+			c.ackMu.Unlock()
+		}
+	}()
+	c.Reset(1)
+	time.Sleep(100 * time.Millisecond)
+	if old.closes.Load() != 0 {
+		t.Fatal("the old channel was closed while an ack held the lock")
+	}
+	released = true
+	c.ackMu.Unlock()
+	if got := p.waitDone(t); got != (resetDone{1, true}) {
+		t.Fatalf("done = %+v, want number 1 replaced", got)
+	}
+	if old.effective.Load() != 1 {
+		t.Fatalf("old channel closed %d times, want 1", old.effective.Load())
+	}
+}
+
+// A Reset that arrives while a drain has begun, with the loop still parked in the
+// handoff of a delivery nobody reads, is answered at once as not replaced; it
+// closes nothing.
+func TestChannelReset_AResetDuringADrainWithTheLoopParkedIsAnsweredAsNotReplaced(t *testing.T) {
+	o := newResetOpener()
+	c, p := newResetConsumer(t, o, nil)
+	openResetConsumer(t, c)
+	old := o.channel(0)
+	ack := &countingAcknowledger{}
+	select {
+	case old.deliveries <- testDelivery(ack):
+	case <-time.After(3 * time.Second):
+		t.Fatal("the consumer takes no delivery")
+	}
+	waitFor(t, "the handoff to park", func() bool { return unsettled(c) == 1 })
+	// the drain waits on the parked handoff until the test ends it
+	drainCtx, endDrain := context.WithCancel(context.Background())
+	defer endDrain()
+	drained := make(chan bool, 1)
+	go func() { drained <- c.CloseGraceful(drainCtx) }()
+	waitFor(t, "the drain to begin", c.draining)
+	if c.gone.Load() {
+		t.Fatal("the consumer left while its handoff was parked")
+	}
+
+	c.Reset(2)
+	if got := p.waitDone(t); got != (resetDone{2, false}) {
+		t.Fatalf("done = %+v, want number 2 not replaced", got)
+	}
+	if old.closes.Load() != 0 {
+		t.Fatal("the reset closed the channel of a draining consumer")
+	}
+	// the parked handoff is not read: the drain ends when its context does
+	endDrain()
+	if <-drained {
+		t.Fatal("the drain completed with a handoff parked")
+	}
+}
+
+// A drain that overtakes a successful reopen drops the reset: the consumer exits,
+// reports gone and no done. The drain begins after the reopen passed its own
+// check of it, while the replacement waits to be installed.
+func TestChannelReset_ADrainOvertakingASuccessfulReopenReportsNoDone(t *testing.T) {
+	o := newResetOpener()
+	c, p := newResetConsumer(t, o, nil)
+	locked := make(chan struct{})
+	o.afterOpen = func(int32, *resetChannel) {
+		// the loop installs the replacement under mu: held here, it waits
+		c.mu.Lock()
+		close(locked)
+	}
+	openResetConsumer(t, c)
+	drained := make(chan bool, 1)
+
+	c.Reset(1)
+	select {
+	case <-locked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the reopen did not happen")
+	}
+	// the loop passes its check of the drain and parks on mu
+	time.Sleep(100 * time.Millisecond)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		drained <- c.CloseGraceful(ctx)
+	}()
+	waitFor(t, "the drain to begin", c.draining)
+	c.mu.Unlock()
+
+	waitFor(t, "the consumer to exit", func() bool { return p.gone.Load() == 1 })
+	if !<-drained {
+		t.Fatal("the drain did not complete")
+	}
+	p.noMoreDone(t)
+}
+
+// The epoch of a replacement channel is the count at its installation: with no
+// further reset, a late ack of one of its deliveries on a closed channel is a real
+// failure and warns; after a second reset it is the benign one.
+func TestChannelReset_TheReplacementChannelCarriesItsOwnEpoch(t *testing.T) {
+	var buf bytes.Buffer
+	var bufMu sync.Mutex
+	logger := log.New(slog.New(slog.NewTextHandler(lockedWriter{&bufMu, &buf}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	o := newResetOpener()
+	c, p := newResetConsumer(t, o, logger)
+	out := openResetConsumer(t, c)
+
+	c.Reset(1)
+	p.waitDone(t)
+	text := func() string {
+		bufMu.Lock()
+		defer bufMu.Unlock()
+		return buf.String()
+	}
+
+	env := sendDelivery(t, o.channel(1), out, closedChannelAcknowledger{})
+	env.Ack()
+	if got := text(); !strings.Contains(got, "feed: ack failed") || strings.Contains(got, "ack after a channel reset") {
+		t.Fatalf("an ack failing on the replacement with no further reset must warn, not be the benign one:\n%s", got)
+	}
+
+	bufMu.Lock()
+	buf.Reset()
+	bufMu.Unlock()
+	late := sendDelivery(t, o.channel(1), out, closedChannelAcknowledger{})
+	c.Reset(2)
+	p.waitDone(t)
+	late.Ack()
+	if got := text(); !strings.Contains(got, "ack after a channel reset") || strings.Contains(got, "level=WARN") {
+		t.Fatalf("an ack after a second reset must be debug only:\n%s", got)
+	}
+}

@@ -1373,6 +1373,50 @@ func TestNet_BacklogInsideTheRecoveryWindowIsResetAsBefore(t *testing.T) {
 	expect(t, f.logCount(notResetOutsideWindow), 0, "warnings of a reset not made")
 }
 
+// The margin of resetWindowMargin from the window's edge is ten minutes: a checkpoint
+// less than that inside the window lags, one that far or farther is reset.
+func TestNet_CheckpointNearTheWindowEdgeIsResetOnlyFromTheMarginOn(t *testing.T) {
+	const window = 60 * time.Minute
+	for _, c := range []struct {
+		name   string
+		inside time.Duration // the checkpoint's distance from the window's edge
+		reset  bool
+	}{
+		{"nine minutes", 9 * time.Minute, false},
+		{"a millisecond short of the margin", 10*time.Minute - time.Millisecond, false},
+		{"exactly the margin", 10 * time.Minute, true},
+		{"just past the margin", 10*time.Minute + time.Second, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := upNetWithWindow(t, 60)
+			f.runFor(window + 10*time.Minute)
+			before := f.calls()
+			// prematch lags by the age, so that its checkpoint, the producer's now less
+			// the age, lies inside the window's edge by the distance; live is on time
+			age := window - c.inside
+			for second := 1; second <= 5*60 && f.calls() == before; second++ {
+				f.clock.advance(time.Second)
+				if second%10 == 0 {
+					f.aliveBoth()
+				}
+				f.processed(1, pre, f.now().Add(-age), f.requestID)
+				f.processed(1, live, f.now(), f.requestID)
+				f.m.tick()
+			}
+			if !c.reset {
+				expect(t, f.calls(), before, "requests")
+				expect(t, len(f.out.resets), 0, "resets")
+				expect(t, f.lagging(1), true, "the session lags")
+				return
+			}
+			f.accept(f.lastSnapshot(pre))
+			f.accept(f.lastSnapshot(live))
+			expectSessions(t, f.resetSessions(), []int{1}, "resets")
+			expect(t, f.lagging(1), false, "the session lags")
+		})
+	}
+}
+
 // A checkpoint that falls out of the window between the net's selection and the
 // last acceptance is not reset either.
 func TestNet_CheckpointThatLeavesTheWindowBeforeTheLastAcceptanceCancelsTheReset(t *testing.T) {

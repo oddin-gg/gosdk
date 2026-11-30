@@ -117,11 +117,16 @@ import (
 // come from the queue being replaced, and the reset gives every lane of the session a
 // new gap, so that no recovery asked before it can close it.
 //
-// A session is not reset when its checkpoint of any producer the catalog has enabled,
-// or the client's pending rewind of it when that is earlier, lies before where that
-// producer's recovery would start, clamped to its stateful
+// A session is not reset when its checkpoint of any producer the catalog has enabled
+// lies before where that producer's recovery would start, clamped to its stateful
 // recovery window, or within resetWindowMargin of that start (at most half the
-// window): what the reset drops of it no recovery repeats. The margin covers the
+// window): what the reset drops of it no recovery repeats. A client's pending rewind
+// of the producer does not count in that check, so a rewind that stays does not keep
+// the session lagging. But the recoveries the net asked for start at the earlier of
+// the rewind and the checkpoint, clamped, and what they replay before the checkpoint
+// is in the old queue only: the last acceptance cancels the reset when the start of
+// one of them lies before the window start now plus the margin, and they finish on
+// the queue as it is, which clears the rewind. The margin covers the
 // time from the last acceptance to the recovery asked into the new queue, during
 // which the window moves on; it is a margin, not a proof. The session is lagging
 // instead, with a warning of its own for the episode, and nothing is asked. The same
@@ -637,8 +642,11 @@ func (m *machine) channelReopened(id uuid.UUID) {
 // old queue and it cannot cover the gap the reset opened, whether the session awaited
 // it or saw its snapshot_complete already. They are given up, and asked for again in
 // this step, with no delay: a give-up is no failure. A reset that was not made
-// (replaced is false) left the queue as it was: only the recoveries whose
-// snapshot_complete was ignored meanwhile, and will not come, are given up.
+// (replaced is false) left the queue as it was, so nothing is lost; the recoveries
+// the session has not seen the snapshot_complete of are given up all the same,
+// those whose snapshot_complete was ignored meanwhile and will not come, and
+// those whose snapshot_complete is still in the unchanged queue. The second kind
+// is asked for again for nothing, which costs duplicates only.
 //
 // A reset with the transport stays one through a lost connection or channel:
 // replacing the channel late can still drop what the new one holds, so its report
@@ -1302,7 +1310,44 @@ func (m *machine) lastAcceptance(s *session, p *pendingReset, mono time.Duration
 		m.resetNotMadeOutsideWindow(s, id, mono)
 		return
 	}
+	if id, ok := m.askedFromTheWindowEdge(s, p, enabled); ok {
+		m.resetNotMadeForRecoveryFromTheWindowEdge(s, id, mono)
+		return
+	}
 	m.reset(s, p)
+}
+
+// askedFromTheWindowEdge finds, among the enabled producers the net asked for, one
+// whose recovery started (a.after, as it went out) before the producer's window start
+// now plus the margin. The check at the start of the net looks at the checkpoint
+// alone, but a recovery starts at the earlier of the client's pending rewind and the
+// checkpoint, clamped to the window then: what it replays of the rewind from before
+// the checkpoint can only be in the old queue, and the follow-up after the reset
+// starts at the window as it is by then, later. A full snapshot (the zero time)
+// starts nowhere and is never at risk.
+func (m *machine) askedFromTheWindowEdge(s *session, p *pendingReset, enabled func(int) bool) (int, bool) {
+	for _, l := range s.lanes {
+		a := p.asked[l.producer]
+		if a == nil || a.after.IsZero() || !enabled(l.producer) {
+			continue
+		}
+		t := m.byID[l.producer]
+		if start, ok := m.windowStart(t); ok && a.after.Before(start.Add(windowMargin(t))) {
+			return l.producer, true
+		}
+	}
+	return 0, false
+}
+
+// resetNotMadeForRecoveryFromTheWindowEdge cancels a reset whose recovery of the
+// net's started so near the window's edge that the window would move past the start
+// before the follow-up: the accepted recoveries finish on the queue as it is.
+func (m *machine) resetNotMadeForRecoveryFromTheWindowEdge(s *session, producerID int, mono time.Duration) {
+	m.cancelReset(s, mono)
+	m.counters.resetRequestsFailed++
+	m.log.Warnf("The safety net did not reset session %s: its recovery of producer %d starts so near the edge of the producer's recovery window of %d minutes"+
+		" (a client's rewind, say) that a recovery after the reset could not repeat what it replays",
+		s.id, producerID, m.byID[producerID].producer.StatefulRecoveryWindowInMinutes())
 }
 
 func (m *machine) publishInfo(t *track, a *active, successful bool) {
@@ -2058,8 +2103,8 @@ func windowMargin(t *track) time.Duration {
 }
 
 // producerOutsideWindow finds, among the producers the session receives that the
-// catalog has enabled, one whose checkpoint for the session, or the client's pending
-// rewind of it when that is earlier, lies before where a recovery of it would start now, clamped to its stateful recovery window, plus the
+// catalog has enabled, one whose checkpoint for the session lies before where a
+// recovery of it would start now, clamped to its stateful recovery window, plus the
 // margin (windowMargin): the window moves on before the recovery asked into the new
 // queue, and a checkpoint at its edge would be outside it by then. A reset
 // replaces the whole queue, so it drops the backlog of every producer of the
@@ -2072,13 +2117,7 @@ func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int
 			continue
 		}
 		t := m.byID[l.producer]
-		point := l.checkpoint
-		if t.rewind != nil && t.rewind.from.Before(point) {
-			// a recovery of the producer starts at the client's rewind when it is the
-			// earlier: what the reset drops of that replay must lie inside the window too
-			point = t.rewind.from
-		}
-		if start, ok := m.windowStart(t); ok && point.Before(start.Add(windowMargin(t))) {
+		if start, ok := m.windowStart(t); ok && l.checkpoint.Before(start.Add(windowMargin(t))) {
 			return l.producer, true
 		}
 	}
