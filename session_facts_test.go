@@ -90,6 +90,11 @@ func (l *factLog) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, 
 	return nil
 }
 
+func (l *factLog) OnRecoveryDiscarded(_ context.Context, s uuid.UUID, p, req int) error {
+	l.add(factEvent{kind: "discarded", session: s, producer: p, requestID: req})
+	return nil
+}
+
 // stepClock reads a wall clock and a monotonic one that tick one second and
 // one millisecond per reading, so the stamp of every reading is its own and
 // the order of the readings shows in both.

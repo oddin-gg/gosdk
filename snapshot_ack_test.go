@@ -3,6 +3,7 @@ package gosdk
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,21 @@ import (
 type fakeSnapshotProcessor struct {
 	err   error
 	calls atomic.Int32
+	// discards are the reports of dropped recovery messages, as session, producer and request id.
+	discardMu sync.Mutex
+	discards  [][3]any
+	// order is the calls in the order they came: "discarded" and "complete".
+	order []string
+	// discardErr is what OnRecoveryDiscarded answers.
+	discardErr error
+}
+
+func (f *fakeSnapshotProcessor) OnRecoveryDiscarded(_ context.Context, s uuid.UUID, p, req int) error {
+	f.discardMu.Lock()
+	defer f.discardMu.Unlock()
+	f.discards = append(f.discards, [3]any{s, p, req})
+	f.order = append(f.order, "discarded")
+	return f.discardErr
 }
 
 func (f *fakeSnapshotProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {}
@@ -28,6 +44,9 @@ func (f *fakeSnapshotProcessor) OnAliveReceived(int, types.MessageTimestamp, rec
 }
 func (f *fakeSnapshotProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
 	f.calls.Add(1)
+	f.discardMu.Lock()
+	f.order = append(f.order, "complete")
+	f.discardMu.Unlock()
 	return f.err
 }
 

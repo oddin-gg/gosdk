@@ -8,6 +8,10 @@ import (
 // A producer that is down and is disabled at the moment its recovery completes is not
 // brought up by it: the status of a disabled producer is left alone. Nothing is missing
 // once the client enables it again, so the tick brings it up.
+// A recovery that the session dropped because the producer was disabled keeps its gaps and is
+// no such completion; what remains are completions the machine handles after the client
+// disabled the producer (the session let them through while it was enabled), and the ends of
+// a gap that bring a disabled producer up (a session closed, a request refused).
 
 // livePutDownByAResetOfTheNetAndDisabledBeforeItsFollowUpCompletes is a reset of the
 // safety net done while the live producer is disabled, the live producer enabled
@@ -344,4 +348,73 @@ func TestReportedCancel_GivenUpRecoveryWithNoDisabledProducerIsSilent(t *testing
 func (f *netFeed) expect1Warning(t *testing.T) {
 	t.Helper()
 	expect(t, f.logCount("did not reset session"), 1, "warnings in all")
+}
+
+// ---- sequences the tick still has to settle, with the completion that reaches no one kept as a gap
+
+// Two sessions; the first loses its channel, which is all that holds the live producer down;
+// the client disables the producer and the session closes: nothing is missing any more, and the
+// closing, which would bring it up, leaves a disabled producer alone.
+func TestUpAfterDisabled_SessionClosedWhileTheProducerIsDisabledLeavesItUpOnceEnabled(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.m.channelLost(sid(1))
+	expectDown(t, f, live, true, "the live producer with a channel lost")
+	f.cat.disabled[live] = true
+	f.close(1)
+	f.advance(time.Second)
+	expect(t, f.m.hasGaps(f.m.byID[live]), false, "gaps once the session is gone")
+	expectDown(t, f, live, true, "the live producer, disabled, with nothing missing")
+	delete(f.cat.disabled, live)
+	f.runWithAlives(2 * time.Minute)
+	expectDown(t, f, live, false, "the live producer enabled again with nothing missing")
+}
+
+// The recovery is refused by the API while the producer is disabled and the only gap went with
+// a session that closed meanwhile: nothing is missing, and the failure, which would bring the
+// producer up, leaves a disabled producer alone.
+func TestUpAfterDisabled_RecoveryRefusedWithNoGapLeftWhileDisabledLeavesTheProducerUpOnceEnabled(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.m.channelLost(sid(1))
+	f.m.channelReopened(sid(1))
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	if f.inFlight(live) != r.requestID {
+		t.Fatal("the live recovery is not in flight")
+	}
+	f.cat.disabled[live] = true
+	f.close(1)
+	f.refuse(r)
+	expect(t, f.inFlight(live), 0, "the live recovery in flight once refused")
+	expect(t, f.m.hasGaps(f.m.byID[live]), false, "gaps once it is refused")
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer, disabled, with nothing missing")
+	delete(f.cat.disabled, live)
+	f.runWithAlives(2 * time.Minute)
+	expectDown(t, f, live, false, "the live producer enabled again with nothing missing")
+}
+
+// A recovery given up or timed out while the producer is disabled keeps its gaps: nothing for
+// the tick to settle, the recovery is asked for again once the producer is enabled.
+func TestUpAfterDisabled_RecoveryGivenUpWhileDisabledKeepsItsGapAndIsAskedAgain(t *testing.T) {
+	f := upWith(t, all)
+	f.m.channelLost(sid(1))
+	f.m.channelReopened(sid(1))
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.cat.disabled[live] = true
+	f.m.giveUp(f.m.byID[live], f.m.mono(), "test", false)
+	expect(t, f.m.hasGaps(f.m.byID[live]), true, "gaps once it is given up")
+	delete(f.cat.disabled, live)
+	f.runWithAlives(30 * time.Second)
+	if f.lastSnapshot(live).requestID == r.requestID {
+		t.Fatal("the recovery was not asked for again")
+	}
 }

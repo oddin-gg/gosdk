@@ -645,6 +645,18 @@ func (m *Manager) OnAliveReceived(producerID int, timestamp types.MessageTimesta
 	a.onAlive(producerID, timestamp.Created, received, isSubscribed)
 }
 
+// OnRecoveryDiscarded tells the actor a session dropped, for a producer the client has
+// disabled, a message of the recovery requestID or its snapshot_complete: the recovery
+// does not count as delivered to the session. Like the snapshot_complete it is never
+// dropped; a non-nil error says the manager is closed.
+func (m *Manager) OnRecoveryDiscarded(_ context.Context, session uuid.UUID, producerID int, requestID int) error {
+	a := m.actor()
+	if a == nil {
+		return ErrManagerClosed
+	}
+	return a.onDiscarded(session, producerID, requestID)
+}
+
 // OnSnapshotCompleteReceived admits a snapshot_complete a session took to the
 // actor. It is a correctness event, never dropped: it returns nil once it is in
 // (or when it is of a request this feed never asked for, which completes nothing),

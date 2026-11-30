@@ -49,6 +49,31 @@ func TestManager_OnSnapshotCompleteReceived_ClosedManagerRejectsAck(t *testing.T
 	}
 }
 
+// The report that a session dropped what a recovery sent is admitted like the completion: a
+// request this feed never asked for is safe to ignore, and a closed manager says so.
+func TestManager_OnRecoveryDiscarded_StrayIsIgnoredAndClosedManagerSaysSo(t *testing.T) {
+	srv, _ := fixtureSrv(t)
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	cfg := &minimalCfg{apiURL: u.Host, token: "tok"}
+	apiClient := api.New(cfg)
+	apiClient.SetHTTPClient(newTestHTTPClient(srv))
+	pm := producer.NewManager(cfg, apiClient, newDiscardLogger())
+	mgr := NewManager(cfg, pm, apiClient, newDiscardLogger(), 0)
+
+	if _, err := mgr.Open(t.Context()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := mgr.OnRecoveryDiscarded(t.Context(), uuid.New(), 9999, 1); err != nil {
+		t.Fatalf("stray report on open manager = %v, want nil", err)
+	}
+	mgr.Close()
+	if err := mgr.OnRecoveryDiscarded(t.Context(), uuid.New(), 1, 2); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("report on closed manager = %v, want ErrManagerClosed", err)
+	}
+}
+
 // TestManager_DispatchRecoverEvent_CancelledCtxNeverStartsRecovery is
 // the regression for the nil-handle/live-recovery contradiction:
 // admission could pick a free queue slot even with the caller's ctx already

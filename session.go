@@ -174,6 +174,13 @@ type recoveryMessageProcessor interface {
 	// OnAliveReceived reports an alive of the SDK's own alive channel, taken
 	// by the session at received.
 	OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received recovery.Stamp, isSubscribed bool)
+	// OnRecoveryDiscarded reports that the session dropped, for a producer
+	// the client has disabled, a message of the recovery requestID or its
+	// snapshot-complete: what the recovery sent did not reach the client, so
+	// it must not count as delivered to the session. Once per request for the
+	// messages, always for the snapshot-complete, which is followed by
+	// OnSnapshotCompleteReceived. A non-nil error says the manager is closed.
+	OnRecoveryDiscarded(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int) error
 	// OnSnapshotCompleteReceived admits a snapshot-complete to the recovery
 	// actor. Unlike the lossy observability events above, this is a
 	// CORRECTNESS event: a lost snapshot-complete strands a recovery until
@@ -185,8 +192,11 @@ type recoveryMessageProcessor interface {
 }
 
 type oddsFeedSessionImpl struct {
-	channelConsumer          *feed.ChannelConsumer
-	producerManager          *producer.Manager
+	channelConsumer *feed.ChannelConsumer
+	producerManager *producer.Manager
+	// discardTold is, by producer, the last recovery whose discarded messages were
+	// reported: the session's loop is the only one to touch it.
+	discardTold              map[int]int
 	cacheManager             cacheNotifier
 	feedMessageFactory       messageBuilder
 	recoveryMessageProcessor recoveryMessageProcessor
@@ -468,18 +478,8 @@ func (o *oddsFeedSessionImpl) processMessage(ctx context.Context, env feed.Queue
 		o.emitUnparsable(ctx, unparsableMsg, fmt.Errorf("gosdk: session: is producer enabled %d: %w", producerID, err), env.Ack, emitRaw, msg.RawFeedMessage)
 		return
 	case !isProducerEnabled:
-		if complete, ok := msg.FeedMessage.Message.(*feedXML.SnapshotComplete); ok {
-			// The SDK's own protocol message, not client data: the recovery in flight
-			// waits for it whether or not the client has the producer enabled at the
-			// moment it arrives, and the client still receives nothing of the producer.
-			// Acked only once admitted, as for an enabled producer.
-			if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID); err != nil {
-				o.logger.WithError(err).
-					WithField("producer_id", producerID).
-					WithField("request_id", complete.RequestID).
-					Warn("session: snapshot_complete of a disabled producer not admitted to recovery; leaving delivery unacked for redelivery")
-				return
-			}
+		if !o.reportDiscard(ctx, producerID, msg.FeedMessage) {
+			return // not admitted: left unacked for redelivery
 		}
 		o.dropDelivery(ctx, emitRaw, msg.RawFeedMessage, env.Ack)
 		return
@@ -489,6 +489,50 @@ func (o *oddsFeedSessionImpl) processMessage(ctx context.Context, env feed.Queue
 	}
 
 	o.processFeedMessage(ctx, msg.FeedMessage, *messageInterest, env.Ack, emitRaw, msg.RawFeedMessage)
+}
+
+// reportDiscard tells the recovery what the session drops of a producer the client has
+// disabled: the recovery's messages and its snapshot_complete never reach the client,
+// so the recovery must not count as delivered. A message that carries a request id is
+// reported once per request, whatever number of them follow; a live one, with none,
+// not at all. The snapshot_complete is the SDK's own protocol message and always goes
+// through, the discard first and the completion after it, and is acked only once
+// admitted, as for an enabled producer. A discarded message is acked all the same when
+// the report is not admitted: it is dropped either way, and the manager is closed.
+// It reports whether the delivery may be acked.
+func (o *oddsFeedSessionImpl) reportDiscard(ctx context.Context, producerID int, feedMessage *types.FeedMessage) bool {
+	if complete, ok := feedMessage.Message.(*feedXML.SnapshotComplete); ok {
+		if err := o.recoveryMessageProcessor.OnRecoveryDiscarded(ctx, o.sessionID, producerID, complete.RequestID); err != nil {
+			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
+			return false
+		}
+		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID); err != nil {
+			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
+			return false
+		}
+		return true
+	}
+	requestID, ok := recoveryRequestID(feedMessage.Message)
+	if !ok || requestID == 0 || o.discardTold[producerID] == requestID {
+		return true
+	}
+	if err := o.recoveryMessageProcessor.OnRecoveryDiscarded(ctx, o.sessionID, producerID, requestID); err != nil {
+		o.logger.WithError(err).WithField("producer_id", producerID).WithField("request_id", requestID).
+			Debug("session: discard of a recovery message of a disabled producer not reported")
+		return true
+	}
+	if o.discardTold == nil {
+		o.discardTold = make(map[int]int)
+	}
+	o.discardTold[producerID] = requestID
+	return true
+}
+
+func (o *oddsFeedSessionImpl) logSnapshotNotAdmitted(err error, producerID, requestID int) {
+	o.logger.WithError(err).
+		WithField("producer_id", producerID).
+		WithField("request_id", requestID).
+		Warn("session: snapshot_complete of a disabled producer not admitted to recovery; leaving delivery unacked for redelivery")
 }
 
 func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessage *types.FeedMessage, messageInterest types.MessageInterest, ack func(), emitRaw bool, rawMsg *types.RawFeedMessage) {

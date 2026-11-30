@@ -118,3 +118,7 @@ func TestNewSession_ChannelBoundHookReportsTheSessionsQueueBoundToRecovery(t *te
 		})
 	}
 }
+
+func (*lossRecordingProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
+}

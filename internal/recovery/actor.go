@@ -394,6 +394,22 @@ func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received 
 	a.signal()
 }
 
+// onDiscarded posts that a session dropped, for a producer the client has disabled, a
+// message of a recovery or its snapshot_complete. A request this feed never asked for
+// is of no concern. ErrManagerClosed says it was not taken in.
+func (a *recoveryActor) onDiscarded(session uuid.UUID, producerID, requestID int) error {
+	if a.isClosed() {
+		return ErrManagerClosed
+	}
+	if !a.wasIssued(requestID) {
+		return nil
+	}
+	if !a.postEssential(factDiscarded{session: session, producer: producerID, requestID: requestID}) {
+		return ErrManagerClosed
+	}
+	return nil
+}
+
 // onSnapshotComplete posts a snapshot_complete a session took. A nil error says
 // it was taken in, or is of a request this feed never asked for, which completes
 // nothing; the delivery may be acked either way. ErrManagerClosed says it was
@@ -671,6 +687,8 @@ func (a *recoveryActor) handle(f fact) {
 		m.sessionAlive(f.session, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
 	case factSnapshotComplete:
 		m.snapshotComplete(f.session, f.producer, f.requestID)
+	case factDiscarded:
+		m.recoveryDiscarded(f.session, f.producer, f.requestID)
 	case factChannelLost:
 		m.channelLost(f.session)
 	case factChannelReopened:

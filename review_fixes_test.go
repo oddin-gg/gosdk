@@ -2072,3 +2072,15 @@ func TestClient_reconcileBrokerMode(t *testing.T) {
 		})
 	}
 }
+
+func (r *recordingRecoveryProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
+func (noopRecoveryProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
+func (c *countingRecoveryProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
+}

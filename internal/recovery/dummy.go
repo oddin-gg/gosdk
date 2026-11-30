@@ -25,6 +25,11 @@ func (d DummyManager) OnMessageProcessingEnded(sessionID uuid.UUID, producerID i
 func (d DummyManager) OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received Stamp, isSubscribed bool) {
 }
 
+// OnRecoveryDiscarded ...
+func (d DummyManager) OnRecoveryDiscarded(ctx context.Context, session uuid.UUID, producerID int, requestID int) error {
+	return nil
+}
+
 // OnSnapshotCompleteReceived ...
 func (d DummyManager) OnSnapshotCompleteReceived(ctx context.Context, session uuid.UUID, producerID int, requestID int) error {
 	return nil

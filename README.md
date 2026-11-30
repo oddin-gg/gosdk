@@ -378,9 +378,15 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   one is ignored, with a WARN.
 - **When it completes.** A recovery completes once every subscription that
   receives the producer has taken its `snapshot_complete`; a gap opened
-  meanwhile asks for one more, and the producer comes up when none is open. A producer the
-  client had disabled when that happened comes up at the first tick after it is
-  enabled again, if nothing is missing. A
+  meanwhile asks for one more, and the producer comes up when none is open. What a disabled producer's subscription drops never reaches the client, a
+  recovery's messages and its `snapshot_complete` included, so a recovery that
+  arrived while the client had the producer disabled does not count as delivered:
+  when it ends for that subscription its gap stays, its checkpoint does not move,
+  and the producer is asked for again once it is enabled (no failure, no backoff);
+  it is up when that one completes. An event recovery that arrived so ends as
+  failed. A producer that was left down when the client disabled it, a session
+  closing or a request refused, comes up at the first tick after it is enabled
+  again, if nothing is missing. A
   subscription of the `SystemAliveOnly` interest has no lane and is not waited
   for. A producer no subscription receives has nothing to recover: it comes up
   on a fresh alive.

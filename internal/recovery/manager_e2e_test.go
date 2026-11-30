@@ -1083,3 +1083,32 @@ func TestManager_StartSetAfterTheSeedsWereReadAndBeforeTheActorIsAttachedIsTheSe
 		t.Fatalf("the first recovery after %d, want the start set while Open ran, %d", got, set.UnixMilli())
 	}
 }
+
+// A recovery whose messages the session dropped because the client had the producer disabled
+// did not reach the client: the producer is not up on its snapshot_complete, and the recovery
+// is asked for again, through the actor's facts in order.
+func TestManager_RecoveryDroppedWhileTheProducerWasDisabledIsAskedForAgain(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	s1 := uuid.New()
+	r.openSession(s1, types.AllMessageInterest)
+	r.alive(liveID)
+	asked := r.waitSnapshots(1)
+	id := asked[0].requestID
+
+	if err := r.mgr.OnRecoveryDiscarded(t.Context(), s1, liveID, id); err != nil {
+		t.Fatalf("OnRecoveryDiscarded: %v", err)
+	}
+	r.snapshotComplete(s1, liveID, id)
+	r.sync()
+	if _, ok := r.status(liveID); ok {
+		t.Fatal("the producer came up on a recovery that did not reach the client")
+	}
+	r.alive(liveID)
+	again := r.waitSnapshots(2)
+	if again[1].requestID == id {
+		t.Fatal("the recovery was not asked for again")
+	}
+	r.snapshotComplete(s1, liveID, again[1].requestID)
+	eventually(t, "the live producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+}

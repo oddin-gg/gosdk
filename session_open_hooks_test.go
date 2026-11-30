@@ -161,3 +161,7 @@ func TestSession_Open_RegistrationCarriesAReadingTakenBeforeTheConsumerOpens(t *
 		t.Fatalf("the session read the clock %d times to register, want once", clk.reads())
 	}
 }
+
+func (*sessionHookRecorder) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
+}

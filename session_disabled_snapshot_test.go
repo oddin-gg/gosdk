@@ -47,60 +47,106 @@ func deliveryOf(wire types.BasicMessage) *types.QueueMessage {
 	return &types.QueueMessage{FeedMessage: &types.FeedMessage{BasicFeedMessage: basic, Message: wire}}
 }
 
-// The snapshot_complete of a recovery is the SDK's own protocol message: the recovery
-// in flight waits for it whether or not the client has the producer enabled at the
-// moment it arrives. It reaches the recovery actor, is acked once, and the client
-// receives nothing of the disabled producer.
-func TestSession_SnapshotCompleteOfADisabledProducerReachesTheRecoveryActor(t *testing.T) {
-	proc := &fakeSnapshotProcessor{}
-	o := disabledProducerSession(t, proc)
+func betStopOf(requestID *int) *feedXML.BetStop {
+	return &feedXML.BetStop{MessageAttributes: feedXML.MessageAttributes{Product: 1, RequestID: requestID}}
+}
+
+func discard(t *testing.T, o *oddsFeedSessionImpl, wire types.BasicMessage) (acks int) {
+	t.Helper()
 	mi := types.AllMessageInterest
-	acks := 0
-	o.processMessage(t.Context(), feed.QueueEnvelope{
-		Msg: deliveryOf(&feedXML.SnapshotComplete{ProductID: 1, RequestID: 42}),
-		Ack: func() { acks++ },
-	}, &mi, false)
-	if proc.calls.Load() != 1 {
-		t.Fatalf("OnSnapshotCompleteReceived calls = %d, want 1", proc.calls.Load())
-	}
-	if acks != 1 {
-		t.Fatalf("acks = %d, want 1", acks)
-	}
+	o.processMessage(t.Context(), feed.QueueEnvelope{Msg: deliveryOf(wire), Ack: func() { acks++ }}, &mi, false)
 	if len(o.msgCh) != 0 {
 		t.Fatalf("the client was handed %d envelopes of a disabled producer", len(o.msgCh))
 	}
+	return acks
 }
 
-// Not admitted to the recovery actor, the completion stays unacked for redelivery, as
-// it does for an enabled producer.
-func TestSession_SnapshotCompleteOfADisabledProducerNotAdmittedIsNotAcked(t *testing.T) {
-	proc := &fakeSnapshotProcessor{err: errors.New("recovery manager closed")}
+// The snapshot_complete of a request, the producer disabled: the recovery is told the
+// session dropped it, the discard first and the completion after, so the recovery does not
+// count as delivered; the delivery is acked, and the client receives nothing.
+func TestSession_SnapshotCompleteOfADisabledProducerIsReportedAsDiscardedThenAsComplete(t *testing.T) {
+	proc := &fakeSnapshotProcessor{}
 	o := disabledProducerSession(t, proc)
-	mi := types.AllMessageInterest
-	acks := 0
-	o.processMessage(t.Context(), feed.QueueEnvelope{
-		Msg: deliveryOf(&feedXML.SnapshotComplete{ProductID: 1, RequestID: 42}),
-		Ack: func() { acks++ },
-	}, &mi, false)
-	if proc.calls.Load() != 1 || acks != 0 {
-		t.Fatalf("calls = %d, acks = %d, want 1 and 0", proc.calls.Load(), acks)
+	acks := discard(t, o, &feedXML.SnapshotComplete{ProductID: 1, RequestID: 42})
+	if acks != 1 {
+		t.Fatalf("acks = %d, want 1", acks)
+	}
+	if len(proc.discards) != 1 || proc.discards[0][1] != 1 || proc.discards[0][2] != 42 {
+		t.Fatalf("discards = %v, want one, of producer 1 and request 42", proc.discards)
+	}
+	if got := proc.order; len(got) != 2 || got[0] != "discarded" || got[1] != "complete" {
+		t.Fatalf("order = %v, want the discard before the completion", got)
 	}
 }
 
-// Everything else of a disabled producer is dropped and acked, nothing told to the actor:
-// the machine ignores the alives of a disabled producer, and a lane whose checkpoint stays
-// where it was only makes the recovery after enabling start earlier.
+// Not admitted, either of the two, the marker stays unacked for redelivery.
+func TestSession_SnapshotCompleteOfADisabledProducerNotAdmittedIsNotAcked(t *testing.T) {
+	for name, proc := range map[string]*fakeSnapshotProcessor{
+		"completion":  {err: errors.New("recovery manager closed")},
+		"the discard": {discardErr: errors.New("recovery manager closed")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := disabledProducerSession(t, proc)
+			if acks := discard(t, o, &feedXML.SnapshotComplete{ProductID: 1, RequestID: 42}); acks != 0 {
+				t.Fatalf("acks = %d, want 0", acks)
+			}
+		})
+	}
+}
+
+// A message of a recovery, which carries its request id, is reported once per request, however
+// many follow; the next request is reported again; a live message carries none and says
+// nothing. Every one is acked and none reaches the client.
+func TestSession_RecoveryMessagesOfADisabledProducerAreReportedOncePerRequest(t *testing.T) {
+	proc := &fakeSnapshotProcessor{}
+	o := disabledProducerSession(t, proc)
+	id42, id43, zero := 42, 43, 0
+	acks := 0
+	for _, id := range []*int{&id42, &id42, &id42, nil, &zero, &id43, &id43} {
+		acks += discard(t, o, betStopOf(id))
+	}
+	if acks != 7 {
+		t.Fatalf("acks = %d, want 7", acks)
+	}
+	if len(proc.discards) != 2 || proc.discards[0][2] != 42 || proc.discards[1][2] != 43 {
+		t.Fatalf("discards = %v, want requests 42 and 43, once each", proc.discards)
+	}
+	if proc.calls.Load() != 0 {
+		t.Fatal("a completion was reported for messages that are no snapshot_complete")
+	}
+}
+
+func TestSession_LiveMessageOfADisabledProducerSaysNothingToTheRecovery(t *testing.T) {
+	proc := &fakeSnapshotProcessor{}
+	o := disabledProducerSession(t, proc)
+	if acks := discard(t, o, betStopOf(nil)); acks != 1 || len(proc.discards) != 0 || proc.calls.Load() != 0 {
+		t.Fatalf("acks = %d, discards = %v, completions = %d, want 1, none, 0", acks, proc.discards, proc.calls.Load())
+	}
+}
+
+// A discarded message whose report is not admitted is acked all the same: it is dropped either
+// way, and the report is tried again with the next message of the request.
+func TestSession_DiscardedMessageWhoseReportIsNotAdmittedIsAckedAndReportedAgain(t *testing.T) {
+	proc := &fakeSnapshotProcessor{discardErr: errors.New("recovery manager closed")}
+	o := disabledProducerSession(t, proc)
+	id := 42
+	if acks := discard(t, o, betStopOf(&id)) + discard(t, o, betStopOf(&id)); acks != 2 {
+		t.Fatalf("acks = %d, want 2", acks)
+	}
+	if len(proc.discards) != 2 {
+		t.Fatalf("reports = %d, want a report with each message while none is admitted", len(proc.discards))
+	}
+}
+
+// Everything else of a disabled producer is dropped and acked, nothing told to the actor: the
+// machine ignores the alives of a disabled producer, and a lane whose checkpoint stays where it
+// was only makes the recovery after enabling start earlier.
 func TestSession_AliveOfADisabledProducerIsAckedAndTellsTheActorNothing(t *testing.T) {
 	proc := &fakeSnapshotProcessor{}
 	o := disabledProducerSession(t, proc)
-	mi := types.AllMessageInterest
-	acks := 0
 	subscribed := 1
-	o.processMessage(t.Context(), feed.QueueEnvelope{
-		Msg: deliveryOf(&feedXML.Alive{ProductID: 1, Subscribed: &subscribed}),
-		Ack: func() { acks++ },
-	}, &mi, false)
-	if proc.calls.Load() != 0 || acks != 1 || len(o.msgCh) != 0 {
-		t.Fatalf("snapshot calls = %d, acks = %d, envelopes = %d, want 0, 1, 0", proc.calls.Load(), acks, len(o.msgCh))
+	acks := discard(t, o, &feedXML.Alive{ProductID: 1, Subscribed: &subscribed})
+	if proc.calls.Load() != 0 || acks != 1 || len(proc.discards) != 0 {
+		t.Fatalf("snapshot calls = %d, acks = %d, discards = %d, want 0, 1, 0", proc.calls.Load(), acks, len(proc.discards))
 	}
 }
