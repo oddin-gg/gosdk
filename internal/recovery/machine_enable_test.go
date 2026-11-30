@@ -50,9 +50,14 @@ func TestUpAfterDisabled_ProducerDownForALostChannelAndDisabledUntilItsRecoveryC
 	expectDown(t, f, live, true, "the live producer with its channel lost")
 	f.m.channelReopened(sid(1))
 	f.alive(live)
+	if f.inFlight(live) == 0 {
+		t.Fatal("no recovery of the live producer in flight")
+	}
 	f.cat.disabled[live] = true
 	f.complete(f.lastSnapshot(live), 1)
 	expect(t, f.inFlight(live), 0, "the live recovery in flight once complete")
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer, disabled, once its recovery completed")
 	delete(f.cat.disabled, live)
 	f.runWithAlives(2 * time.Minute)
 	expectDown(t, f, live, false, "the live producer enabled again with nothing missing")
@@ -64,10 +69,14 @@ func TestUpAfterDisabled_ProducerDownForALostConnectionAndDisabledUntilItsRecove
 	expectDown(t, f, live, true, "the live producer with the connection lost")
 	f.m.connectionUp()
 	f.alive(live)
-	f.cat.disabled[live] = true
-	if f.inFlight(live) != 0 {
-		f.complete(f.lastSnapshot(live), 1)
+	if f.inFlight(live) == 0 {
+		t.Fatal("no recovery of the live producer in flight")
 	}
+	f.cat.disabled[live] = true
+	f.complete(f.lastSnapshot(live), 1)
+	expect(t, f.inFlight(live), 0, "the live recovery in flight once complete")
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer, disabled, once its recovery completed")
 	delete(f.cat.disabled, live)
 	f.runWithAlives(2 * time.Minute)
 	expectDown(t, f, live, false, "the live producer enabled again with nothing missing")

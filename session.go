@@ -468,6 +468,19 @@ func (o *oddsFeedSessionImpl) processMessage(ctx context.Context, env feed.Queue
 		o.emitUnparsable(ctx, unparsableMsg, fmt.Errorf("gosdk: session: is producer enabled %d: %w", producerID, err), env.Ack, emitRaw, msg.RawFeedMessage)
 		return
 	case !isProducerEnabled:
+		if complete, ok := msg.FeedMessage.Message.(*feedXML.SnapshotComplete); ok {
+			// The SDK's own protocol message, not client data: the recovery in flight
+			// waits for it whether or not the client has the producer enabled at the
+			// moment it arrives, and the client still receives nothing of the producer.
+			// Acked only once admitted, as for an enabled producer.
+			if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID); err != nil {
+				o.logger.WithError(err).
+					WithField("producer_id", producerID).
+					WithField("request_id", complete.RequestID).
+					Warn("session: snapshot_complete of a disabled producer not admitted to recovery; leaving delivery unacked for redelivery")
+				return
+			}
+		}
 		o.dropDelivery(ctx, emitRaw, msg.RawFeedMessage, env.Ack)
 		return
 	case !messageInterest.IsProducerInScope(producerData):
