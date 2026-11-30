@@ -1185,7 +1185,7 @@ func TestNet_LateStartWellInsideTheWindowIsResetAsBefore(t *testing.T) {
 // ---- orderings the machine cannot tell apart
 
 // The consuming goroutine and the actor are two: the machine reads a delivery's take
-// stamp, and the order in which the actor handles facts. Three orderings cannot be told
+// stamp, and the order in which the actor handles facts. Orderings that cannot be told
 // from the right one without the transport tagging each delivery with its queue and each
 // completion with the consumer's own stamp. Each costs one delay recovery that is not
 // asked for, or one sent into a backlog, and leaves the lane and the producer in a normal
@@ -1578,4 +1578,35 @@ func TestDelay_FlappingConsumerGetsOneDelayRecoveryAMinute(t *testing.T) {
 		expect(t, c.cause != causeRecoveryFailed, true, "never down as failed")
 	}
 	expect(t, tr.failures, 0, "no failure count")
+}
+
+// A late sample still queued when a lane's recovery goes out: the recovery goes out on the
+// evidence the machine had, into a backlog it has not seen yet. When the sample is
+// handled the late start is kept, the producer stays down when that recovery completes,
+// and the next recovery follows after the minute, on evidence; the producer is then up.
+func TestDelay_LateSampleHandledAfterTheRecoveryWentOutEndsInANormalState(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	f.advance(time.Second)
+	f.live(1, pre, time.Second) // on time: the evidence
+	taken := f.stamp()
+	generated := f.now().Add(-lateBy)
+	f.advance(10 * time.Millisecond) // the tick asks, the late sample is still queued
+	r := f.lastSnapshot(pre)
+	expect(t, f.inFlight(pre), r.requestID, "the recovery went out")
+	f.m.processed(sid(1), pre, generated, generated, taken, 0)
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet, true, "the late start is kept")
+	f.complete(r, 1)
+	expect(t, tr.down, true, "down: the late start is not recovered")
+	for f.m.mono() < tr.delayNotBefore {
+		quietFor(f, time.Second, 1)
+		f.live(1, pre, time.Second)
+	}
+	f.advance(time.Second)
+	second := f.lastSnapshot(pre)
+	expect(t, second.requestID != r.requestID, true, "one more recovery after the minute")
+	f.complete(second, 1)
+	expect(t, tr.down, false, "up")
+	expect(t, f.m.hasGaps(tr) || tr.active != nil || f.m.anyLateStart(tr), false, "nothing is left")
 }

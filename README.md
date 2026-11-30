@@ -576,8 +576,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   actor handles before the fact that announces the replacement is not counted as evidence
   of that queue; a live message the consumer takes between seeing snapshot_complete and
   the actor handling it is counted as queued behind the replay; and a late message still
-  queued when the backoff of a waiting delay recovery ends is handled after the recovery
-  was sent. Each costs one delay recovery that is not asked for, or one that is sent into
+  queued when a recovery for a subscription that is on time again goes out is handled
+  after the recovery was sent. Each costs one delay recovery that is not asked for, or one that is sent into
   a backlog, and the subscription and the producer end in the normal state, up once the
   recoveries complete. A replay that another client asks for on a shared feed delays this
   client's live messages as a local replay does, but the SDK knows only its own requests:
