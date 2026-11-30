@@ -976,3 +976,110 @@ func TestChannelReset_ADeliveryTakenWhileTheOldChannelCloses_AcksAtDebugOnly(t *
 	}
 	t.Fatal("no delivery was handed on in 40 rounds")
 }
+
+// Reset closes the old channel through the ack-safe path: while an ack holds the
+// lock, the channel stays open; it is closed once the lock is released.
+func TestChannelReset_ClosesTheOldChannelThroughTheAckSafePath(t *testing.T) {
+	o := newResetOpener()
+	c, p := newResetConsumer(t, o, nil)
+	openResetConsumer(t, c)
+	old := o.channel(0)
+
+	c.ackMu.Lock()
+	released := false
+	defer func() {
+		if !released {
+			c.ackMu.Unlock()
+		}
+	}()
+	c.Reset(1)
+	time.Sleep(100 * time.Millisecond)
+	if old.closes.Load() != 0 {
+		t.Fatal("the old channel was closed while an ack held the lock")
+	}
+	released = true
+	c.ackMu.Unlock()
+	if got := p.waitDone(t); got != (resetDone{1, true}) {
+		t.Fatalf("done = %+v, want number 1 replaced", got)
+	}
+	if old.effective.Load() != 1 {
+		t.Fatalf("old channel closed %d times, want 1", old.effective.Load())
+	}
+}
+
+// A Reset that arrives while a drain has begun, with the loop still parked in the
+// handoff of a delivery nobody reads, is answered at once as not replaced; it
+// closes nothing.
+func TestChannelReset_AResetDuringADrainWithTheLoopParkedIsAnsweredAsNotReplaced(t *testing.T) {
+	o := newResetOpener()
+	c, p := newResetConsumer(t, o, nil)
+	openResetConsumer(t, c)
+	old := o.channel(0)
+	ack := &countingAcknowledger{}
+	select {
+	case old.deliveries <- testDelivery(ack):
+	case <-time.After(3 * time.Second):
+		t.Fatal("the consumer takes no delivery")
+	}
+	waitFor(t, "the handoff to park", func() bool { return unsettled(c) == 1 })
+	drained := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		drained <- c.CloseGraceful(ctx)
+	}()
+	waitFor(t, "the drain to begin", c.draining)
+	if c.gone.Load() {
+		t.Fatal("the consumer left while its handoff was parked")
+	}
+
+	c.Reset(2)
+	if got := p.waitDone(t); got != (resetDone{2, false}) {
+		t.Fatalf("done = %+v, want number 2 not replaced", got)
+	}
+	if old.closes.Load() != 0 {
+		t.Fatal("the reset closed the channel of a draining consumer")
+	}
+	// the parked handoff is not read: the drain ends at its deadline
+	if <-drained {
+		t.Fatal("the drain completed with a handoff parked")
+	}
+}
+
+// A drain that overtakes a successful reopen drops the reset: the consumer exits,
+// reports gone and no done. The drain begins after the reopen passed its own
+// check of it, while the replacement waits to be installed.
+func TestChannelReset_ADrainOvertakingASuccessfulReopenReportsNoDone(t *testing.T) {
+	o := newResetOpener()
+	c, p := newResetConsumer(t, o, nil)
+	locked := make(chan struct{})
+	o.afterOpen = func(int32, *resetChannel) {
+		// the loop installs the replacement under mu: held here, it waits
+		c.mu.Lock()
+		close(locked)
+	}
+	openResetConsumer(t, c)
+	drained := make(chan bool, 1)
+
+	c.Reset(1)
+	select {
+	case <-locked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the reopen did not happen")
+	}
+	// the loop passes its check of the drain and parks on mu
+	time.Sleep(100 * time.Millisecond)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		drained <- c.CloseGraceful(ctx)
+	}()
+	waitFor(t, "the drain to begin", c.draining)
+	c.mu.Unlock()
+
+	waitFor(t, "the consumer to exit", func() bool { return p.gone.Load() == 1 })
+	if !<-drained {
+		t.Fatal("the drain did not complete")
+	}
+	p.noMoreDone(t)
+}
