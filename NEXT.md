@@ -1088,13 +1088,19 @@ is achieved structurally instead:
   taking nothing while alives flow) is as it always was: down for the delay while a
   lane is late, a recovery's replay included, up when every lane is on time. Where a
   lane was late from (`lane.lateFrom`, set with `lane.lateSet` by `lateFound`) is
-  judged on fewer: a sample over `MaxInactivity` old of a message generated after the
-  producer's clock at the last end of a recovery of the producer (`track.pausedAt`;
-  the live messages queued behind a replay are old by the time they are handled), taken
-  with no recovery in flight and not before its pause ended (`lateCounts`), or a lane
-  that took nothing while alives flow, outside a recovery. It keeps the lane's
-  checkpoint then, the earliest while it stays late; no gap opens and nothing is asked.
-  When the lane is judged on time again, `lateAgain` opens an ordinary gap from
+  judged on fewer. `observeLate`, run on each delivery before it moves the checkpoint
+  and apart from the newest-sample bookkeeping, records one over `MaxInactivity` old
+  that `lateCounts` admits: generated after the producer's clock at the last end of a
+  recovery of the producer (`track.pausedAt`; the live messages queued behind a replay
+  are old by the time they are handled), and, while a recovery of the producer is in
+  flight, only one the session took before it went out, or one generated after the
+  session saw its own snapshot_complete (`lane.seenAt`). So does a lane that took
+  nothing while alives flow, on a bound queue. It keeps the checkpoint the session had
+  before that delivery, the earliest while it stays late; no gap opens and nothing is
+  asked. A queue lost or replaced forgets what the lane took (`loseLane`,
+  `channelReopened`). When the lane is judged on time again, on the evidence of a sample
+  within the limit with the clock offset fresh (a lapsed offset is none), `lateAgain`
+  opens an ordinary gap from
   `lateFrom` through `openGap` (joined, earliest start, a new number, so no recovery in
   flight covers it), flagged `fromLate`; the producer then stays down with
   `causeProcessingDelay` (the flag `delayed` clears) until `complete()` brings it up
@@ -1109,10 +1115,15 @@ is achieved structurally instead:
   time. The net is not held back by a late lane: there is no gap to hold it. A
   completion of a recovery that covered a `fromLate` gap keeps the failures in a row and
   sets `settleUntil` three times `MaxInactivity` ahead (a message generated after the
-  completion is found late no sooner than `MaxInactivity` after it); a gap opened from
-  `lateFrom` before it counts one more failure (`escalate`: the 5, 10, 20 s backoff,
-  then 60 s with `causeRecoveryFailed`); the tick forgets the failures when the window
-  ends with no gap open. Any other completion resets them and ends the window.
+  completion is found late no sooner than `MaxInactivity` after it); a lane found late
+  inside it latches `track.relapse`, which the window's end does not clear, and the
+  lane's catching up (`lateAgain`) charges one failure for it (`escalate`: the 5, 10,
+  20 s backoff, then 60 s with `causeRecoveryFailed`), once for each completion; the
+  tick forgets the failures when the window ends with no relapse. Any other completion
+  resets them and ends the window. A gap that only a lane's lateness opened
+  (`gap.onlyLate`) and nothing has asked for goes back into the late start when the
+  lane turns late again, so a request that waited for its backoff is not sent into the
+  renewed backlog; a gap another reason joined stays.
 - **The asked-start check at the last acceptance.** A recovery the net asked for whose
   start (`a.after`) lies within the margin of the window's edge at the last acceptance
   cancels the reset, but only one that started before the session's checkpoint when it

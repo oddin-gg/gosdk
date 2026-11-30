@@ -540,11 +540,17 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   dropped meanwhile, and the producer stays down, with the same reason, until that
   recovery completes; the status then says it is no longer delayed. A subscription
   that is found late again within three times `WithMaxInactivity` of the completion
-  counts as a failure of that recovery (a message generated after it is found late
-  no sooner than `WithMaxInactivity` after it): it is asked for again after the 5,
-  10 and 20 seconds of any failed recovery, then every 60 seconds with the producer
-  down (`OtherProducerStatusReason`), and the count starts over once the
-  subscription has stayed on time that long. A consumer that stays late asks for
+  counts as one failure of that recovery, when it catches up, even if that is after
+  the window (a message generated after the completion is found late no sooner than
+  `WithMaxInactivity` after it): it is asked for again after the 5, 10 and 20
+  seconds of any failed recovery, then every 60 seconds with the producer down
+  (`OtherProducerStatusReason`), and the count starts over once the subscription
+  has stayed on time that long. A recovery that waits for such a backoff is not
+  sent if the subscription turns late again meanwhile: it asks once it is on time.
+  A subscription is on time again only on the evidence of a message taken on its
+  queue within `WithMaxInactivity`, with the producer's clock offset fresh; a lapsed
+  offset leaves it as it was. What the subscription had finished before the first
+  late message is where the recovery starts. A consumer that stays late asks for
   nothing. A reset or a lost queue replaces the backlog, and the recovery that
   follows starts at that point, as does the one the safety net asks for first. The
   client's resume point goes back to it for as long as it is kept, which is until
