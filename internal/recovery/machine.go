@@ -709,8 +709,14 @@ func (m *machine) pruneResets(s *session, mono time.Duration) {
 // began: a start the client sets later replaces the seed, never this.
 func (m *machine) loseLane(l *lane, cause statusCause) {
 	l.above = false
-	l.gap = m.openGap(l.gap, l.checkpoint, false, cause)
-	l.lose(l.checkpoint)
+	// the queue that held the backlog of a late lane is gone, and the gap starts
+	// where that backlog may have lost messages; what the new queue holds says
+	// nothing of the lane yet
+	start := l.start()
+	l.gap = m.openGap(l.gap, start, false, cause)
+	l.lose(start)
+	l.late, l.lateSet, l.lateFrom = false, false, time.Time{}
+	l.hasLateAge = false
 }
 
 // lose says the lane misses what came after from whatever the client's start: its gap
@@ -914,6 +920,7 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 	mono := m.mono()
 	if !m.offsetFresh(t, mono) {
 		l.hasAge = false
+		l.hasLateAge = false
 		l.above = false
 		return
 	}
@@ -922,6 +929,9 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 	// producer's now has no age
 	l.age = max(t.producerNow(taken).Sub(generatedAt), 0)
 	l.hasAge = true
+	if m.lateCounts(t, taken.mono) {
+		l.lateAge, l.hasLateAge = l.age, true
+	}
 	if m.settings.staleLimit <= 0 {
 		return
 	}
@@ -1572,12 +1582,14 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	if t.rewind != nil && t.rewind.seq <= a.covers {
 		t.rewind = nil
 	}
+	coveredLate := false
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
 			continue
 		}
 		if l.gap != nil && l.gap.seq <= a.covers {
+			coveredLate = coveredLate || l.gap.fromLate
 			l.gap = nil
 			l.hasLoss = false
 		}
@@ -1586,8 +1598,16 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			l.checkpoint = laterOf(l.checkpoint, a.requestedAt)
 		}
 	}
-	t.failures = 0
-	t.retryAt = 0
+	if coveredLate {
+		// what the lane's lateness may have dropped is recovered, but the consumer may
+		// still be slow: a lane that turns late again before the window ends counts
+		// as a failure of this recovery, and what failed before still counts
+		t.settleUntil = max(mono, t.pausedUntil) + m.settings.maxInactivity
+	} else {
+		t.failures = 0
+		t.retryAt = 0
+		t.settleUntil = 0
+	}
 	m.counters.completed++
 	if m.witnessed(a) {
 		t.everRecovered = true
@@ -1661,13 +1681,21 @@ func (m *machine) failed(t *track, a *active, mono time.Duration, reason, how st
 		m.upIfNothingMissing(t)
 		return
 	}
+	m.escalate(t, mono, fmt.Sprintf("Recovery %d of producer %d failed, %s", a.requestID, t.id, reason))
+}
+
+// escalate counts one more failure in a row of the producer's recoveries: the
+// next is asked for after a backoff, and once there have been more in a row than
+// are re-issued the producer stays down and it is asked for at a slow, steady pace.
+// what says what failed, for the log.
+func (m *machine) escalate(t *track, mono time.Duration, what string) {
 	t.failures++
 	if t.failures > recoveryReissues {
 		t.retryAt = mono + slowRetryInterval
 		// the first of the streak that reaches the slow pace is a warning; the
 		// rest, one per producer per interval for as long as it lasts, are debug
-		msg := fmt.Sprintf("Recovery %d of producer %d failed, %s; %d in a row, so the producer stays down and it is asked for every %s",
-			a.requestID, t.id, reason, t.failures, slowRetryInterval)
+		msg := fmt.Sprintf("%s; %d in a row, so the producer stays down and it is asked for every %s",
+			what, t.failures, slowRetryInterval)
 		if t.failures == recoveryReissues+1 {
 			m.log.Warnf("%s", msg)
 		} else {
@@ -1678,8 +1706,7 @@ func (m *machine) failed(t *track, a *active, mono time.Duration, reason, how st
 	}
 	t.retryAt = mono + backoff(firstReissueBackoff, t.failures)
 	// the first failure of a streak is a warning; the rest, until a recovery ends it, are debug
-	msg := fmt.Sprintf("Recovery %d of producer %d failed, %s; asked for again in %s",
-		a.requestID, t.id, reason, t.retryAt-mono)
+	msg := fmt.Sprintf("%s; asked for again in %s", what, t.retryAt-mono)
 	if t.failures == 1 {
 		m.log.Warnf("%s", msg)
 	} else {
@@ -2079,7 +2106,7 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
 			received = true
-			consider(l.checkpoint)
+			consider(l.start())
 			if l.gap != nil {
 				consider(l.gap.from)
 			}
@@ -2288,7 +2315,8 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 	}
 	for _, other := range asked {
 		l := s.lane(other.id)
-		l.gap = m.openGap(l.gap, l.checkpoint, true, causeSafetyNetReset)
+		// from where the lane may have lost messages while it was late, when it was
+		l.gap = m.openGap(l.gap, l.start(), true, causeSafetyNetReset)
 	}
 	m.resetSeq++
 	p := &pendingReset{
@@ -2355,11 +2383,11 @@ func windowMargin(t *track) time.Duration {
 // the start, which is not clamped.
 func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int, bool) {
 	for _, l := range s.lanes {
-		if !enabled(l.producer) || l.checkpoint.IsZero() {
+		if !enabled(l.producer) || l.start().IsZero() {
 			continue
 		}
 		t := m.byID[l.producer]
-		if start, ok := m.windowStart(t); ok && l.checkpoint.Before(start.Add(windowMargin(t))) {
+		if start, ok := m.windowStart(t); ok && l.start().Before(start.Add(windowMargin(t))) {
 			return l.producer, true
 		}
 	}
@@ -2921,6 +2949,10 @@ type track struct {
 	// safety net's: a recovery of the producer was in flight until then. Zero for
 	// none; the monotonic clock never reads zero.
 	pausedUntil time.Duration
+	// settleUntil is the monotonic time up to which a lane that turns late again
+	// counts as a failure of the recovery that covered a late lane's gap: it did not
+	// settle it. Zero for none.
+	settleUntil time.Duration
 }
 
 // rearm forgets the failures in a row and any backoff: the next recovery goes out
@@ -3011,6 +3043,16 @@ type session struct {
 	lagging bool
 }
 
+// start is where a recovery of the lane's producer would have to start for the
+// lane to miss nothing: its checkpoint, or the earlier point where it was first
+// found late and has not been on time since.
+func (l *lane) start() time.Time {
+	if l.lateSet {
+		return earlierOf(l.checkpoint, l.lateFrom)
+	}
+	return l.checkpoint
+}
+
 func (s *session) lane(producerID int) *lane {
 	for _, l := range s.lanes {
 		if l.producer == producerID {
@@ -3047,6 +3089,20 @@ type lane struct {
 	// has been judged at, when sampled.
 	sampledAt time.Duration
 	sampled   bool
+	// lateAge is the age of the newest sample that counts for lateness, when
+	// hasLateAge: one taken while no recovery of the producer was in flight and after
+	// its pause ended (a replay delays the live messages queued behind it, which says
+	// nothing of the session). age is every sample's, the safety net's.
+	lateAge    time.Duration
+	hasLateAge bool
+	// late says the delay check found the session processing the producer late, as
+	// of the last time it judged. lateSet says lateFrom is set: where the lane's
+	// queue may have lost messages to a queue length limit while it was late, the
+	// checkpoint it had when it first was found late; the zero time for everything.
+	// No gap is open for it, and nothing is asked, until the lane is on time again.
+	late     bool
+	lateSet  bool
+	lateFrom time.Time
 }
 
 // gap is what a session misses of a producer, from from; the zero time for
@@ -3065,6 +3121,10 @@ type gap struct {
 	// cause is what opened it, the latest when several joined: the cause the producer is
 	// put down for when it is found up with the gap open.
 	cause statusCause
+	// fromLate says a lane that was late and is on time again opened it, or joined
+	// it: the recovery that covers it recovers what a queue length limit may have
+	// dropped while the lane was late.
+	fromLate bool
 }
 
 // active is a producer's recovery in flight.

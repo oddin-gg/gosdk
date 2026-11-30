@@ -1153,7 +1153,15 @@ func TestManager_DelayedFlagIsToldAndClearsOnTheTicks(t *testing.T) {
 	r.mgr.OnMessageProcessed(s1, liveID, now.Wall(), now, 0)
 	r.sync()
 	r.tick()
-	eventually(t, "the flag clearing", func() bool { s, ok := r.status(liveID); return ok && !s.IsDelayed() && !s.IsDown() })
+	// on time again: the flag clears, and the producer stays down for the delay until
+	// the recovery of what the lateness may have dropped completes
+	eventually(t, "the flag clearing", func() bool { s, ok := r.status(liveID); return ok && !s.IsDelayed() })
+	if s, _ := r.status(liveID); !s.IsDown() || s.ProducerStatusReason() != types.ProcessingQueueDelayViolationProducerStatusReason {
+		t.Fatalf("status on time again = down %v reason %v, want down for the delay until the recovery completes", s.IsDown(), s.ProducerStatusReason())
+	}
+	second := r.waitSnapshots(2)[1]
+	r.snapshotComplete(s1, liveID, second.requestID)
+	eventually(t, "the producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() && !s.IsDelayed() })
 }
 
 // newRigWith is newRig over a fixture that lets a test answer some requests itself:

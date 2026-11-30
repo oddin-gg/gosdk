@@ -805,8 +805,11 @@ func TestNet_RequestTheApiDidNotAcceptMeansNoResetAndTheNetBacksOff(t *testing.T
 		}
 	}
 	f.runWithAlives(10 * time.Second)
-	expect(t, len(f.snapshots(pre)), 2, "recoveries of the prematch producer: nothing missing, so nothing to ask for again")
-
+	// the samples are on time again: what the lateness may have dropped is asked for,
+	// the net's refused request is not
+	expect(t, len(f.snapshots(pre)), 3, "recoveries of the prematch producer: the refused one, the net's, and the lane's own after it was late")
+	f.accept(f.lastSnapshot(pre))
+	f.complete(f.lastSnapshot(pre), 1)
 	f.complete(liveReq, 1)
 	after := f.calls()
 	expect(t, f.stale(1, oldAge, 5*time.Minute, f.untilAsked(after)), 61,
@@ -933,6 +936,11 @@ func TestNet_ResetsASessionThreeTimesPerCooldownWithBackoffThenTheSessionLags(t 
 	f.stale(1, freshAge, time.Second, func() bool { return false })
 	expect(t, f.lagging(1), false, "lagging once caught up")
 	expect(t, f.logCount("INFO Session "+sid(1).String()+" caught up"), 1, "lines saying it caught up")
+	// on time again, each producer asks for what the lateness may have dropped
+	f.accept(f.lastSnapshot(pre))
+	f.accept(f.lastSnapshot(live))
+	f.complete(f.lastSnapshot(pre), 1)
+	f.complete(f.lastSnapshot(live), 1)
 
 	// the first reset ages out of the cool-down: the net may reset again
 	before := f.calls()
@@ -958,10 +966,15 @@ func TestNet_LaggingSessionKeepsTheProducerDownForTheProcessingDelayUntilItIsOnT
 	// on time again: the lag clears and the producer is back
 	f.stale(1, freshAge, time.Second, func() bool { return false })
 	expect(t, f.lagging(1), false, "lagging once on time")
+	still := f.lastStatus(pre)
+	expect(t, still.down, true, "down until the recovery of what the lateness may have dropped completes")
+	expect(t, still.delayed, false, "delayed")
+	f.accept(f.lastSnapshot(pre))
+	f.complete(f.lastSnapshot(pre), 1)
 	back := f.lastStatus(pre)
 	expect(t, back.down, false, "down")
-	expect(t, back.cause, causeDelayStabilized, "cause")
-	expect(t, len(f.statusesOf(pre)), changes+1, "status changes")
+	expect(t, back.cause, causeRecoveryCompleted, "cause")
+	expect(t, len(f.statusesOf(pre)), changes+2, "status changes: the flag clearing, and up")
 }
 
 // SafetyNetTest: aSnapshotCompleteBeforeTheApisAnswerCancelsTheReset
@@ -1411,9 +1424,11 @@ func TestNet_CheckpointNearTheWindowEdgeIsResetOnlyFromTheMarginOn(t *testing.T)
 			f := upNetWithWindow(t, 60)
 			f.runFor(window + 10*time.Minute)
 			before := f.calls()
-			// prematch lags by the age, so that its checkpoint, the producer's now less
-			// the age, lies inside the window's edge by the distance; live is on time
-			age := window - c.inside
+			// prematch lags by the age, so that where its lateness began, the producer's
+			// now at the first sample less the age (the net's request starts there), lies
+			// inside the window's edge by the distance when the net acts, a stale window
+			// later; live is on time
+			age := window - c.inside - defaultSettings().staleWindow
 			for second := 1; second <= 5*60 && f.calls() == before; second++ {
 				f.clock.advance(time.Second)
 				if second%10 == 0 {
@@ -1643,23 +1658,25 @@ func TestNet_CheckpointJustOutsideTheMarginIsReset(t *testing.T) {
 	expect(t, f.lagging(1), false, "the session lags")
 }
 
-// The margin is at most half the producer's window: with a window of 6 minutes it
-// is 3, not 10, so a checkpoint 2.5 minutes old is reset and one 3.5 minutes old is not.
+// The margin is at most half the producer's window: with a window of 10 minutes it
+// is 5, not 10. The net's request starts where the lane's lateness began, a stale
+// window before its checkpoint: a lane 3.5 minutes behind is reset, one 5 minutes
+// behind is not.
 func TestNet_MarginIsAtMostHalfTheWindowOfAShortWindow(t *testing.T) {
-	f := upNetWithWindow(t, 6)
-	f.runFor(10 * time.Minute)
+	f := upNetWithWindow(t, 10)
+	f.runFor(15 * time.Minute)
 	f.freshLive()
 	before := f.calls()
-	f.stale(1, 150*time.Second, 5*time.Minute, f.untilAsked(before))
+	f.stale(1, 210*time.Second, 5*time.Minute, f.untilAsked(before))
 	f.accept(f.lastSnapshot(pre))
 	f.accept(f.lastSnapshot(live))
-	expectSessions(t, f.resetSessions(), []int{1}, "resets with a checkpoint 2.5 minutes old")
+	expectSessions(t, f.resetSessions(), []int{1}, "resets with a lane 3.5 minutes behind")
 
-	g := upNetWithWindow(t, 6)
-	g.runFor(10 * time.Minute)
+	g := upNetWithWindow(t, 10)
+	g.runFor(15 * time.Minute)
 	g.freshLive()
 	before = g.calls()
-	expect(t, g.stale(1, 210*time.Second, 5*time.Minute, g.untilAsked(before)), -1, "a request with one 3.5 minutes old")
+	expect(t, g.stale(1, 300*time.Second, 5*time.Minute, g.untilAsked(before)), -1, "a request with one 5 minutes behind")
 	expect(t, len(g.out.resets), 0, "resets")
 	expect(t, g.lagging(1), true, "the session lags")
 }

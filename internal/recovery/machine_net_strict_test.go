@@ -241,6 +241,9 @@ func TestNet_LostConnectionLeavesTheNetsBackoffAsItWas(t *testing.T) {
 
 	f.complete(f.lastSnapshot(live), 1)
 	f.runWithAlives(backoffEnd - f.m.mono() + time.Second)
+	// the session is on time again: the lane asks for what its lateness may have dropped
+	f.accept(f.lastSnapshot(pre))
+	f.complete(f.lastSnapshot(pre), 1)
 	again := f.calls()
 	f.stale(1, oldAge, 3*time.Minute, f.untilAsked(again))
 	expect(t, s.pending != nil, true, "a reset waiting for the API")
@@ -1274,8 +1277,13 @@ func TestNet_FreshSampleBetweenTwoStaleStretchesRestartsTheWindow(t *testing.T) 
 	before := f.calls()
 	f.stale(1, oldAge, 40*time.Second, f.untilAsked(before))
 	expect(t, f.calls(), before, "requests during the first stretch")
-	f.stale(1, freshAge, time.Second, f.untilAsked(before))
-	expect(t, f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before)), 61, "seconds to the first request after the interruption")
+	f.stale(1, freshAge, time.Second, func() bool { return false })
+	// on time again, the lane asks for what the lateness may have dropped: one recovery
+	expect(t, f.calls(), before+1, "requests once on time")
+	f.accept(f.lastSnapshot(pre))
+	f.complete(f.lastSnapshot(pre), 1)
+	after := f.calls()
+	expect(t, f.stale(1, oldAge, 5*time.Minute, f.untilAsked(after)), 61, "seconds to the first request after the interruption")
 }
 
 // Another session's channel is lost, a session that shares no producer with the pending

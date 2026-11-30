@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -100,6 +101,11 @@ func (m *machine) tick() {
 			}
 			m.checkDelay(t, mono)
 			m.upIfNothingMissing(t)
+		}
+		if t.settleUntil != 0 && mono >= t.settleUntil && t.active == nil && !m.hasGaps(t) {
+			// no lane was late again within the window: the consumer kept up
+			t.rearm()
+			t.settleUntil = 0
 		}
 		m.maybeRequest(t, mono)
 	}
@@ -229,34 +235,84 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 	return false
 }
 
+// lateCounts reports whether a sample of the producer taken at taken, or a
+// judgement made then, says anything of how late a session is: not while a recovery
+// of the producer is in flight, nor before its pause ends. A replay delays the live
+// messages queued behind it, which are old by the time they are handled.
+func (m *machine) lateCounts(t *track, taken time.Duration) bool {
+	return t.active == nil && taken >= t.pausedUntil
+}
+
 // checkDelay says whether a session processes the producer late: its last
-// sample older than the maximum inactivity, or nothing taken for that long
+// counted sample older than the maximum inactivity, or nothing taken for that long
 // while alives say the producer sends. Each session is judged by what it took
-// itself. A session that has taken nothing yet counts as on time. Late takes an
-// up producer down, without a recovery; on time again brings it back.
+// itself, and only while no recovery of the producer is in flight and after its
+// pause ended; a lane not judged keeps its last judgement. A session that has taken
+// nothing yet counts as on time. Late takes an up producer down, without a gap or a
+// recovery: a recovery then would land behind the backlog, and could be dropped
+// from the queue with it. The lane keeps where it may have lost messages
+// (lateFrom). On time again, the lane opens a gap from there, and the producer stays
+// down until the recovery of it completes.
 func (m *machine) checkDelay(t *track, mono time.Duration) {
 	limit := m.settings.maxInactivity
 	delayed := false
+	opened := false
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
 			continue
 		}
-		if (l.hasAge && l.age > limit && m.offsetFresh(t, mono)) ||
-			(l.taken && mono-l.lastAt > limit && m.aliveRecent(t, mono)) {
-			delayed = true
+		if m.lateCounts(t, mono) {
+			late := (l.hasLateAge && l.lateAge > limit && m.offsetFresh(t, mono)) ||
+				(l.taken && mono-l.lastAt > limit && m.aliveRecent(t, mono))
+			switch {
+			case late && !l.late:
+				// the earliest while it stays late, or turns late again before it was used
+				l.late = true
+				if l.lateSet {
+					l.lateFrom = earlierOf(l.lateFrom, l.checkpoint)
+				} else {
+					l.lateSet, l.lateFrom = true, l.checkpoint
+				}
+			case !late && l.late:
+				l.late = false
+				if l.lateSet && !m.closing && !m.closed {
+					m.lateAgain(t, l, mono)
+					opened = true
+				}
+			}
 		}
+		delayed = delayed || l.late
 	}
 	t.delayed = delayed
 	switch {
 	case delayed && !t.down:
 		m.markDown(t, causeProcessingDelay)
-	case !delayed && t.down && t.cause == causeProcessingDelay:
+	case !delayed && t.down && t.cause == causeProcessingDelay && !(opened || m.hasDownGaps(t)):
 		m.markUp(t, causeDelayStabilized)
 	}
 	if t.told && t.toldDelayed != t.delayed {
 		// the flag flipped with no change of the producer's state to carry it: it is
 		// told on its own, with the cause the producer has
 		m.tell(t, t.cause, true)
+	}
+}
+
+// lateAgain says a lane that was late is on time: what its queue may have lost
+// meanwhile is asked for. The gap is an ordinary one, joined with the one open, with
+// a new number, so a recovery in flight does not cover it. A lane that turns late
+// again soon after a recovery of such a gap completed counts as one more failure of
+// it, whatever the consumer does next: it is asked for after the backoff, and at a
+// slow pace once it has happened too often.
+func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
+	l.gap = m.openGap(l.gap, l.lateFrom, false, causeProcessingDelay)
+	l.gap.fromLate = true
+	l.lateSet, l.lateFrom = false, time.Time{}
+	m.log.Infof("Producer %d: a session is on time again; it asks for what it may have missed while it was late", t.id)
+	if !t.down {
+		m.markDown(t, causeProcessingDelay)
+	}
+	if t.settleUntil != 0 && mono < t.settleUntil {
+		m.escalate(t, mono, fmt.Sprintf("Producer %d was late again within %s of a recovery of what it missed while late", t.id, m.settings.maxInactivity))
 	}
 }

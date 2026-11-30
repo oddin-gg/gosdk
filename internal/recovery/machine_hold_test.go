@@ -219,30 +219,50 @@ func TestMachineDelayed_FlagFlippingWhileTheProducerIsDownForAnotherCauseIsToldO
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
+	f.live(1, pre, 25*time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, f.lastStatus(pre).delayed, true, "delayed")
+	// the lost channel takes what it held, the lateness with it, and the cause
 	f.m.channelLost(sid(1))
 	f.m.channelReopened(sid(1))
 	down := f.lastStatus(pre)
 	expect(t, down.down, true, "down")
-	expect(t, down.delayed, false, "delayed")
+	expect(t, down.cause, causeChannelLost, "cause")
+	expect(t, down.delayed, true, "delayed, until the tick judges it")
 	before := len(f.statusesOf(pre))
 
-	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
 	statuses := f.statusesOf(pre)
 	expect(t, len(statuses), before+1, "one status for the flag")
 	flip := statuses[len(statuses)-1]
-	expect(t, flip.delayed, true, "delayed")
+	expect(t, flip.delayed, false, "delayed")
 	expect(t, flip.down, true, "down")
 	expect(t, flip.cause, causeChannelLost, "the cause it keeps")
 	expect(t, flip.public, true, "told to the client")
 
 	f.advance(time.Second)
 	expect(t, len(f.statusesOf(pre)), before+1, "no repeat while the flag stands")
-	f.live(1, pre, time.Second)
+}
+
+// The flag turning on while the producer is down for another cause, with no recovery
+// in flight to hold the measure back, is told on its own too.
+func TestMachineDelayed_FlagTurningOnWhileTheProducerIsDownForAnotherCauseIsToldOnItsOwn(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.unsubscribed(pre)
+	f.refuse(f.lastSnapshot(pre))
+	expect(t, f.lastStatus(pre).cause, causeUnsubscribed, "cause")
+	before := len(f.statusesOf(pre))
+	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
-	statuses = f.statusesOf(pre)
-	expect(t, len(statuses), before+2, "one for the flag going back")
-	expect(t, statuses[len(statuses)-1].delayed, false, "delayed")
+	statuses := f.statusesOf(pre)
+	expect(t, len(statuses), before+1, "one status for the flag")
+	flip := statuses[len(statuses)-1]
+	expect(t, flip.delayed, true, "delayed")
+	expect(t, flip.cause, causeUnsubscribed, "the cause it keeps")
+	expect(t, flip.public, true, "told to the client")
 }
 
 func TestMachineDelayed_NothingIsToldBeforeTheProducerHasHadAStatus(t *testing.T) {
@@ -624,10 +644,15 @@ func TestMachineHold_RecoveryCompletingWhileASessionLagsIsNeverToldUp(t *testing
 	f.alive(pre)
 	r := f.lastSnapshot(pre)
 	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
 	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
+	f.unsubscribed(pre)
+	r = f.lastSnapshot(pre)
+	f.accept(r)
+	before := len(f.statusesOf(pre))
 	f.snapshotComplete(1, pre, r.requestID)
-	for _, s := range f.statusesOf(pre) {
+	for _, s := range f.statusesOf(pre)[before:] {
 		if !s.down {
 			t.Fatalf("the producer was told up while a session lags: %+v", s)
 		}
