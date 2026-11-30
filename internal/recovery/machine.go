@@ -1325,9 +1325,12 @@ func (m *machine) earlierThanCheckpoints(t *track, a *active) map[uuid.UUID]stri
 		if l == nil || !a.awaited[s.id] || !a.after.Before(l.checkpoint) {
 			continue
 		}
-		// the net's own gap starts at the lane's late start, the only other thing that can
-		// put a start before the checkpoint
-		why := "where the session was first found late"
+		// the start is the oldest gap of the producer, whichever lane or alive opened it:
+		// this session's own late start is named only when it accounts for it
+		why := "an earlier gap of the producer"
+		if l.lateSet && !l.lateFrom.After(a.after) {
+			why = "where the session was first found late"
+		}
 		if t.rewind != nil && !t.rewind.from.After(a.after) {
 			why = "a client's rewind"
 		}

@@ -1618,8 +1618,6 @@ func TestNet_BacklogBeyondTheWindowOfASilentProducerHoldsTheNetBackWithoutLaggin
 	expect(t, f.calls(), after+2, "requests: both producers")
 }
 
-// freshLive is session 1 taking a live message of the live producer as of now: its
-// checkpoint of that producer is as young as can be.
 // finishedUpTo sets what the session has finished of the producer: its checkpoint, which
 // a session that lags by an age has reached by consuming, where the test's idle clock
 // has not taken it.
@@ -1627,6 +1625,8 @@ func (n *netFeed) finishedUpTo(session, producer int, at time.Time) {
 	n.m.session(sid(session)).lane(producer).checkpoint = at
 }
 
+// freshLive is session 1 taking a live message of the live producer as of now: its
+// checkpoint of that producer is as young as can be.
 func (n *netFeed) freshLive() {
 	at := n.now().Add(-n.liveSkew)
 	n.m.processed(sid(1), live, at, at, n.stamp(), 0)

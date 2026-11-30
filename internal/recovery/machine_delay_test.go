@@ -74,6 +74,11 @@ func TestDelay_OnTimeAgainAsksFromWhereTheLaneBeganAndStaysDownUntilItCompletes(
 	expect(t, still.down, true, "down until it completes")
 	expect(t, still.cause, causeProcessingDelay, "cause")
 	expect(t, still.delayed, false, "delayed")
+	// later ticks, the lane on time and the snapshot outstanding: still down, nothing told
+	told := len(f.statusesOf(pre))
+	f.runWithAlives(5 * time.Second)
+	expect(t, f.isDown(pre), true, "down until it completes")
+	expect(t, len(f.statusesOf(pre)), told, "no status change before the completion")
 
 	f.complete(r, 1)
 	up := f.lastStatus(pre)
@@ -432,16 +437,21 @@ func TestDelay_PlainCompletionEndsTheWindow(t *testing.T) {
 	expect(t, tr.failures, 0, "late again after it costs nothing")
 }
 
-// A lane that is on time again with its producer up (it was enabled meanwhile, say)
+// A lane that is late and on time again between two ticks, with its producer up the while,
 // takes it down for the delay until the recovery completes.
 func TestDelay_OnTimeAgainTakesAnUpProducerDown(t *testing.T) {
-	f, _ := lateLane(t)
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	expectDown(t, f, pre, false, "up")
+	f.live(1, pre, lateBy)
 	f.clock.advance(time.Second)
 	f.live(1, pre, time.Second)
-	f.m.byID[pre].down = false
 	f.m.tick()
-	expect(t, f.m.byID[pre].down, true, "down while the recovery is under way")
-	expect(t, f.m.byID[pre].cause, causeProcessingDelay, "cause")
+	tr := f.m.byID[pre]
+	expect(t, tr.down, true, "down while the recovery is under way")
+	expect(t, tr.cause, causeProcessingDelay, "cause")
+	f.complete(f.lastSnapshot(pre), 1)
+	expect(t, tr.down, false, "up once it completes")
 }
 
 // A recovery that ends without completing may have replayed part of what it was asked
@@ -1731,4 +1741,53 @@ func TestDelay_LateStartOfALaneOnTimeAgainSurvivesAReseed(t *testing.T) {
 	f.m.byID[pre].retryAt = 0
 	f.advance(time.Second)
 	expectTime(t, f.lastSnapshot(pre).after, late, "and so does the first recovery")
+}
+
+// ---- why a recovery starts before the checkpoint
+
+// A start older than the session's checkpoint that its own late start does not account
+// for (the producer's alive gap here) is named neutrally.
+func TestDelay_RecoveryStartedByAnotherGapIsNotBlamedOnTheLateStart(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	for range 25 { // the producer's alives stop, the session's messages flow
+		f.clock.advance(time.Second)
+		f.live(1, pre, 0)
+		f.m.tick()
+	}
+	expect(t, f.m.byID[pre].inactive, true, "the producer went silent")
+	f.alive(pre)
+	a := f.m.byID[pre].active
+	expect(t, a != nil, true, "a recovery")
+	why, ok := a.earlier[sid(1)]
+	expect(t, ok, true, "it starts before the checkpoint")
+	expect(t, why, "an earlier gap of the producer", "why")
+	expect(t, laneOf(f, 1, pre).lateSet, false, "the lane has no late start")
+}
+
+// A late alive of the session taken on a queue that is lost or replaced before it is
+// handled records nothing: no late start, no take, no age.
+func TestDelay_LateSessionAliveOfALostQueueRecordsNothing(t *testing.T) {
+	for _, how := range []string{"lost", "reset"} {
+		t.Run(how, func(t *testing.T) {
+			f := upWith(t, all)
+			f.runWithAlives(30 * time.Second)
+			l := laneOf(f, 1, pre)
+			taken := f.stamp()
+			generated := f.now().Add(-lateBy)
+			lastAt := l.lastAt
+			f.advance(time.Second)
+			if how == "lost" {
+				f.m.channelLost(sid(1))
+				f.m.channelReopened(sid(1))
+			} else {
+				f.m.session(sid(1)).underway = 1
+				f.m.resetDone(sid(1), 1, true)
+			}
+			f.m.sessionAlive(sid(1), pre, generated, generated, taken, true, false)
+			expect(t, l.lateSet, false, "no late start")
+			expect(t, l.lastAt, lastAt, "no take")
+			expect(t, l.hasAge, false, "no age of the new queue")
+		})
+	}
 }
