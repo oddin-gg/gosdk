@@ -482,8 +482,14 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   checkpoint, clamped to the window, and the last acceptance makes no reset when
   the start of one of them lies within ten minutes of the window's start (at most
   half the window), since what it replays before the checkpoint would be lost with
-  the queue. The recoveries then finish on the queue as it is, which clears the
-  timestamp, and the next episode of the subscription is reset as usual. It does not reset a subscription while
+  the queue. That holds only for a recovery that started before the subscription's
+  checkpoint when it was asked for (the timestamp, or where the subscription was
+  first found late): one from the checkpoint covers what came after it, and what
+  the subscription consumed while the API answered costs duplicates at most. The
+  recoveries then finish on the queue as it is, and once they complete the
+  timestamp is cleared; a recovery that fails or is given up keeps it, and the next
+  try follows the retry path of a failed recovery. The next episode of the
+  subscription is reset as usual. It does not reset a subscription while
   another subscription that receives one of its enabled producers has lost its
   queue or has a reset under way: the recovery of that producer cannot be asked for
   until the other queue is back, and the window may move on meanwhile; the net
@@ -523,21 +529,26 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer down with `ProcessingQueueDelayViolationProducerStatusReason`. While it
   is late nothing is asked for: a snapshot would reach the queue behind the backlog,
   and could be cut from it with it. The SDK keeps where the subscription was first
-  found late (what it had finished then). Once it is on time again it asks for a
+  found late (what it had finished then), judged on messages generated after the last
+  recovery of the producer ended and, for one that takes nothing, outside a recovery:
+  the live messages queued behind a replay are old by the time they are handled, and
+  say nothing of the queue. The producer's status is judged on every message as before
+  and does not wait for that: the producer is down for the delay while the
+  subscription works through them, and up when it is on time, with no recovery. Once
+  it is on time again after such a lateness it asks for a
   recovery from there, which repeats what a broker queue length limit may have
   dropped meanwhile, and the producer stays down, with the same reason, until that
   recovery completes; the status then says it is no longer delayed. A subscription
-  that turns late again within `WithMaxInactivity` of the completion counts as a
-  failure of that recovery: it is asked for again after the 5, 10 and 20 seconds of
-  any failed recovery, then every 60 seconds with the producer down
-  (`OtherProducerStatusReason`), and the count starts over once the subscription
-  has stayed on time for `WithMaxInactivity`. A consumer that stays late asks for
-  nothing. A subscription's lateness is not measured on messages it takes while a
-  recovery of the producer is in flight, nor before its pause ends: a replay
-  delays the live messages queued behind it. A reset or a lost queue replaces the
-  backlog, and the recovery that follows starts at that point, as does the one the
-  safety net asks for first. The client's resume point goes back to it while the
-  subscription is late. **The limit:** the broker's queue length limit (the
+  that is found late again within three times `WithMaxInactivity` of the completion
+  counts as a failure of that recovery (a message generated after it is found late
+  no sooner than `WithMaxInactivity` after it): it is asked for again after the 5,
+  10 and 20 seconds of any failed recovery, then every 60 seconds with the producer
+  down (`OtherProducerStatusReason`), and the count starts over once the
+  subscription has stayed on time that long. A consumer that stays late asks for
+  nothing. A reset or a lost queue replaces the backlog, and the recovery that
+  follows starts at that point, as does the one the safety net asks for first. The
+  client's resume point goes back to it for as long as it is kept, which is until
+  the recovery of it is asked for, or the queue is replaced. **The limit:** the broker's queue length limit (the
   `x-max-length` the broker is configured with, the SDK sets none) drops the oldest
   messages when it is reached, so a recovery whose replay is larger than that length
   plus `WithAMQPPrefetch` is itself cut at its head, and no recovery can refill
