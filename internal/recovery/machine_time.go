@@ -102,16 +102,13 @@ func (m *machine) tick() {
 			m.checkDelay(t, mono)
 			m.upIfNothingMissing(t)
 		}
-		if t.relapse && !m.anyLateStart(t) {
-			// the lane that relapsed lost its queue, or went with its session
-			t.relapse = false
-		}
-		if t.settleUntil != 0 && mono >= t.settleUntil && !m.hasGaps(t) {
+		if t.settleOpen && mono >= t.settleUntil && !m.hasGaps(t) {
 			// the window is over, and no gap is open (a recovery in flight has its own, open
-			// until it completes); with no lane found late in it the consumer kept up
-			t.settleUntil = 0
-			if !t.relapse {
-				t.rearm()
+			// until it completes); with no lane found late in it the consumer kept up. The
+			// window itself is kept, for a delivery taken inside it that is handled later
+			t.settleOpen = false
+			if !m.anyRelapsed(t) {
+				t.forgetFailures()
 			}
 		}
 		m.maybeRequest(t, mono)
@@ -267,7 +264,7 @@ func (m *machine) observeLate(l *lane, t *track, generatedAt time.Time, taken St
 // before it was used; at the time at, on the monotonic clock. A lane with a gap that
 // only its lateness opened and nothing has asked for yet takes it back into the start: a
 // recovery sent into the renewed backlog could be cut from the queue with it. A lane
-// found late inside the window of a recovery that covered such a gap has relapsed.
+// found late inside the window of the recovery that covered such a gap has relapsed.
 func (m *machine) lateFound(t *track, l *lane, from time.Time, at time.Duration) {
 	if g := l.gap; g != nil && g.onlyLate && !(t.active != nil && g.seq <= t.active.covers) {
 		from = earlierOf(from, g.from)
@@ -279,8 +276,10 @@ func (m *machine) lateFound(t *track, l *lane, from time.Time, at time.Duration)
 		l.lateSet, l.lateFrom = true, from
 	}
 	l.lateAt = max(l.lateAt, at)
-	if t.settleUntil != 0 && at < t.settleUntil {
-		t.relapse = true
+	if l.settledBy == t.settleSeq && at >= t.settleFrom && at < t.settleUntil {
+		// evidence taken after the recovery that covered this lane's gap completed, and
+		// inside its window, whenever it is handled: the recovery did not settle the lane
+		l.relapsed = true
 	}
 }
 
@@ -353,12 +352,25 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 	if !t.down {
 		m.markDown(t, causeProcessingDelay)
 	}
-	if t.relapse {
-		// one failure for the recovery it follows, whatever the lanes do next
-		t.relapse = false
-		t.settleUntil = 0
+	if l.relapsed && l.settledBy == t.settleSeq {
+		// one failure for the recovery it relapsed after, whatever the lanes do next: no
+		// lane can relapse after it any more
+		t.settleSeq++
+		t.settleOpen = false
 		m.escalate(t, mono, fmt.Sprintf("Producer %d was late again within %s of a recovery of what it missed while late", t.id, settleWindows*m.settings.maxInactivity))
 	}
+	l.relapsed = false
+}
+
+// anyRelapsed reports whether a lane relapsed after the last recovery that settled it
+// and has not caught up since.
+func (m *machine) anyRelapsed(t *track) bool {
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.relapsed && l.settledBy == t.settleSeq {
+			return true
+		}
+	}
+	return false
 }
 
 // anyLateStart reports whether a lane of the producer keeps where it was late from.

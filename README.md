@@ -539,10 +539,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   recovery from there, which repeats what a broker queue length limit may have
   dropped meanwhile, and the producer stays down, with the same reason, until that
   recovery completes; the status then says it is no longer delayed. A subscription
-  that is found late again within three times `WithMaxInactivity` of the completion
-  counts as one failure of that recovery, when it catches up, even if that is after
-  the window (a message generated after the completion is found late no sooner than
-  `WithMaxInactivity` after it): it is asked for again after the 5, 10 and 20
+  that the recovery covered and a message taken after the completion, within three
+  times `WithMaxInactivity` of it, finds late again counts as one failure of that
+  recovery, when that subscription catches up, even if that is after the window (a
+  message generated after the completion is found late no sooner than
+  `WithMaxInactivity` after it); another subscription's catching up costs it nothing,
+  and one recovery is charged once: it is asked for again after the 5, 10 and 20
   seconds of any failed recovery, then every 60 seconds with the producer down
   (`OtherProducerStatusReason`), and the count starts over once the subscription
   has stayed on time that long. A recovery that waits for such a backoff is not

@@ -1125,14 +1125,18 @@ is achieved structurally instead:
   connection), which then clears `lateFrom`. A producer disabled keeps `lateFrom`; the
   tick skips it, and the gap opens once it is enabled and judged on time. The net is not
   held back by a late lane: there is no gap to hold it. A completion of a recovery that
-  covered a `fromLate` gap keeps the failures in a row and sets `settleUntil` three times
-  `MaxInactivity` ahead (a message generated after the completion is found late no
-  sooner than `MaxInactivity` after it); a lane found late inside it latches
-  `track.relapse`, which the window's end does not clear, and the lane's catching up
-  (`lateAgain`) charges one failure for it (`escalate`: the 5, 10, 20 s backoff, then 60 s
-  with `causeRecoveryFailed`), once for each completion; the tick forgets the failures
-  when the window ends with no gap open and no relapse. Any other completion resets them
-  and ends the window. A gap that only a lane's lateness opened (`gap.onlyLate`) and
+  covered a lane's `fromLate` gap keeps the failures in a row, numbers itself
+  (`track.settleSeq`), marks the lanes it covered (`lane.settledBy`) and sets the window
+  `[settleFrom, settleUntil)`, `settleUntil` three times `MaxInactivity` ahead (a message
+  generated after the completion is found late no sooner than `MaxInactivity` after it).
+  A covered lane that a delivery taken inside the window finds late, whenever the actor
+  handles it, has relapsed (`lane.relapsed`); the window's bounds are kept after the tick
+  ends it for that. The lane's catching up (`lateAgain`) charges one failure for it
+  (`escalate`: the 5, 10, 20 s backoff, then 60 s with `causeRecoveryFailed`) and moves
+  `settleSeq` on, so one completion is charged once; another lane's catching up charges
+  nothing, and a lane's relapse goes with its queue (`loseLane`) or its session. The tick
+  forgets the failures when the window ends with no gap open and no lane relapsed. Any
+  other completion resets them and ends the window (`rearm`). A gap that only a lane's lateness opened (`gap.onlyLate`) and
   nothing has asked for goes back into the late start when the lane turns late again, so
   a request that waited for its backoff is not sent into the renewed backlog; a gap
   another reason joined stays, and so does one a recovery in flight covers.
