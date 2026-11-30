@@ -133,6 +133,25 @@ func TestNet_ProducerEnabledBeforeTheLastAcceptanceCancelsTheReset(t *testing.T)
 	}
 }
 
+// The same, with the producer enabled since sending an alive before the last
+// acceptance: it can be asked for now, and still the net asked for no recovery of
+// it, so nothing covers what the reset drops of it.
+func TestNet_ProducerEnabledAndAliveBeforeTheLastAcceptanceCancelsTheReset(t *testing.T) {
+	f := upNet(t, all)
+	f.cat.disabled[live] = true
+	before := f.calls()
+	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
+	expect(t, f.calls(), before+1, "requests: prematch only")
+	delete(f.cat.disabled, live)
+	f.clock.advance(time.Second)
+	f.alive(live)
+	f.accept(f.lastSnapshot(pre))
+	expect(t, len(f.out.resets), 0, "resets")
+	s := f.m.session(sid(1))
+	expect(t, s.pending == nil, true, "a reset pending")
+	expect(t, s.nextResetAt > f.m.mono(), true, "the net waits before it tries again")
+}
+
 // The producers are down before the transport is told to replace the queue, which
 // it may do at once.
 func TestNet_ProducersAreDownBeforeTheTransportIsToldToReplaceTheQueue(t *testing.T) {
