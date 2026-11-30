@@ -864,7 +864,8 @@ func TestMachineTime_SampleTakenDuringARecoveryIsNoLateness(t *testing.T) {
 	expect(t, late.delayed, false, "delayed")
 }
 
-// A sample taken before the pause of a recovery ends says nothing either.
+// A first recovery that completes after a late sample taken in flight brings the producer
+// up for it: the sample was not counted.
 func TestMachineTime_ProducerLateAtItsFirstRecoveryIsUpForItsFirstRecovery(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)

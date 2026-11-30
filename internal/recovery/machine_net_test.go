@@ -807,7 +807,7 @@ func TestNet_RequestTheApiDidNotAcceptMeansNoResetAndTheNetBacksOff(t *testing.T
 	f.runWithAlives(10 * time.Second)
 	// the samples are on time again: what the lateness may have dropped is asked for,
 	// the net's refused request is not
-	expect(t, len(f.snapshots(pre)), 3, "recoveries of the prematch producer: the refused one, the net's, and the lane's own after it was late")
+	expect(t, len(f.snapshots(pre)), 3, "recoveries of the prematch producer: the first, the net's refused one, and the lane's own after it was late")
 	f.accept(f.lastSnapshot(pre))
 	f.complete(f.lastSnapshot(pre), 1)
 	f.complete(liveReq, 1)

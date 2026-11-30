@@ -1083,6 +1083,31 @@ is achieved structurally instead:
 - **A producer is reported down when its alives stop.** The alive inactivity
   counts from the opening of the feed: a producer that sends no alive within
   `MaxInactivity` of it is reported down with `AliveIntervalViolation`.
+- **The delay gap.** `checkDelay` judges each lane on its own, from samples that
+  count only when no recovery of the producer is in flight and the sample was taken
+  at or after the pause's end (`lateCounts`; `lane.lateAge`, not the safety net's
+  `lane.age`). A lane found late keeps `lane.lateFrom`, its checkpoint then, the
+  earliest while it stays late; no gap opens and nothing is asked. When the lane is
+  judged on time again, `lateAgain` opens an ordinary gap from `lateFrom` through
+  `openGap` (joined, earliest start, a new number, so no recovery in flight covers
+  it), flagged `fromLate`; the producer stays down with `causeProcessingDelay` (the
+  flag `delayed` clears) until `complete()` brings it up with `causeRecoveryCompleted`,
+  the same public reason as `causeDelayStabilized`. Nothing opens while the feed
+  closes, but `lateFrom` is still set and lowers the resume point (`lane.start()`,
+  in `resumePoint`). `lane.start()`, the checkpoint or the earlier `lateFrom`, is
+  also where the net's preflight gap starts, what `producerOutsideWindow` compares,
+  and what `loseLane` takes into the gap (reset, lost channel, lost connection),
+  which then clears the lane's late state. A producer disabled keeps `lateFrom`; the
+  tick skips it, and the gap opens once it is enabled and judged on time. The net
+  is not held back by a late lane: there is no gap to hold it. A completion of a
+  recovery that covered a `fromLate` gap keeps the failures in a row and sets
+  `settleUntil` to `MaxInactivity` ahead; a gap opened from `lateFrom` before it
+  counts one more failure (`escalate`: the 5, 10, 20 s backoff, then 60 s with
+  `causeRecoveryFailed`); the tick forgets the failures when the window ends with no
+  gap open. Any other completion resets them and ends the window. Limit: a
+  recovery whose replay exceeds the broker queue's max-length plus `WithAMQPPrefetch`
+  is itself cut at the head by the broker's drop-head, and a queue limit that keeps
+  the age under `MaxInactivity` is not seen.
 
 ### Reliable per-request completion
 

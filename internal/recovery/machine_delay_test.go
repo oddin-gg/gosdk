@@ -348,3 +348,38 @@ func TestDelay_PlainCompletionResetsTheFailures(t *testing.T) {
 	f.complete(f.lastSnapshot(pre), 1)
 	expect(t, tr.failures, 0, "failures after a plain completion")
 }
+
+// A plain recovery completing inside the window ends it: what comes after is not
+// counted against the recovery of the late lane's gap.
+func TestDelay_PlainCompletionEndsTheWindow(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	f.complete(f.lastSnapshot(pre), 1)
+	expect(t, tr.settleUntil > f.m.mono(), true, "the window is open")
+	f.advance(time.Second)
+	f.unsubscribed(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	expect(t, tr.settleUntil, time.Duration(0), "a plain completion ends the window")
+	f.advance(time.Second)
+	f.live(1, pre, lateBy)
+	f.advance(10 * time.Millisecond)
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, tr.failures, 0, "late again after it costs nothing")
+}
+
+// A lane that is on time again with its producer up (it was enabled meanwhile, say)
+// takes it down for the delay until the recovery completes.
+func TestDelay_OnTimeAgainTakesAnUpProducerDown(t *testing.T) {
+	f, _ := lateLane(t)
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.m.byID[pre].down = false
+	f.m.tick()
+	expect(t, f.m.byID[pre].down, true, "down while the recovery is under way")
+	expect(t, f.m.byID[pre].cause, causeProcessingDelay, "cause")
+}
