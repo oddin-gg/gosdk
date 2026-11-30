@@ -265,20 +265,83 @@ func TestUpAfterDisabled_TickPutsAProducerEnabledAfterAFinishedResetDownWhileIts
 	expect(t, len(f.snapshots(live)), asked, "recoveries asked for the live producer while held back")
 }
 
-// A pending reset that a session's own snapshot_complete of an asked producer cancels
-// is cancelled with the backoff and no counter or warning, a disabled producer among
-// those asked or not: the evidence is that the session has what the recovery sent. The
-// tick finds nothing left to report.
-func TestUpAfterDisabled_PendingResetCancelledByTheSessionsOwnSnapshotCompleteIsSilentEvenWithADisabledAskedProducer(t *testing.T) {
+// ---- how a pending reset's cancellation is reported
+
+// netWithResetPending is session 1, with the net's recoveries asked for, the prematch one
+// accepted, the live one not (it is the one a refusal ends).
+func netWithResetPending(t *testing.T) *netFeed {
+	t.Helper()
 	f := upNet(t, all)
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	f.accept(f.lastSnapshot(pre))
+	if f.m.session(sid(1)).pending == nil {
+		t.Fatal("no reset pending")
+	}
+	return f
+}
+
+func (f *netFeed) expectNotMade(failed int, disabledWarnings int, what string) {
+	f.t.Helper()
+	expect(f.t, f.m.session(sid(1)).pending == nil, true, what+": the pending reset is cancelled")
+	expect(f.t, len(f.out.resets), 0, what+": resets asked for")
+	expect(f.t, f.m.counters.resetRequestsFailed, failed, what+": resets counted as not made")
+	expect(f.t, f.logCount("was disabled after the net asked for its recovery"), disabledWarnings, what+": warnings naming the disabled producer")
+}
+
+// The session's own snapshot_complete of an asked recovery cancels the reset with the net's
+// backoff and no count: the session has what the recovery sent. With a producer the net
+// asked for disabled, that is what the reset is not made for, and it is reported.
+func TestReportedCancel_SnapshotCompleteWithADisabledAskedProducerIsCountedAndWarned(t *testing.T) {
+	f := netWithResetPending(t)
 	f.cat.disabled[live] = true
 	f.snapshotComplete(1, pre, f.lastSnapshot(pre).requestID)
+	f.expectNotMade(1, 1, "snapshot_complete with live disabled")
 	f.advance(time.Second)
-	expect(t, f.m.session(sid(1)).pending == nil, true, "the pending reset is cancelled")
-	expect(t, len(f.out.resets), 0, "resets asked for")
-	expect(t, f.m.counters.resetRequestsFailed, 0, "resets counted as not made")
-	expect(t, f.logCount("disabled after the net asked"), 0, "warnings naming the disabled producer")
+	f.expectNotMade(1, 1, "the tick after it, which reports nothing more")
+}
+
+func TestReportedCancel_SnapshotCompleteWithNoDisabledProducerIsSilent(t *testing.T) {
+	f := netWithResetPending(t)
+	f.snapshotComplete(1, pre, f.lastSnapshot(pre).requestID)
+	f.expectNotMade(0, 0, "snapshot_complete")
+	expect(t, f.m.session(sid(1)).nextResetAt > f.m.mono(), true, "the net's backoff started")
+	expect(t, f.logCount("did not reset session"), 0, "warnings")
+}
+
+// A recovery that ends, refused or given up, cancels the reset that asked for it: a refusal is
+// counted and warned with its own reason, a recovery given up is not; a producer the net asked
+// for that is disabled meanwhile is reported instead, in both.
+func TestReportedCancel_RefusalWithADisabledAskedProducerNamesTheProducer(t *testing.T) {
+	f := netWithResetPending(t)
+	f.cat.disabled[pre] = true
+	f.refuse(f.lastSnapshot(live))
+	f.expectNotMade(1, 1, "refusal with prematch disabled")
+	f.expect1Warning(t)
+}
+
+func TestReportedCancel_RefusalWithNoDisabledProducerIsCountedWithItsOwnReason(t *testing.T) {
+	f := netWithResetPending(t)
+	f.refuse(f.lastSnapshot(live))
+	f.expectNotMade(1, 0, "refusal")
+	expect(t, f.logCount("ended before it: refused by the API"), 1, "warnings of the refusal")
+}
+
+func TestReportedCancel_GivenUpRecoveryWithADisabledAskedProducerIsCountedAndWarned(t *testing.T) {
+	f := netWithResetPending(t)
+	f.cat.disabled[live] = true
+	f.m.giveUp(f.m.byID[pre], f.m.mono(), "test", false)
+	f.expectNotMade(1, 1, "given up with live disabled")
+}
+
+func TestReportedCancel_GivenUpRecoveryWithNoDisabledProducerIsSilent(t *testing.T) {
+	f := netWithResetPending(t)
+	f.m.giveUp(f.m.byID[pre], f.m.mono(), "test", false)
+	f.expectNotMade(0, 0, "given up")
+	expect(t, f.logCount("did not reset session"), 0, "warnings")
+}
+
+func (f *netFeed) expect1Warning(t *testing.T) {
+	t.Helper()
+	expect(t, f.logCount("did not reset session"), 1, "warnings in all")
 }

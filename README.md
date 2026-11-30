@@ -448,7 +448,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   has what the recovery sent) cancel the reset. The net then waits before it tries
   again, 1, 2 or 4 minutes by the number of resets it has made in the last ten
   minutes, as between resets, unless a lost connection or channel cancelled it: that
-  is no failure of the net's. It does not reset a
+  is no failure of the net's. Only a refusal, a timeout, a producer that
+  is disabled and the checks at the last acceptance count as the net's failures (the
+  failure counter and one WARN with the reason); a recovery given up and the
+  subscription's own `snapshot_complete` cancel with the backoff and no count. A
+  disabled producer among those the net asked for is the reason that is reported,
+  counted and warned, whichever of these ended the reset. It does not reset a
   subscription whose backlog reaches past the producer's stateful recovery window
   (its checkpoint of any enabled producer it receives is older than the start a
   recovery could have, or lies within ten minutes of it, at most half the window,

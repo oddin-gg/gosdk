@@ -938,8 +938,9 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int) {
 		if a.awaited[id] {
 			a.seen[id] = true
 			if s != nil && s.pending != nil && s.pending.asked[producerID] == a {
-				// the session has what the recovery sent: a reset now would drop it
-				m.cancelReset(s, m.mono())
+				// the session has what the recovery sent: a reset now would drop it; no
+				// failure of the net's, so it is reported only for a producer disabled meanwhile
+				m.cancelResetQuietly(s, m.mono())
 			}
 			if !a.accepted {
 				// a snapshot_complete says the API took the request, whatever it answers later
@@ -1343,9 +1344,7 @@ func (m *machine) askedFromTheWindowEdge(s *session, p *pendingReset, enabled fu
 // net's started so near the window's edge that the window would move past the start
 // before the follow-up: the accepted recoveries finish on the queue as it is.
 func (m *machine) resetNotMadeForRecoveryFromTheWindowEdge(s *session, producerID int, mono time.Duration) {
-	m.cancelReset(s, mono)
-	m.counters.resetRequestsFailed++
-	m.log.Warnf("The safety net did not reset session %s: its recovery of producer %d starts so near the edge of the producer's recovery window of %d minutes"+
+	m.resetNotMade(s, mono, "The safety net did not reset session %s: its recovery of producer %d starts so near the edge of the producer's recovery window of %d minutes"+
 		" (a client's rewind, say) that a recovery after the reset could not repeat what it replays",
 		s.id, producerID, m.byID[producerID].producer.StatefulRecoveryWindowInMinutes())
 }
@@ -1513,15 +1512,19 @@ func (m *machine) cancelResetsAskedFor(t *track, a *active, mono time.Duration, 
 		if s.pending == nil || s.pending.asked[t.id] != a {
 			continue
 		}
-		if lost {
-			m.dropPending(s)
-		} else {
-			m.cancelReset(s, mono)
-		}
 		n++
-		m.counters.resetRequestsFailed++
-		m.log.Warnf("The safety net did not reset session %s: recovery %d of producer %d ended before it: %s",
-			s.id, a.requestID, t.id, how)
+		switch {
+		case lost:
+			// a loss of a queue or the connection is no failure of the net's: no backoff,
+			// nothing counted
+			m.dropPending(s)
+		case how == endedRefused || how == endedTimedOut:
+			m.resetNotMade(s, mono, "The safety net did not reset session %s: recovery %d of producer %d ended before it: %s",
+				s.id, a.requestID, t.id, how)
+		default:
+			// given up: the net waits, and counts only a producer disabled meanwhile
+			m.cancelResetQuietly(s, mono)
+		}
 	}
 	return n
 }
@@ -2086,11 +2089,9 @@ func (m *machine) cancelResetWaitingForDisabledProducer(s *session, mono time.Du
 	if s.pending == nil {
 		return false
 	}
-	for id := range s.pending.asked {
-		if !m.catalog.enabled(id) {
-			m.resetNotMadeForDisabledProducer(s, id, mono)
-			return true
-		}
+	if id, ok := m.disabledAmongAsked(s.pending); ok {
+		m.resetNotMadeForDisabledProducer(s, id, mono)
+		return true
 	}
 	return false
 }
@@ -2145,18 +2146,14 @@ func (m *machine) checkpointAhead(s *session, enabled func(int) bool) (int, bool
 // resetNotMadeForCheckpointAhead cancels a reset whose recoveries were accepted, but
 // whose session's checkpoint of the producer lies after the producer's now.
 func (m *machine) resetNotMadeForCheckpointAhead(s *session, producerID int, mono time.Duration) {
-	m.cancelReset(s, mono)
-	m.counters.resetRequestsFailed++
-	m.log.Warnf("The safety net did not reset session %s: its checkpoint of producer %d lies after the producer's clock, where a recovery could not repeat what the reset would drop",
+	m.resetNotMade(s, mono, "The safety net did not reset session %s: its checkpoint of producer %d lies after the producer's clock, where a recovery could not repeat what the reset would drop",
 		s.id, producerID)
 }
 
 // resetNotMadeForOffsetThatLapsed cancels a reset whose recoveries were accepted, but
 // whose producer's clock offset is no longer fresh by the rule the stale samples use.
 func (m *machine) resetNotMadeForOffsetThatLapsed(s *session, producerID int, mono time.Duration) {
-	m.cancelReset(s, mono)
-	m.counters.resetRequestsFailed++
-	m.log.Warnf("The safety net did not reset session %s: the clock offset of producer %d has lapsed since the net asked",
+	m.resetNotMade(s, mono, "The safety net did not reset session %s: the clock offset of producer %d has lapsed since the net asked",
 		s.id, producerID)
 }
 
@@ -2164,27 +2161,21 @@ func (m *machine) resetNotMadeForOffsetThatLapsed(s *session, producerID int, mo
 // of whose has a gap open that the net did not open. The net waits before it tries
 // again, as for every cancellation at the last acceptance.
 func (m *machine) resetNotMadeForOpenGap(s *session, producerID int, mono time.Duration) {
-	m.cancelReset(s, mono)
-	m.counters.resetRequestsFailed++
-	m.log.Warnf("The safety net did not reset session %s: producer %d has a gap open that its recovery of the net's does not cover",
+	m.resetNotMade(s, mono, "The safety net did not reset session %s: producer %d has a gap open that its recovery of the net's does not cover",
 		s.id, producerID)
 }
 
 // resetNotMadeForProducerThatCannotBeAsked cancels a reset whose recoveries were
 // accepted, but whose producer could not be asked for again once the queue is gone.
 func (m *machine) resetNotMadeForProducerThatCannotBeAsked(s *session, producerID int, mono time.Duration) {
-	m.cancelReset(s, mono)
-	m.counters.resetRequestsFailed++
-	m.log.Warnf("The safety net did not reset session %s: producer %d could not be asked for again after the reset",
+	m.resetNotMade(s, mono, "The safety net did not reset session %s: producer %d could not be asked for again after the reset",
 		s.id, producerID)
 }
 
 // resetNotMadeOutsideWindow cancels a reset whose recoveries were accepted, but
 // whose session's backlog of the producer has meanwhile reached past the window.
 func (m *machine) resetNotMadeOutsideWindow(s *session, producerID int, mono time.Duration) {
-	m.cancelReset(s, mono)
-	m.counters.resetRequestsFailed++
-	m.log.Warnf("The safety net did not reset session %s: its backlog of producer %d reaches back past the producer's recovery window of %d minutes,"+
+	m.resetNotMade(s, mono, "The safety net did not reset session %s: its backlog of producer %d reaches back past the producer's recovery window of %d minutes,"+
 		" where a recovery could not repeat what the reset would drop",
 		s.id, producerID, m.byID[producerID].producer.StatefulRecoveryWindowInMinutes())
 }
@@ -2216,9 +2207,7 @@ func (m *machine) awaitsOtherSessionsChannel(s *session, enabled func(int) bool)
 // resetNotMadeForOtherChannel cancels a reset whose recoveries were accepted, but
 // whose producer's recovery now waits for another session's queue.
 func (m *machine) resetNotMadeForOtherChannel(s *session, producerID int, mono time.Duration) {
-	m.cancelReset(s, mono)
-	m.counters.resetRequestsFailed++
-	m.log.Warnf("The safety net did not reset session %s: another session that receives producer %d has no queue to send to, so a recovery of it could not repeat what the reset would drop",
+	m.resetNotMade(s, mono, "The safety net did not reset session %s: another session that receives producer %d has no queue to send to, so a recovery of it could not repeat what the reset would drop",
 		s.id, producerID)
 }
 
@@ -2226,9 +2215,7 @@ func (m *machine) resetNotMadeForOtherChannel(s *session, producerID int, mono t
 // of the session enabled that has not the recovery the net asked for: one enabled
 // since, which no recovery of the net's covers.
 func (m *machine) resetNotMadeForChangedProducer(s *session, producerID int, mono time.Duration) {
-	m.cancelReset(s, mono)
-	m.counters.resetRequestsFailed++
-	m.log.Warnf("The safety net did not reset session %s: producer %d has no accepted recovery of the net's, since it was enabled after the net asked",
+	m.resetNotMade(s, mono, "The safety net did not reset session %s: producer %d has no accepted recovery of the net's, since it was enabled after the net asked",
 		s.id, producerID)
 }
 
@@ -2237,6 +2224,48 @@ func (m *machine) resetNotMadeForDisabledProducer(s *session, producerID int, mo
 	m.counters.resetRequestsFailed++
 	m.log.Warnf("The safety net did not reset session %s: producer %d was disabled after the net asked for its recovery",
 		s.id, producerID)
+}
+
+// resetNotMade cancels the session's pending reset for a reason the net counts: its failure
+// counter, one warning. A producer the net asked for that has been disabled is what it is
+// reported for, whichever path noticed: the reason then is that producer, not the path's own.
+func (m *machine) resetNotMade(s *session, mono time.Duration, format string, args ...any) {
+	if id, ok := m.disabledAmongAsked(s.pending); ok {
+		m.resetNotMadeForDisabledProducer(s, id, mono)
+		return
+	}
+	m.cancelReset(s, mono)
+	m.counters.resetRequestsFailed++
+	m.log.Warnf(format, args...)
+}
+
+// cancelResetQuietly cancels the session's pending reset with the net's backoff, for a
+// reason that is no failure of the net's (the session has what the recovery sent, a
+// recovery given up): counted and warned for only when a producer the net asked for has
+// been disabled.
+func (m *machine) cancelResetQuietly(s *session, mono time.Duration) {
+	if id, ok := m.disabledAmongAsked(s.pending); ok {
+		m.resetNotMadeForDisabledProducer(s, id, mono)
+		return
+	}
+	m.cancelReset(s, mono)
+}
+
+// disabledAmongAsked finds, among the producers the pending reset asked a recovery of,
+// accepted or not, one the catalog has disabled since; the lowest id, so the report does
+// not depend on the map's order.
+func (m *machine) disabledAmongAsked(p *pendingReset) (int, bool) {
+	if p == nil {
+		return 0, false
+	}
+	found := false
+	var first int
+	for id := range p.asked {
+		if !m.catalog.enabled(id) && (!found || id < first) {
+			first, found = id, true
+		}
+	}
+	return first, found
 }
 
 // reset says the API has accepted every recovery the reset waited for: the session's
