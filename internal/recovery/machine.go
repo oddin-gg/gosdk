@@ -639,6 +639,9 @@ func (m *machine) channelReopened(id uuid.UUID) {
 	s.lost = false
 	mono := m.mono()
 	for _, l := range s.lanes {
+		// the new queue is bound: what a straggler of the old one was handled with says
+		// nothing of it
+		l.taken, l.hasAge = false, false
 		m.maybeRequest(m.byID[l.producer], mono)
 	}
 	m.releaseDeferred()
@@ -716,6 +719,9 @@ func (m *machine) loseLane(l *lane, cause statusCause) {
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.lose(start)
 	l.lateSet, l.lateFrom = false, time.Time{}
+	// what the lane took, and how old, was of the queue that is gone: the new one has
+	// none yet, and a lane that has taken nothing counts as on time
+	l.taken, l.hasAge = false, false
 }
 
 // lose says the lane misses what came after from whatever the client's start: its gap
@@ -870,6 +876,9 @@ func (m *machine) processed(id uuid.UUID, producerID int, generatedAt, markAt ti
 	}
 	m.heard(t, id, generatedAt, requestID)
 	if requestID == 0 {
+		// before the checkpoint moves: what the queue may have lost lies after the
+		// checkpoint the session had before this delivery
+		m.observeLate(s, l, t, generatedAt, taken)
 		l.checkpoint = laterOf(l.checkpoint, markAt)
 		m.sample(s, l, t, generatedAt, taken)
 	}
@@ -895,6 +904,7 @@ func (m *machine) sessionAlive(id uuid.UUID, producerID int, generatedAt, markAt
 	}
 	l.lastAt, l.taken = taken.mono, true
 	m.heard(t, id, generatedAt, 0)
+	m.observeLate(s, l, t, generatedAt, taken)
 	if subscribed && !held {
 		l.checkpoint = laterOf(l.checkpoint, markAt)
 	}
@@ -927,9 +937,6 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 	// producer's now has no age
 	l.age = max(t.producerNow(taken).Sub(generatedAt), 0)
 	l.hasAge = true
-	if l.age > m.settings.maxInactivity && m.lateCounts(t) && generatedAt.After(t.pausedAt) {
-		m.lateFound(l)
-	}
 	if m.settings.staleLimit <= 0 {
 		return
 	}
@@ -1124,6 +1131,11 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int) {
 	if a := t.active; a != nil && a.requestID == requestID {
 		if a.awaited[id] {
 			a.seen[id] = true
+			if s != nil {
+				if l := s.lane(producerID); l != nil {
+					l.seenAt = t.producerNow(m.clock.Now())
+				}
+			}
 			if s != nil && s.pending != nil && s.pending.asked[producerID] == a {
 				// the session has what the recovery sent: a reset now would drop it; no
 				// failure of the net's, so it is reported only for a producer disabled meanwhile
@@ -1644,8 +1656,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		// time for two more
 		t.settleUntil = max(mono, t.pausedUntil) + settleWindows*m.settings.maxInactivity
 	} else {
-		t.failures = 0
-		t.retryAt = 0
+		t.rearm()
 		t.settleUntil = 0
 	}
 	m.counters.completed++
@@ -2107,6 +2118,7 @@ func (m *machine) openGap(open *gap, from time.Time, pendingReset bool, cause st
 	open.seq = m.gapSeq
 	open.cause = cause
 	open.pendingReset = open.pendingReset && pendingReset
+	open.onlyLate = false
 	return open
 }
 
@@ -2997,6 +3009,10 @@ type track struct {
 	// counts as a failure of the recovery that covered a late lane's gap: it did not
 	// settle it. Zero for none.
 	settleUntil time.Duration
+	// relapse says a lane was found late inside that window and has not caught up
+	// since: the failure is charged when it does, though the window is over by then.
+	// One failure at most for each recovery that completed.
+	relapse bool
 }
 
 // rearm forgets the failures in a row and any backoff: the next recovery goes out
@@ -3004,6 +3020,7 @@ type track struct {
 func (t *track) rearm() {
 	t.failures = 0
 	t.retryAt = 0
+	t.relapse = false
 }
 
 // endedOf is what is remembered of a recovery as it ends: its id and number, what a
@@ -3137,14 +3154,19 @@ type lane struct {
 	// of the last time it judged: what the producer's status says, on every sample.
 	late bool
 	// lateSet says lateFrom is set: where the lane's queue may have lost messages to
-	// a queue length limit while it was late, the checkpoint it had when a sample of
-	// a message generated after the producer's last recovery ended, or a quiet lane
-	// outside any recovery, first found it late; the zero time for everything. The
-	// messages generated before were queued behind the replay of a recovery, and say
-	// nothing of the queue. No gap is open for it, and nothing is asked, until the
-	// lane is on time again.
+	// a queue length limit while it was late, the checkpoint the session had before the
+	// first delivery that proved it late (a message generated after the producer's last
+	// recovery ended, that the lane took outside any replay it was behind), or that a
+	// quiet lane on a bound queue had; the zero time for everything. The messages
+	// generated before were queued behind the replay of a recovery, and say nothing of
+	// the queue. No gap is open for it, and nothing is asked, until the lane is on time
+	// again, on the evidence of a sample.
 	lateSet  bool
 	lateFrom time.Time
+	// seenAt is the producer's clock when this session saw the snapshot_complete of
+	// the recovery of the producer in flight: what it handles after is not behind that
+	// replay, though another session's replay keeps the recovery in flight.
+	seenAt time.Time
 }
 
 // gap is what a session misses of a producer, from from; the zero time for
@@ -3167,6 +3189,11 @@ type gap struct {
 	// it: the recovery that covers it recovers what a queue length limit may have
 	// dropped while the lane was late.
 	fromLate bool
+	// onlyLate says nothing but a lane that was late and is on time again opened it:
+	// a lane that turns late again before it is asked for takes it back into its late
+	// start, since a recovery sent into the renewed backlog could be cut from the
+	// queue with it. A gap joined with any other is not, and is asked for as it is.
+	onlyLate bool
 }
 
 // active is a producer's recovery in flight.

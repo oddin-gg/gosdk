@@ -1424,6 +1424,7 @@ func TestNet_CheckpointNearTheWindowEdgeIsResetOnlyFromTheMarginOn(t *testing.T)
 			// inside the window's edge by the distance when the net acts, a stale window
 			// later; live is on time
 			age := window - c.inside - defaultSettings().staleWindow
+			f.finishedUpTo(1, pre, f.now().Add(time.Second-age)) // what the first sample's second finds
 			for second := 1; second <= 5*60 && f.calls() == before; second++ {
 				f.clock.advance(time.Second)
 				if second%10 == 0 {
@@ -1619,6 +1620,13 @@ func TestNet_BacklogBeyondTheWindowOfASilentProducerHoldsTheNetBackWithoutLaggin
 
 // freshLive is session 1 taking a live message of the live producer as of now: its
 // checkpoint of that producer is as young as can be.
+// finishedUpTo sets what the session has finished of the producer: its checkpoint, which
+// a session that lags by an age has reached by consuming, where the test's idle clock
+// has not taken it.
+func (n *netFeed) finishedUpTo(session, producer int, at time.Time) {
+	n.m.session(sid(session)).lane(producer).checkpoint = at
+}
+
 func (n *netFeed) freshLive() {
 	at := n.now().Add(-n.liveSkew)
 	n.m.processed(sid(1), live, at, at, n.stamp(), 0)
@@ -1645,8 +1653,9 @@ func TestNet_CheckpointJustOutsideTheMarginIsReset(t *testing.T) {
 	f := upNetWithWindow(t, 60)
 	f.runFor(55 * time.Minute)
 	f.freshLive()
+	f.finishedUpTo(1, pre, f.now().Add(-48*time.Minute))
 	before := f.calls()
-	f.stale(1, 49*time.Minute, 5*time.Minute, f.untilAsked(before))
+	f.stale(1, 48*time.Minute, 5*time.Minute, f.untilAsked(before))
 	f.accept(f.lastSnapshot(pre))
 	f.accept(f.lastSnapshot(live))
 	expectSessions(t, f.resetSessions(), []int{1}, "resets")
@@ -1661,6 +1670,7 @@ func TestNet_MarginIsAtMostHalfTheWindowOfAShortWindow(t *testing.T) {
 	f := upNetWithWindow(t, 10)
 	f.runFor(15 * time.Minute)
 	f.freshLive()
+	f.finishedUpTo(1, pre, f.now().Add(-210*time.Second))
 	before := f.calls()
 	f.stale(1, 210*time.Second, 5*time.Minute, f.untilAsked(before))
 	f.accept(f.lastSnapshot(pre))
@@ -1670,6 +1680,7 @@ func TestNet_MarginIsAtMostHalfTheWindowOfAShortWindow(t *testing.T) {
 	g := upNetWithWindow(t, 10)
 	g.runFor(15 * time.Minute)
 	g.freshLive()
+	g.finishedUpTo(1, pre, g.now().Add(-300*time.Second))
 	before = g.calls()
 	expect(t, g.stale(1, 300*time.Second, 5*time.Minute, g.untilAsked(before)), -1, "a request with one 5 minutes behind")
 	expect(t, len(g.out.resets), 0, "resets")
