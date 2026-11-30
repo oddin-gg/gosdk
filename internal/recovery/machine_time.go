@@ -106,8 +106,9 @@ func (m *machine) tick() {
 			// the lane that relapsed lost its queue, or went with its session
 			t.relapse = false
 		}
-		if t.settleUntil != 0 && mono >= t.settleUntil && t.active == nil && !m.hasGaps(t) {
-			// the window is over; with no lane found late in it the consumer kept up
+		if t.settleUntil != 0 && mono >= t.settleUntil && !m.hasGaps(t) {
+			// the window is over, and no gap is open (a recovery in flight has its own, open
+			// until it completes); with no lane found late in it the consumer kept up
 			t.settleUntil = 0
 			if !t.relapse {
 				t.rearm()
@@ -241,38 +242,23 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 	return false
 }
 
-// lateCounts reports whether a message of the lane's session, taken at takenMono and
-// generated at generatedAt by the producer's clock, may set where the lane was late from.
-// Not one generated before the last end of a recovery of the producer (track.pausedAt):
-// it was queued behind the replay. Not while a recovery of the producer is in flight,
-// except for a session that has seen its own snapshot_complete, and then for what is
-// generated after it (lane.seenAt), or for a message the session took before the
-// request went out: it was ahead of the snapshot, whenever the actor handles it.
-func (m *machine) lateCounts(s *session, l *lane, t *track, takenMono time.Duration, generatedAt time.Time) bool {
-	if !generatedAt.After(t.pausedAt) {
-		return false
-	}
-	switch a := t.active; {
-	case a == nil:
-		return true
-	case a.seen[s.id]:
-		return generatedAt.After(l.seenAt)
-	default:
-		return takenMono < a.issuedMono
-	}
-}
-
 // observeLate records a delivery that proves the lane late: older than the maximum
-// inactivity when the session took it, by the producer's clock, and counted by
-// lateCounts. It runs before the delivery moves the lane's checkpoint, and whatever
-// newer sample has been judged, so that the start is what the session had finished
-// before it, and no on-time alive taken meanwhile hides it.
-func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp) {
+// inactivity when the session took it, by the producer's clock, and counted by the
+// lane's replay boundaries (replay.counts). It runs before the delivery moves the lane's
+// checkpoint, and whatever newer sample has been judged, so that the start is what the
+// session had finished before it, and no on-time alive taken meanwhile hides it.
+func (m *machine) observeLate(l *lane, t *track, generatedAt time.Time, taken Stamp) {
 	if !m.offsetFresh(t, m.mono()) {
 		return
 	}
-	if t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity && m.lateCounts(s, l, t, taken.mono, generatedAt) {
-		m.lateFound(t, l, l.checkpoint, taken.mono)
+	if t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity && l.replay.counts(taken.mono, generatedAt) {
+		from := l.checkpoint
+		if l.replay.jumpAt != 0 && taken.mono < l.replay.jumpAt {
+			// a completion moved the checkpoint after this delivery was taken: what the
+			// session had finished then is where the queue may have lost messages from
+			from = earlierOf(from, l.replay.jumpFrom)
+		}
+		m.lateFound(t, l, from, taken.mono)
 	}
 }
 
@@ -292,6 +278,7 @@ func (m *machine) lateFound(t *track, l *lane, from time.Time, at time.Duration)
 	} else {
 		l.lateSet, l.lateFrom = true, from
 	}
+	l.lateAt = max(l.lateAt, at)
 	if t.settleUntil != 0 && at < t.settleUntil {
 		t.relapse = true
 	}
@@ -324,14 +311,14 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		fresh := m.offsetFresh(t, mono)
 		quiet := l.taken && mono-l.lastAt > limit && m.aliveRecent(t, mono)
 		l.late = (l.hasAge && l.age > limit && fresh) || quiet
-		if quiet && !s.lost && s.underway == 0 && (t.active == nil || t.active.seen[s.id]) {
+		if quiet && m.current(s, l, mono) && !l.replay.open {
 			m.lateFound(t, l, l.checkpoint, mono)
 		}
 		switch {
 		case l.late:
 			delayed = true
 		// a sample on the lane's queue with the offset fresh, and the lane not late by it: within the limit
-		case l.lateSet && l.hasAge && fresh && !m.closing && !m.closed:
+		case l.lateSet && l.hasAge && l.sampledAt >= l.lateAt && fresh && !m.closing && !m.closed:
 			m.lateAgain(t, l, mono)
 			opened = true
 		}
@@ -340,7 +327,7 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 	switch {
 	case delayed && !t.down:
 		m.markDown(t, causeProcessingDelay)
-	case !delayed && t.down && t.cause == causeProcessingDelay && !(opened || m.hasDownGaps(t)):
+	case !delayed && t.down && t.cause == causeProcessingDelay && !(opened || m.hasDownGaps(t) || m.anyLateStart(t)):
 		m.markUp(t, causeDelayStabilized)
 	}
 	if t.told && t.toldDelayed != t.delayed {

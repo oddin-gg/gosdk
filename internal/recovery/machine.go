@@ -642,6 +642,7 @@ func (m *machine) channelReopened(id uuid.UUID) {
 		// the new queue is bound: what a straggler of the old one was handled with says
 		// nothing of it
 		l.taken, l.hasAge = false, false
+		l.queueSince = mono
 		m.maybeRequest(m.byID[l.producer], mono)
 	}
 	m.releaseDeferred()
@@ -722,6 +723,7 @@ func (m *machine) loseLane(l *lane, cause statusCause) {
 	// what the lane took, and how old, was of the queue that is gone: the new one has
 	// none yet, and a lane that has taken nothing counts as on time
 	l.taken, l.hasAge = false, false
+	l.queueSince = m.mono()
 }
 
 // lose says the lane misses what came after from whatever the client's start: its gap
@@ -864,7 +866,10 @@ func (m *machine) processed(id uuid.UUID, producerID int, generatedAt, markAt ti
 	if l == nil {
 		return
 	}
-	l.lastAt, l.taken = taken.mono, true
+	current := m.current(s, l, taken.mono)
+	if current {
+		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
+	}
 	if !validStamp(generatedAt) {
 		// not a time: as the sample it would read as an age from the epoch. A
 		// snapshot message is still heard: the request id says it is on its way,
@@ -878,9 +883,13 @@ func (m *machine) processed(id uuid.UUID, producerID int, generatedAt, markAt ti
 	if requestID == 0 {
 		// before the checkpoint moves: what the queue may have lost lies after the
 		// checkpoint the session had before this delivery
-		m.observeLate(s, l, t, generatedAt, taken)
+		if current {
+			m.observeLate(l, t, generatedAt, taken)
+		}
 		l.checkpoint = laterOf(l.checkpoint, markAt)
-		m.sample(s, l, t, generatedAt, taken)
+		if current {
+			m.sample(s, l, t, generatedAt, taken)
+		}
 	}
 }
 
@@ -902,13 +911,20 @@ func (m *machine) sessionAlive(id uuid.UUID, producerID int, generatedAt, markAt
 	if l == nil {
 		return
 	}
-	l.lastAt, l.taken = taken.mono, true
+	current := m.current(s, l, taken.mono)
+	if current {
+		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
+	}
 	m.heard(t, id, generatedAt, 0)
-	m.observeLate(s, l, t, generatedAt, taken)
+	if current {
+		m.observeLate(l, t, generatedAt, taken)
+	}
 	if subscribed && !held {
 		l.checkpoint = laterOf(l.checkpoint, markAt)
 	}
-	m.sample(s, l, t, generatedAt, taken)
+	if current {
+		m.sample(s, l, t, generatedAt, taken)
+	}
 }
 
 // sample records how old the session's last live message or alive was: its taken
@@ -1133,7 +1149,7 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int) {
 			a.seen[id] = true
 			if s != nil {
 				if l := s.lane(producerID); l != nil {
-					l.seenAt = t.producerNow(m.clock.Now())
+					l.replay.finish(t.producerNow(m.clock.Now()))
 				}
 			}
 			if s != nil && s.pending != nil && s.pending.asked[producerID] == a {
@@ -1270,6 +1286,13 @@ func (m *machine) request(t *track, mono time.Duration) {
 		heardAt:     mono,
 	}
 	a.earlier = m.earlierThanCheckpoints(t, a)
+	for id := range a.awaited {
+		if s := m.session(id); s != nil {
+			if l := s.lane(t.id); l != nil {
+				l.replay.start(mono)
+			}
+		}
+	}
 	a.causes = append(a.causes, t.cause)
 	t.active = a
 	m.counters.requested++
@@ -1617,7 +1640,6 @@ func (m *machine) publishInfo(t *track, a *active, successful bool) {
 func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	t.active = nil
 	t.pausedUntil = mono
-	t.pausedAt = t.producerNow(m.clock.Now())
 	m.out.requestEnded(a.requestID)
 	if a.dropped {
 		// what it sent may still be on its way to a session that dropped it, ahead of the
@@ -1644,6 +1666,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		}
 		if a.seen[s.id] {
 			// the snapshot is as of the request, and what came after was in the queue before it
+			l.replay.jumpFrom, l.replay.jumpAt = l.checkpoint, mono
 			l.checkpoint = laterOf(l.checkpoint, a.requestedAt)
 		}
 	}
@@ -1806,10 +1829,24 @@ const (
 //
 // how is one of the fixed classifications below, never text that came from the API:
 // it is what the net's warning says.
+// endReplays says the replay of a recovery that ended without completing has ended for the
+// sessions it was sent to: they have seen all of it that will come. A completed one has
+// ended for each as it saw its snapshot_complete.
+func (m *machine) endReplays(t *track, a *active, mono time.Duration) {
+	now := t.producerNow(m.clock.Now())
+	for id := range a.awaited {
+		if s := m.session(id); s != nil {
+			if l := s.lane(t.id); l != nil {
+				l.replay.finish(now)
+			}
+		}
+	}
+}
+
 func (m *machine) ended(t *track, a *active, mono time.Duration, how string, lost bool) {
 	t.active = nil
 	t.pausedUntil = mono
-	t.pausedAt = t.producerNow(m.clock.Now())
+	m.endReplays(t, a, mono)
 	m.out.requestEnded(a.requestID)
 	t.remember(m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
@@ -3002,9 +3039,6 @@ type track struct {
 	// safety net's: a recovery of the producer was in flight until then. Zero for
 	// none; the monotonic clock never reads zero.
 	pausedUntil time.Duration
-	// pausedAt is the producer's clock at the last end of a recovery of it: what
-	// was generated before was queued behind its replay.
-	pausedAt time.Time
 	// settleUntil is the monotonic time up to which a lane that turns late again
 	// counts as a failure of the recovery that covered a late lane's gap: it did not
 	// settle it. Zero for none.
@@ -3163,10 +3197,15 @@ type lane struct {
 	// again, on the evidence of a sample.
 	lateSet  bool
 	lateFrom time.Time
-	// seenAt is the producer's clock when this session saw the snapshot_complete of
-	// the recovery of the producer in flight: what it handles after is not behind that
-	// replay, though another session's replay keeps the recovery in flight.
-	seenAt time.Time
+	// lateAt is when, on the monotonic clock, the lane was last found late: an on-time
+	// sample taken after it is the evidence that it is on time again, one measured
+	// before it is not.
+	lateAt time.Duration
+	// queueSince is when the lane's current queue began, on the monotonic clock: a
+	// delivery taken before it is of a queue that is gone and says nothing of this one.
+	queueSince time.Duration
+	// replay is where the lane's queue stands against the replays it received.
+	replay replay
 }
 
 // gap is what a session misses of a producer, from from; the zero time for
@@ -3194,6 +3233,55 @@ type gap struct {
 	// start, since a recovery sent into the renewed backlog could be cut from the
 	// queue with it. A gap joined with any other is not, and is asked for as it is.
 	onlyLate bool
+}
+
+// replay is where a session's queue stands against the replays of the recoveries it
+// awaited: what it took while one was on its way was queued behind it, so it is old when
+// handled and says nothing of the queue. The boundaries are the session's own, kept
+// after the request that made them has ended.
+type replay struct {
+	// issued is when, on the monotonic clock, the last recovery the session awaited was
+	// asked for; open says its replay has not ended for the session; end is when it ended
+	// for it, by the producer's clock, and prevEnd where the replay before it ended.
+	issued       time.Duration
+	open         bool
+	end, prevEnd time.Time
+	// jumpFrom is the checkpoint the completion of that recovery moved, and jumpAt when it
+	// did, on the monotonic clock, zero for never: a delivery taken before it and handled
+	// after started from the checkpoint it had before.
+	jumpFrom time.Time
+	jumpAt   time.Duration
+}
+
+// start says a recovery the session awaits was asked for at mono.
+func (r *replay) start(mono time.Duration) {
+	if !r.open {
+		r.prevEnd = r.end
+	}
+	r.issued, r.open = mono, true
+}
+
+// finish says the replay ended for the session, at producer's now.
+func (r *replay) finish(producer time.Time) {
+	if r.open {
+		r.open, r.end = false, producer
+	}
+}
+
+// counts reports whether a message taken at taken, generated at generated by the
+// producer's clock, says anything of the lane's queue. One taken before the request
+// went out was ahead of its replay, whenever it is handled, unless the replay before
+// was behind it; one taken while a replay is on its way is behind it, and so is what
+// was generated before it ended; the rest counts.
+func (r *replay) counts(taken time.Duration, generated time.Time) bool {
+	switch {
+	case taken < r.issued:
+		return generated.After(r.prevEnd)
+	case r.open:
+		return false
+	default:
+		return generated.After(r.end)
+	}
 }
 
 // active is a producer's recovery in flight.
@@ -3333,4 +3421,12 @@ type deferredEvent struct {
 	stateful   bool
 	// deferredAt is when it was asked for, on the monotonic clock.
 	deferredAt time.Duration
+}
+
+// current reports whether a delivery taken at taken is of the lane's current queue: not
+// while the session's channel is lost or its queue is being replaced, and not one taken
+// before the queue began. What a queue that is gone had in flight is handled all the
+// same, for the checkpoint, but says nothing of the queue that took its place.
+func (m *machine) current(s *session, l *lane, taken time.Duration) bool {
+	return !s.lost && s.underway == 0 && taken >= l.queueSince
 }

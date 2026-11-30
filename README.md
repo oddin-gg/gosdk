@@ -548,8 +548,17 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   has stayed on time that long. A recovery that waits for such a backoff is not
   sent if the subscription turns late again meanwhile: it asks once it is on time.
   A subscription is on time again only on the evidence of a message taken on its
-  queue within `WithMaxInactivity`, with the producer's clock offset fresh; a lapsed
-  offset leaves it as it was. What the subscription had finished before the first
+  queue after it was last found late, within `WithMaxInactivity`, with the producer's
+  clock offset fresh; a lapsed offset, an older measure or a snapshot message leaves
+  it as it was, and the producer stays down for the delay meanwhile. A message
+  taken from a queue that was lost or replaced is of no use for a new one. Each
+  subscription's own replay is kept apart: what it took while a replay was on its way,
+  or that was generated before it ended, says nothing of its queue, whichever other
+  subscription's replay is still going. Lateness is judged by the message's own
+  timestamp against the producer's clock, which the feed is trusted to set, as
+  everywhere else here: a message stamped long before it is published looks late and
+  costs one recovery of the producer when the subscription is next on time, at most
+  about one a minute. What the subscription had finished before the first
   late message is where the recovery starts. A consumer that stays late asks for
   nothing. A reset or a lost queue replaces the backlog, and the recovery that
   follows starts at that point, as does the one the safety net asks for first. The

@@ -1086,44 +1086,61 @@ is achieved structurally instead:
 - **The delay gap.** Two things come from the same samples. The producer's status
   (`checkDelay`: `lane.late`, from `lane.age`, the last sample of every kind, and from
   taking nothing while alives flow) is as it always was: down for the delay while a
-  lane is late, a recovery's replay included, up when every lane is on time. Where a
-  lane was late from (`lane.lateFrom`, set with `lane.lateSet` by `lateFound`) is
-  judged on fewer. `observeLate`, run on each delivery before it moves the checkpoint
-  and apart from the newest-sample bookkeeping, records one over `MaxInactivity` old
-  that `lateCounts` admits: generated after the producer's clock at the last end of a
-  recovery of the producer (`track.pausedAt`; the live messages queued behind a replay
-  are old by the time they are handled), and, while a recovery of the producer is in
-  flight, only one the session took before it went out, or one generated after the
-  session saw its own snapshot_complete (`lane.seenAt`). So does a lane that took
-  nothing while alives flow, on a bound queue. It keeps the checkpoint the session had
-  before that delivery, the earliest while it stays late; no gap opens and nothing is
-  asked. A queue lost or replaced forgets what the lane took (`loseLane`,
-  `channelReopened`). When the lane is judged on time again, on the evidence of a sample
-  within the limit with the clock offset fresh (a lapsed offset is none), `lateAgain`
-  opens an ordinary gap from
+  lane is late, a recovery's replay included, up when every lane is on time, but for a
+  lane that keeps a late start, which stays down until it is on time on evidence. Where
+  a lane was late from (`lane.lateFrom`, with `lane.lateSet`, by `lateFound`) is judged
+  on fewer deliveries, each by its own take time and generation time:
+  - `observeLate`, run on each delivery before it moves the checkpoint and apart from the
+    newest-sample bookkeeping, records one over `MaxInactivity` old by the producer's clock
+    with the offset fresh. A delivery counts when `lane.replay.counts` says so, and the
+    lane's queue is the current one (`machine.current`: the channel not lost, no reset
+    under way, taken at or after `lane.queueSince`, which `loseLane` and `channelReopened`
+    set). A late delivery of a queue that is gone records nothing, however late it is
+    handled, and neither moves `lane.lastAt` (which is kept monotonic) nor sets an age.
+  - `lane.replay` is the session's own record of the replays it awaited, kept after the
+    request ends: when the last was asked for (`issued`), whether it has reached the
+    session (`open`; `snapshotComplete` or the end of a failed recovery closes it), and
+    where the producer's clock stood when it did (`end`, and `prevEnd` for the one
+    before). A delivery taken before the request went out counts (it was ahead of the
+    snapshot) unless generated before the replay before ended; one taken while it is on
+    its way, or generated before it ended, does not. A completion moves the checkpoint
+    (`jumpFrom`, `jumpAt`): a delivery taken before and handled after starts from the
+    checkpoint it had before.
+  - a lane that took nothing while alives flow, on a bound queue not behind a replay.
+
+  It keeps the checkpoint the session had before that delivery, the earliest while it
+  stays late (`lane.lateAt`, when it was last found late); no gap opens and nothing is
+  asked. When the lane is judged on time again, `lateAgain` opens an ordinary gap from
   `lateFrom` through `openGap` (joined, earliest start, a new number, so no recovery in
-  flight covers it), flagged `fromLate`; the producer then stays down with
-  `causeProcessingDelay` (the flag `delayed` clears) until `complete()` brings it up
-  with `causeRecoveryCompleted`, the same public reason as `causeDelayStabilized`. A
-  lane judged on time with no start set is brought up as before, with no recovery.
+  flight covers it), flagged `fromLate`; the evidence is a sample on the lane's queue
+  taken after it was last found late, within the limit, with the clock offset fresh (a
+  lapsed offset, an older age, or a snapshot message is none). The producer then stays
+  down with `causeProcessingDelay` (the flag `delayed` clears) until `complete()` brings
+  it up with `causeRecoveryCompleted`, the same public reason as `causeDelayStabilized`.
+  A lane judged on time with no start set is brought up as before, with no recovery.
   Nothing opens while the feed closes, but `lateFrom` is still set and lowers the resume
-  point (`lane.start()`, in `resumePoint`). `lane.start()`, the checkpoint or the
-  earlier `lateFrom`, is also where the net's preflight gap starts, what
-  `producerOutsideWindow` compares, and what `loseLane` takes into the gap (reset, lost
-  channel, lost connection), which then clears `lateFrom`. A producer disabled keeps
-  `lateFrom`; the tick skips it, and the gap opens once it is enabled and judged on
-  time. The net is not held back by a late lane: there is no gap to hold it. A
-  completion of a recovery that covered a `fromLate` gap keeps the failures in a row and
-  sets `settleUntil` three times `MaxInactivity` ahead (a message generated after the
-  completion is found late no sooner than `MaxInactivity` after it); a lane found late
-  inside it latches `track.relapse`, which the window's end does not clear, and the
-  lane's catching up (`lateAgain`) charges one failure for it (`escalate`: the 5, 10,
-  20 s backoff, then 60 s with `causeRecoveryFailed`), once for each completion; the
-  tick forgets the failures when the window ends with no relapse. Any other completion
-  resets them and ends the window. A gap that only a lane's lateness opened
-  (`gap.onlyLate`) and nothing has asked for goes back into the late start when the
-  lane turns late again, so a request that waited for its backoff is not sent into the
-  renewed backlog; a gap another reason joined stays.
+  point (`lane.start()`, in `resumePoint`). `lane.start()`, the checkpoint or the earlier
+  `lateFrom`, is also where the net's preflight gap starts, what `producerOutsideWindow`
+  compares, and what `loseLane` takes into the gap (reset, lost channel, lost
+  connection), which then clears `lateFrom`. A producer disabled keeps `lateFrom`; the
+  tick skips it, and the gap opens once it is enabled and judged on time. The net is not
+  held back by a late lane: there is no gap to hold it. A completion of a recovery that
+  covered a `fromLate` gap keeps the failures in a row and sets `settleUntil` three times
+  `MaxInactivity` ahead (a message generated after the completion is found late no
+  sooner than `MaxInactivity` after it); a lane found late inside it latches
+  `track.relapse`, which the window's end does not clear, and the lane's catching up
+  (`lateAgain`) charges one failure for it (`escalate`: the 5, 10, 20 s backoff, then 60 s
+  with `causeRecoveryFailed`), once for each completion; the tick forgets the failures
+  when the window ends with no gap open and no relapse. Any other completion resets them
+  and ends the window. A gap that only a lane's lateness opened (`gap.onlyLate`) and
+  nothing has asked for goes back into the late start when the lane turns late again, so
+  a request that waited for its backoff is not sent into the renewed backlog; a gap
+  another reason joined stays, and so does one a recovery in flight covers.
+  The lateness of a delivery is the message's own timestamp against the producer's clock:
+  a message stamped long before it is published looks late, and leads to one recovery of
+  the producer when the lane is next on time. The feed is trusted to stamp its messages,
+  as everywhere else in the machine; at most one such recovery follows each completion
+  plus the window (about one a minute), and one inside the window waits for the backoff.
 - **The asked-start check at the last acceptance.** A recovery the net asked for whose
   start (`a.after`) lies within the margin of the window's edge at the last acceptance
   cancels the reset, but only one that started before the session's checkpoint when it
