@@ -805,11 +805,8 @@ func TestNet_RequestTheApiDidNotAcceptMeansNoResetAndTheNetBacksOff(t *testing.T
 		}
 	}
 	f.runWithAlives(10 * time.Second)
-	// the samples are on time again: what the lateness may have dropped is asked for,
-	// the net's refused request is not
-	expect(t, len(f.snapshots(pre)), 3, "recoveries of the prematch producer: the first, the net's refused one, and the lane's own after it was late")
-	f.accept(f.lastSnapshot(pre))
-	f.complete(f.lastSnapshot(pre), 1)
+	expect(t, len(f.snapshots(pre)), 2, "recoveries of the prematch producer: nothing missing, so nothing to ask for again")
+
 	f.complete(liveReq, 1)
 	after := f.calls()
 	expect(t, f.stale(1, oldAge, 5*time.Minute, f.untilAsked(after)), 61,
@@ -936,11 +933,6 @@ func TestNet_ResetsASessionThreeTimesPerCooldownWithBackoffThenTheSessionLags(t 
 	f.stale(1, freshAge, time.Second, func() bool { return false })
 	expect(t, f.lagging(1), false, "lagging once caught up")
 	expect(t, f.logCount("INFO Session "+sid(1).String()+" caught up"), 1, "lines saying it caught up")
-	// on time again, each producer asks for what the lateness may have dropped
-	f.accept(f.lastSnapshot(pre))
-	f.accept(f.lastSnapshot(live))
-	f.complete(f.lastSnapshot(pre), 1)
-	f.complete(f.lastSnapshot(live), 1)
 
 	// the first reset ages out of the cool-down: the net may reset again
 	before := f.calls()
@@ -966,6 +958,9 @@ func TestNet_LaggingSessionKeepsTheProducerDownForTheProcessingDelayUntilItIsOnT
 	// on time again: the lag clears and the producer is back
 	f.stale(1, freshAge, time.Second, func() bool { return false })
 	expect(t, f.lagging(1), false, "lagging once on time")
+	// the session was late on messages generated after the last recovery of the producer
+	// ended: what the queue limit may have dropped is asked for, and the producer stays
+	// down until that recovery completes
 	still := f.lastStatus(pre)
 	expect(t, still.down, true, "down until the recovery of what the lateness may have dropped completes")
 	expect(t, still.delayed, false, "delayed")

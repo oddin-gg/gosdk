@@ -782,21 +782,11 @@ func TestMachineTime_SessionThatProcessesLateTakesTheProducerDownWithoutARecover
 	expectDown(t, f, live, false, "the other producer")
 	expectCalls(t, f, pre, 1, "no recovery for a delay")
 
-	// on time again: what the lateness may have dropped is asked for, and the
-	// producer stays down for the delay until that recovery completes
 	f.live(1, pre, time.Second)
 	f.advance(10 * time.Millisecond)
-	expectCalls(t, f, pre, 2, "a recovery once on time")
-	still := f.lastStatus(pre)
-	expect(t, still.down, true, "down until the recovery completes")
-	expect(t, still.delayed, false, "delayed")
-	expect(t, still.reason(), types.ProcessingQueueDelayViolationProducerStatusReason, "reason")
-	r := f.lastSnapshot(pre)
-	f.accept(r)
-	f.complete(r, 1)
 	back := f.lastStatus(pre)
 	expect(t, back.down, false, "down")
-	expect(t, back.cause, causeRecoveryCompleted, "cause")
+	expect(t, back.cause, causeDelayStabilized, "cause")
 	expect(t, back.reason(), types.ReturnedFromInactivityProducerStatusReason, "reason")
 	expect(t, back.delayed, false, "delayed")
 }
@@ -817,12 +807,7 @@ func TestMachineTime_LatenessIsMeasuredPerSession(t *testing.T) {
 	expectDown(t, f, pre, true, "the fast session's message does not bring it back")
 	f.live(2, pre, 0)
 	f.advance(10 * time.Millisecond)
-	expectDown(t, f, pre, true, "once the slow session is on time, until the recovery of what it missed completes")
-	expect(t, f.lastStatus(pre).delayed, false, "delayed")
-	r := f.lastSnapshot(pre)
-	f.accept(r)
-	f.complete(r, 1, 2)
-	expectDown(t, f, pre, false, "once that recovery completes")
+	expectDown(t, f, pre, false, "once the slow session is on time")
 }
 
 // RecoveryMachineTest: aSessionThatTakesNothingWhileAlivesFlowIsLate
@@ -845,9 +830,8 @@ func TestMachineTime_SessionThatTakesNothingWhileAlivesFlowIsLate(t *testing.T) 
 	expectDown(t, f, live, false, "a producer the session has taken nothing of yet")
 }
 
-// A sample taken while a recovery of the producer is in flight says nothing of the
-// session: a replay delays the live messages queued behind it.
-func TestMachineTime_SampleTakenDuringARecoveryIsNoLateness(t *testing.T) {
+// RecoveryMachineTest: aRecoveryThatCompletesWhileASessionProcessesTheProducerLateKeepsItDownForThat
+func TestMachineTime_RecoveryThatCompletesWhileASessionProcessesTheProducerLateKeepsItDownForThat(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
@@ -856,17 +840,21 @@ func TestMachineTime_SampleTakenDuringARecoveryIsNoLateness(t *testing.T) {
 	r := f.lastSnapshot(pre)
 	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
-	expect(t, f.lastStatus(pre).cause, causeUnsubscribed, "the producer is down for the alive, not late")
 	f.complete(r, 1)
 	late := f.lastStatus(pre)
-	expect(t, late.down, false, "recovered")
-	expect(t, late.cause, causeRecoveryCompleted, "cause")
-	expect(t, late.delayed, false, "delayed")
+	expect(t, late.down, true, "recovered, but processed late: down")
+	expect(t, late.cause, causeProcessingDelay, "cause")
+	for _, c := range causes(f.statusesOf(pre)) {
+		expect(t, c == causeRecoveryCompleted, false, "a RecoveryCompleted cause")
+	}
+
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, f.lastStatus(pre).cause, causeDelayStabilized, "cause when caught up")
 }
 
-// A first recovery that completes after a late sample taken in flight brings the producer
-// up for it: the sample was not counted.
-func TestMachineTime_ProducerLateAtItsFirstRecoveryIsUpForItsFirstRecovery(t *testing.T) {
+// RecoveryMachineTest: aProducerLateAtItsFirstRecoveryIsUpForItsFirstRecoveryOnceOnTime
+func TestMachineTime_ProducerLateAtItsFirstRecoveryIsUpForItsFirstRecoveryOnceOnTime(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
@@ -875,9 +863,18 @@ func TestMachineTime_ProducerLateAtItsFirstRecoveryIsUpForItsFirstRecovery(t *te
 	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
 	f.complete(first, 1)
-	up := f.lastStatus(pre)
-	expect(t, up.down, false, "down")
-	expect(t, up.cause, causeFirstRecoveryCompleted, "cause")
+	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "cause")
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	var ups []statusCause
+	for _, c := range f.statusesOf(pre) {
+		if !c.down {
+			ups = append(ups, c.cause)
+		}
+	}
+	if len(ups) != 1 || ups[0] != causeFirstRecoveryCompleted {
+		t.Fatalf("ups = %v, want the first recovery once", ups)
+	}
 }
 
 // RecoveryMachineTest: aMessageStampedNoPositiveTimeIsNoAgeForTheSafetyNet

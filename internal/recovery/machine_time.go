@@ -235,24 +235,40 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 	return false
 }
 
-// lateCounts reports whether a sample of the producer taken at taken, or a
-// judgement made then, says anything of how late a session is: not while a recovery
-// of the producer is in flight, nor before its pause ends. A replay delays the live
-// messages queued behind it, which are old by the time they are handled.
-func (m *machine) lateCounts(t *track, taken time.Duration) bool {
-	return t.active == nil && taken >= t.pausedUntil
+// lateCounts reports whether a sample of the producer, or a lane that takes nothing,
+// may set where a lane was late from: not while a recovery of the producer is in
+// flight. What is generated before the last one ended is left out by the sample's own
+// time (track.pausedAt), which a message taken before it ended cannot beat.
+func (m *machine) lateCounts(t *track) bool {
+	return t.active == nil
 }
 
-// checkDelay says whether a session processes the producer late: its last
-// counted sample older than the maximum inactivity, or nothing taken for that long
-// while alives say the producer sends. Each session is judged by what it took
-// itself, and only while no recovery of the producer is in flight and after its
-// pause ended; a lane not judged keeps its last judgement. A session that has taken
-// nothing yet counts as on time. Late takes an up producer down, without a gap or a
-// recovery: a recovery then would land behind the backlog, and could be dropped
-// from the queue with it. The lane keeps where it may have lost messages
-// (lateFrom). On time again, the lane opens a gap from there, and the producer stays
-// down until the recovery of it completes.
+// lateFound says a sample, or a quiet lane, found the lane late where its queue may
+// have lost messages: it keeps where, the earliest while it stays late, or turns late
+// again before it was used. Messages generated before the last end of a recovery of
+// the producer never reach it: a replay delays the live messages queued behind it,
+// and they say nothing of the queue.
+func (m *machine) lateFound(l *lane) {
+	if l.lateSet {
+		l.lateFrom = earlierOf(l.lateFrom, l.checkpoint)
+		return
+	}
+	l.lateSet, l.lateFrom = true, l.checkpoint
+}
+
+// checkDelay says whether a session processes the producer late: its last sample
+// older than the maximum inactivity, or nothing taken for that long while alives say
+// the producer sends. Each session is judged by what it took itself. A session that
+// has taken nothing yet counts as on time. Late takes an up producer down; on time
+// again brings it back. That is the producer's status, on every sample, a recovery's
+// replay included.
+//
+// A lane found late by a sample of a message generated after the producer's last
+// recovery ended, or by taking nothing while no recovery is in flight, also keeps
+// where it was late from (lateFound). No gap opens, and nothing is asked, while it is
+// late: a recovery then would land behind the backlog, and could be dropped from the
+// queue with it. On time again, the lane opens a gap from there, and the producer
+// stays down until the recovery of it completes.
 func (m *machine) checkDelay(t *track, mono time.Duration) {
 	limit := m.settings.maxInactivity
 	delayed := false
@@ -262,27 +278,17 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		if l == nil {
 			continue
 		}
-		if m.lateCounts(t, mono) {
-			late := (l.hasLateAge && l.lateAge > limit && m.offsetFresh(t, mono)) ||
-				(l.taken && mono-l.lastAt > limit && m.aliveRecent(t, mono))
-			switch {
-			case late && !l.late:
-				// the earliest while it stays late, or turns late again before it was used
-				l.late = true
-				if l.lateSet {
-					l.lateFrom = earlierOf(l.lateFrom, l.checkpoint)
-				} else {
-					l.lateSet, l.lateFrom = true, l.checkpoint
-				}
-			case !late && l.late:
-				l.late = false
-				if l.lateSet && !m.closing && !m.closed {
-					m.lateAgain(t, l, mono)
-					opened = true
-				}
-			}
+		quiet := l.taken && mono-l.lastAt > limit && m.aliveRecent(t, mono)
+		l.late = (l.hasAge && l.age > limit && m.offsetFresh(t, mono)) || quiet
+		if quiet && m.lateCounts(t) {
+			m.lateFound(l)
 		}
-		delayed = delayed || l.late
+		if l.late {
+			delayed = true
+		} else if l.lateSet && !m.closing && !m.closed {
+			m.lateAgain(t, l, mono)
+			opened = true
+		}
 	}
 	t.delayed = delayed
 	switch {
@@ -313,6 +319,6 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 		m.markDown(t, causeProcessingDelay)
 	}
 	if t.settleUntil != 0 && mono < t.settleUntil {
-		m.escalate(t, mono, fmt.Sprintf("Producer %d was late again within %s of a recovery of what it missed while late", t.id, m.settings.maxInactivity))
+		m.escalate(t, mono, fmt.Sprintf("Producer %d was late again within %s of a recovery of what it missed while late", t.id, settleWindows*m.settings.maxInactivity))
 	}
 }

@@ -20,6 +20,8 @@ const lateBy = 25 * time.Second
 func lateLane(t *testing.T) (*feed, time.Time) {
 	t.Helper()
 	f := upWith(t, all)
+	// the messages are generated after the first recoveries ended
+	f.runWithAlives(30 * time.Second)
 	f.live(1, pre, lateBy)
 	f.advance(10 * time.Millisecond)
 	l := f.m.session(sid(1)).lane(pre)
@@ -103,6 +105,7 @@ func TestDelay_RegularGapAskedWhileLateLeavesTheLateStartAndASecondRecoveryFollo
 // start where the lane was late from, and what the lane kept is used up.
 func TestDelay_LateLaneDoesNotStopTheNetAndTheNetStartsAtTheLateStart(t *testing.T) {
 	f := &netFeed{feed: upWith(t, all)}
+	f.runWithAlives(30 * time.Second)
 	f.live(1, pre, lateBy)
 	f.advance(10 * time.Millisecond)
 	from := laneOf(f.feed, 1, pre).lateFrom
@@ -118,7 +121,6 @@ func TestDelay_LateLaneDoesNotStopTheNetAndTheNetStartsAtTheLateStart(t *testing
 	expectSessions(t, f.resetSessions(), []int{1}, "resets")
 	l := laneOf(f.feed, 1, pre)
 	expect(t, l.lateSet, false, "the reset used the start up")
-	expect(t, l.late, false, "the new queue says nothing of the lane yet")
 	expectTime(t, l.gap.from, from, "the gap the reset opens starts there")
 	f.resetDone()
 	follow := f.lastSnapshot(pre)
@@ -129,6 +131,7 @@ func TestDelay_LateLaneDoesNotStopTheNetAndTheNetStartsAtTheLateStart(t *testing
 // The net's recovery that is cancelled leaves what the lane kept.
 func TestDelay_ReserveOfACancelledNetKeepsTheLateStart(t *testing.T) {
 	f := &netFeed{feed: upWith(t, all)}
+	f.runWithAlives(30 * time.Second)
 	f.live(1, pre, lateBy)
 	f.advance(10 * time.Millisecond)
 	from := laneOf(f.feed, 1, pre).lateFrom
@@ -147,7 +150,6 @@ func TestDelay_ChannelLossTakesTheLateStartIntoTheGap(t *testing.T) {
 	f.m.channelLost(sid(1))
 	l := laneOf(f, 1, pre)
 	expect(t, l.lateSet, false, "the queue with the backlog is gone")
-	expect(t, l.late, false, "the lane is judged anew")
 	expectTime(t, l.gap.from, from, "the gap starts where the lane was late from, earlier than the checkpoint")
 	expect(t, l.checkpoint.After(from), true, "the checkpoint moved on")
 	f.m.channelReopened(sid(1))
@@ -170,6 +172,7 @@ func TestDelay_ClosedSessionTakesItsLateStartWithIt(t *testing.T) {
 	f.open(2, all)
 	f.startFeed()
 	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
 	f.live(2, pre, 0)
 	f.live(1, pre, lateBy)
 	f.advance(10 * time.Millisecond)
@@ -189,6 +192,7 @@ func TestDelay_ClosedSessionTakesItsLateStartWithIt(t *testing.T) {
 // on time again opens no gap then.
 func TestDelay_ClosingKeepsTheEarliestStartAndOpensNoGap(t *testing.T) {
 	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
 	f.m.beginClosing()
 	f.live(1, pre, lateBy)
 	f.advance(10 * time.Millisecond)
@@ -227,37 +231,95 @@ func TestDelay_DisabledProducerKeepsTheStartAndAsksWhenEnabledAndOnTime(t *testi
 	expectTime(t, f.lastSnapshot(pre).after, from, "from where the lane was late")
 }
 
-// A sample taken while a recovery of the producer is in flight is no lateness, nor is
-// a sample taken before its pause ended; neither is a quiet session while it is in
-// flight.
-func TestDelay_LatenessIsNotMeasuredInFlightOrBeforeThePauseEnds(t *testing.T) {
+// A sample taken while a recovery of the producer is in flight still says the session
+// is late for the producer's status, as it always did, but sets no start: nothing is
+// asked for what a replay delays.
+func TestDelay_SampleInFlightIsLateForTheStatusButSetsNoStart(t *testing.T) {
 	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.unsubscribed(pre)
+	f.live(1, pre, lateBy)
+	f.advance(10 * time.Millisecond)
+	l := laneOf(f, 1, pre)
+	expect(t, l.late, true, "late for the status")
+	expect(t, f.m.byID[pre].delayed, true, "the flag")
+	expect(t, l.lateSet, false, "no start")
+}
+
+// A long replay delays the live messages queued behind it. Right after it the lane is
+// late for the status, as it always was, until it has worked through them; no start is
+// set, no second recovery asked, and the failure count stays.
+func TestDelay_MessagesQueuedBehindAReplayAreLateForTheStatusButAskNothing(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
 	f.unsubscribed(pre)
 	r := f.lastSnapshot(pre)
-	f.live(1, pre, lateBy)
-	f.advance(10 * time.Millisecond)
-	expect(t, laneOf(f, 1, pre).late, false, "a sample in flight")
-	// quiet in flight: alives go on, the session takes nothing for longer than the limit
-	for range 30 {
-		f.clock.advance(time.Second)
-		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
-			f.alive(pre)
-			f.alive(live)
-		}
-		f.m.tick()
-	}
-	expect(t, laneOf(f, 1, pre).late, false, "a quiet session in flight")
+	f.accept(r)
+	// the replay takes a minute: what is generated meanwhile queues behind it
+	queued := f.now()
+	f.runWithAlives(time.Minute)
 	f.complete(r, 1)
-	// a sample taken before the pause ended, handled after
-	taken := NewStamp(f.now().Add(-time.Second), f.clock.Now().Mono()-time.Second)
-	at := f.now().Add(-lateBy)
-	f.m.processed(sid(1), pre, at, at, taken, 0)
+	tr := f.m.byID[pre]
+	before := len(f.snapshots(pre))
+	for range 5 {
+		f.advance(time.Second)
+		// generated a minute ago, before the recovery completed
+		at := queued.Add(f.now().Sub(queued) / 4)
+		f.processed(1, pre, at, 0)
+	}
 	f.advance(10 * time.Millisecond)
-	expect(t, laneOf(f, 1, pre).late, false, "a sample taken before the pause ended")
+	l := laneOf(f, 1, pre)
+	expect(t, l.late, true, "late for the status while it works through the queue")
+	expectDown(t, f, pre, true, "down for the delay, as it always was")
+	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "cause")
+	expect(t, l.lateSet, false, "no start")
 	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expectDown(t, f, pre, false, "up once on time, with no recovery")
+	expect(t, f.lastStatus(pre).cause, causeDelayStabilized, "cause")
+	expect(t, len(f.snapshots(pre)), before, "no second recovery")
+	expect(t, tr.failures, 0, "failures")
+	expect(t, tr.settleUntil, time.Duration(0), "no window")
+	// messages generated after the completion that are late set the start, there
+	f.runWithAlives(30 * time.Second)
 	f.live(1, pre, lateBy)
 	f.advance(10 * time.Millisecond)
-	expect(t, laneOf(f, 1, pre).late, true, "one taken after it")
+	expect(t, l.lateSet, true, "a start from a message generated after the completion")
+	expectTime(t, l.lateFrom, l.checkpoint, "at the checkpoint then")
+}
+
+// A lane that takes nothing for longer than the limit while alives flow sets the start,
+// unless a recovery is in flight.
+func TestDelay_QuietLaneSetsTheStartOutsideARecoveryOnly(t *testing.T) {
+	quiet := func(f *feed) {
+		for range 30 {
+			f.clock.advance(time.Second)
+			if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+				f.alive(pre)
+				f.alive(live)
+			}
+			f.m.tick()
+		}
+	}
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	quiet(f)
+	expect(t, laneOf(f, 1, pre).late, true, "late for the status in flight")
+	expect(t, laneOf(f, 1, pre).lateSet, false, "no start in flight")
+	f.complete(r, 1)
+	f.advance(time.Second)
+	expect(t, laneOf(f, 1, pre).lateSet, true, "the start once the recovery is over")
+
+	g := upWith(t, all)
+	g.runWithAlives(30 * time.Second)
+	g.live(1, pre, 0)
+	quiet(g)
+	expect(t, laneOf(g, 1, pre).lateSet, true, "the start of a quiet lane")
+	expectTime(t, laneOf(g, 1, pre).lateFrom, laneOf(g, 1, pre).checkpoint, "its checkpoint")
 }
 
 // A consumer that is late, on time and late again is asked for after each time it
@@ -273,7 +335,8 @@ func TestDelay_FlappingConsumerIsBoundedByTheFailureBudget(t *testing.T) {
 		f.advance(10 * time.Millisecond)
 	}
 	late := func() {
-		f.advance(time.Second)
+		// a message generated after the completion is late no sooner than the limit after it
+		f.runWithAlives(lateBy + time.Second)
 		f.live(1, pre, lateBy)
 		f.advance(10 * time.Millisecond)
 	}
@@ -322,11 +385,11 @@ func TestDelay_FailuresAreForgottenOnceTheLaneStaysOnTimePastTheWindow(t *testin
 	f.advance(10 * time.Millisecond)
 	f.complete(f.lastSnapshot(pre), 1)
 	expect(t, tr.failures, 1, "not reset at the completion of a recovery of a late lane's gap")
-	f.runWithAlives(f.m.settings.maxInactivity + 2*time.Second)
+	f.runWithAlives(settleWindows*f.m.settings.maxInactivity + 2*time.Second)
 	expect(t, tr.failures, 0, "reset once the lane stayed on time")
 	expect(t, tr.settleUntil, time.Duration(0), "the window is over")
 	// late again after the window: no failure
-	f.advance(time.Second)
+	f.runWithAlives(lateBy + time.Second)
 	f.live(1, pre, lateBy)
 	f.advance(10 * time.Millisecond)
 	f.advance(time.Second)
@@ -363,7 +426,7 @@ func TestDelay_PlainCompletionEndsTheWindow(t *testing.T) {
 	f.unsubscribed(pre)
 	f.complete(f.lastSnapshot(pre), 1)
 	expect(t, tr.settleUntil, time.Duration(0), "a plain completion ends the window")
-	f.advance(time.Second)
+	f.runWithAlives(lateBy + time.Second)
 	f.live(1, pre, lateBy)
 	f.advance(10 * time.Millisecond)
 	f.advance(time.Second)
@@ -382,4 +445,25 @@ func TestDelay_OnTimeAgainTakesAnUpProducerDown(t *testing.T) {
 	f.m.tick()
 	expect(t, f.m.byID[pre].down, true, "down while the recovery is under way")
 	expect(t, f.m.byID[pre].cause, causeProcessingDelay, "cause")
+}
+
+// A recovery that ends without completing may have replayed part of what it was asked
+// for: what was generated before it ended is queued behind that, as behind a completed
+// one, and sets no start either.
+func TestDelay_MessagesQueuedBehindARecoveryThatFailedSetNoStart(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	queued := f.now()
+	f.runWithAlives(time.Minute)
+	f.refuse(r)
+	for range 5 {
+		f.advance(time.Second)
+		f.processed(1, pre, queued.Add(10*time.Second), 0)
+	}
+	f.advance(10 * time.Millisecond)
+	l := laneOf(f, 1, pre)
+	expect(t, l.late, true, "late for the status")
+	expect(t, l.lateSet, false, "no start")
 }
