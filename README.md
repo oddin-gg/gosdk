@@ -594,6 +594,21 @@ What a client that relied on the earlier behaviour will see differently:
   alive-inactivity check. Is: a second, and the inactivity check counts from the
   opening of the feed.
 
+### Message bodies
+
+A message body is limited to 8 MiB. From the next version on the SDK also accepts
+gzip-encoded bodies: a delivery whose AMQP content encoding is `gzip` (compared
+without regard to case, surrounding white space ignored) is decoded before
+anything reads it, and everything downstream, including the raw message of the
+envelopes, holds the decoded bytes. The body must be exactly one gzip member with
+nothing after it, and its decoded size must be within the message size limit.
+Any other content encoding leaves the body as it is. A gzip body that is damaged,
+cut short, holds more than one member or trailing bytes, or decodes to more than
+the limit is delivered as an unparsable message, like a malformed plain body: its
+raw message is the body as received (for a decoded size over the limit, the
+first 64 KiB of the decoded bytes, as for a plain body over the limit), and the
+log holds the reason, never the body.
+
 ### Memory bound
 
 The per-entity caches are size-capped LRUs with a 12 h TTL; none of the

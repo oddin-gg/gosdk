@@ -291,6 +291,13 @@ go func() {
 > cancelling it later does not close the subscription; use
 > `sub.Close(ctx)`.
 
+> **Gzip-encoded bodies.** From the next version on, a delivery whose AMQP
+> content encoding is `gzip` is decoded by the SDK before anything parses
+> it (one gzip member, decoded size within the 8 MiB message size limit);
+> `RawMessage()` then holds the decoded bytes. A gzip body that cannot be
+> decoded within those rules becomes an `UnparsableMessage` whose raw
+> message is the body as received.
+
 ```go
 
 go func() {
