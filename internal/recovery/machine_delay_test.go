@@ -1472,3 +1472,89 @@ func TestNet_LateStartWellInsideTheWindowIsResetAsBefore(t *testing.T) {
 	expect(t, f.lagging(1), false, "the session lags")
 	expect(t, f.logCount(notResetOutsideWindow), 0, "warnings of a reset not made")
 }
+
+// ---- orderings the machine cannot tell apart
+
+// The consuming goroutine and the actor are two: the machine reads a delivery's take
+// stamp, and the order in which the actor handles facts. Three orderings cannot be told
+// from the right one without the transport tagging each delivery with its queue and each
+// completion with the consumer's own stamp. Each costs one delay recovery that is not
+// asked for, or one sent into a backlog, and leaves the lane and the producer in a normal
+// state: these tests pin where each ends.
+
+// A delivery of the replacement queue handled before the fact that announces the queue
+// is not evidence: the delay it showed is not kept, the recovery of the loss is asked
+// for as for any other, and the producer is up once it completes.
+func TestDelay_DeliveryOfTheNewQueueHandledBeforeItsAnnouncementEndsInANormalState(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	f.m.channelLost(sid(1))
+	generated := f.now().Add(-lateBy)
+	f.m.processed(sid(1), pre, generated, generated, f.stamp(), 0) // taken on the new queue
+	f.m.channelReopened(sid(1))
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet, false, "the delay it showed is not kept")
+	r := f.lastSnapshot(pre)
+	expect(t, f.inFlight(pre), r.requestID, "the recovery of the loss is asked for")
+	f.complete(r, 1)
+	f.advance(10 * time.Millisecond)
+	expect(t, tr.down, false, "up")
+	expect(t, f.m.hasGaps(tr) || tr.active != nil, false, "nothing is left")
+}
+
+// A live message taken after the consumer saw snapshot_complete, and handled after the
+// actor did, is judged by the replay that ended at the actor's now: it is behind it.
+// The delay it showed is not kept, and the lane ends on time with the producer up.
+func TestDelay_LiveMessageTakenBeforeTheCompletionWasHandledEndsInANormalState(t *testing.T) {
+	f := upWith(t, all)
+	quietFor(f, 30*time.Second)
+	tr := f.m.byID[pre]
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	quietFor(f, 5*time.Second)
+	generated := f.now()
+	quietFor(f, 25*time.Second)
+	taken := f.stamp()
+	f.snapshotComplete(1, pre, r.requestID) // the actor handles it now
+	f.m.processed(sid(1), pre, generated, generated, taken, 0)
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet, false, "behind the replay that ended at the actor's now")
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, tr.down, false, "up")
+	expect(t, f.m.hasGaps(tr) || tr.active != nil, false, "nothing is left")
+}
+
+// A late sample still queued when a waiting delay recovery's backoff ends: the recovery
+// goes out into the backlog, and covers the gap, so the late start the sample sets is
+// kept. The producer stays down when it completes, and one more recovery follows once
+// the lane is on time, after which the producer is up.
+func TestDelay_LateSampleHandledAfterTheBackoffEndedEndsInANormalState(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	tr.retryAt = f.m.mono() + 10*time.Second
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	l := laneOf(f, 1, pre)
+	expect(t, l.gap != nil && l.gap.onlyLate, true, "the gap waits for its backoff")
+	taken := f.stamp()
+	generated := f.now().Add(-lateBy)
+	quietFor(f, 15*time.Second) // the backoff ends and the recovery goes out
+	r := f.lastSnapshot(pre)
+	expect(t, f.inFlight(pre), r.requestID, "sent before the sample was handled")
+	f.m.processed(sid(1), pre, generated, generated, taken, 0)
+	expect(t, l.lateSet, true, "the late start is kept")
+	f.complete(r, 1)
+	expect(t, tr.down, true, "down: the late start is not recovered")
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	second := f.lastSnapshot(pre)
+	expect(t, second.requestID != r.requestID, true, "one more recovery once on time")
+	f.complete(second, 1)
+	expect(t, tr.down, false, "up")
+	expect(t, f.m.hasGaps(tr) || tr.active != nil || f.m.anyLateStart(tr), false, "nothing is left")
+}

@@ -571,6 +571,20 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   plus `WithAMQPPrefetch` is itself cut at its head, and no recovery can refill
   that; size the limit for the replay a delay of a few `WithMaxInactivity` makes.
   A queue limit that keeps the age under `WithMaxInactivity` is not seen at all.
+  **Known limits.** The SDK takes each delivery's stamp on the consuming goroutine and
+  handles it on the recovery actor, and it cannot tell three orderings between them from
+  the right one without each delivery carrying its queue's generation and each
+  snapshot_complete the consumer's own stamp: a delivery of a replacement queue that the
+  actor handles before the fact that announces the replacement is not counted as evidence
+  of that queue; a live message the consumer takes between seeing snapshot_complete and
+  the actor handling it is counted as queued behind the replay; and a late message still
+  queued when the backoff of a waiting delay recovery ends is handled after the recovery
+  was sent. Each costs one delay recovery that is not asked for, or one that is sent into
+  a backlog, and the subscription and the producer end in the normal state, up once the
+  recoveries complete. A replay that another client asks for on a shared feed delays this
+  client's live messages as a local replay does, but the SDK knows only its own requests:
+  it takes that delay for possible loss, and one recovery follows when the subscription is
+  on time again.
 - **The clock.** The actor looks at the clock once a second, so deadlines and
   backoffs are exact to about a second; a producer that sends no alive within
   `WithMaxInactivity` of the feed opening is reported down with
