@@ -1182,58 +1182,146 @@ func TestNet_LateStartWellInsideTheWindowIsResetAsBefore(t *testing.T) {
 	expect(t, f.logCount(notResetOutsideWindow), 0, "warnings of a reset not made")
 }
 
-// ---- orderings the machine cannot tell apart
+// ---- the order of the facts is not the order of the deliveries
 
-// The consuming goroutine and the actor are two: the machine reads a delivery's take
-// stamp, and the order in which the actor handles facts. Orderings that cannot be told
-// from the right one without the transport tagging each delivery with its queue and each
-// completion with the consumer's own stamp. Each costs one delay recovery that is not
-// asked for, or one sent into a backlog, and leaves the lane and the producer in a normal
-// state: these tests pin where each ends.
+// The consuming goroutine and the actor are two. Each delivery carries the generation of the
+// queue it was taken from, and a snapshot_complete the stamp it was taken at, so the machine
+// judges a delivery by its own queue and a replay by when it ended for the session, whatever
+// order the facts are handled in. These tests post them in the wrong order, with their true
+// generations and stamps.
 
-// A delivery of the replacement queue handled before the fact that announces the queue
-// is not evidence: the delay it showed is not kept, the recovery of the loss is asked
-// for as for any other, and the producer is up once it completes.
-func TestDelay_DeliveryOfTheNewQueueHandledBeforeItsAnnouncementEndsInANormalState(t *testing.T) {
+// A late delivery of the replacement queue, handled before the fact that announces the queue,
+// is evidence of that queue: it records the late start, which the announcement does not take
+// away, and the recoveries bring the producer up.
+func TestDelay_DeliveryOfTheNewQueueHandledBeforeItsAnnouncementIsEvidence(t *testing.T) {
 	f, _ := lateLane(t)
 	tr := f.m.byID[pre]
+	next := f.gen(1) + 1
 	f.lost(1)
+	f.advance(10 * time.Millisecond)
 	generated := f.now().Add(-lateBy)
-	f.m.processed(sid(1), f.gen(1), pre, generated, generated, f.stamp(), 0) // taken on the new queue
-	f.reopened(1)
+	f.m.processed(sid(1), next, pre, generated, generated, f.stamp(), 0) // taken on the new queue
 	l := laneOf(f, 1, pre)
-	expect(t, l.lateSet, false, "the delay it showed is not kept")
+	expect(t, l.lateSet, true, "a late start of the new queue")
+	f.advance(10 * time.Millisecond)
+	f.reopened(1) // the announcement, handled after
+	expect(t, l.lateSet, true, "the announcement keeps it")
 	r := f.lastSnapshot(pre)
 	expect(t, f.inFlight(pre), r.requestID, "the recovery of the loss is asked for")
 	f.complete(r, 1)
+	expect(t, tr.down, true, "down: the late start is not recovered")
+	f.advance(time.Second)
+	f.live(1, pre, time.Second) // on time again
+	f.advance(10 * time.Millisecond)
+	second := f.lastSnapshot(pre)
+	expect(t, second.requestID != r.requestID, true, "one more recovery, of what the lateness may have dropped")
+	f.complete(second, 1)
 	f.advance(10 * time.Millisecond)
 	expect(t, tr.down, false, "up")
-	expect(t, f.m.hasGaps(tr) || tr.active != nil, false, "nothing is left")
+	expect(t, f.m.hasGaps(tr) || tr.active != nil || f.m.anyLateStart(tr), false, "nothing is left")
+}
+
+// A late delivery of the replacement queue handled before the loss of the old one is, and
+// not only before its announcement, is evidence too, and the loss does not take it away.
+func TestDelay_DeliveryOfTheNewQueueHandledBeforeTheLossOfTheOldIsKept(t *testing.T) {
+	f, _ := lateLane(t)
+	next := f.gen(1) + 1
+	generated := f.now().Add(-lateBy)
+	l := laneOf(f, 1, pre)
+	f.advance(10 * time.Millisecond)
+	f.m.processed(sid(1), next, pre, generated, generated, f.stamp(), 0)
+	expect(t, l.evGen, next, "evidence of the new queue")
+	f.lost(1)
+	expect(t, l.lateSet, true, "the loss of the old queue keeps it")
+	expect(t, l.taken, true, "and the take")
+}
+
+// While a reset is under way the queue the machine knows is the one being replaced: a
+// delivery of it is no evidence, one of a later generation is that of the replacement, also
+// when it is handled before the reset is reported done; after it, only the old one is not.
+func TestDelay_DeliveriesWhileAResetIsUnderWayAreJudgedByTheirQueue(t *testing.T) {
+	f, _ := upWithAliveTaken(t)
+	l := laneOf(f, 1, pre)
+	old := f.gen(1)
+	f.m.session(sid(1)).underway = 1
+	lastAt := l.lastAt
+	f.advance(10 * time.Millisecond)
+	f.m.processed(sid(1), old, pre, f.now(), f.now(), f.stamp(), 0)
+	expect(t, l.lastAt, lastAt, "the queue being replaced is no evidence")
+	f.advance(10 * time.Millisecond)
+	f.m.processed(sid(1), old+1, pre, f.now(), f.now(), f.stamp(), 0)
+	expect(t, l.lastAt > lastAt, true, "the replacement is, handled before the reset is done")
+	f.resetDoneOf(sid(1), 1, true)
+	lastAt = l.lastAt
+	f.advance(10 * time.Millisecond)
+	f.m.processed(sid(1), old, pre, f.now(), f.now(), f.stamp(), 0)
+	expect(t, l.lastAt, lastAt, "the old queue stays gone once the reset is done")
+	f.m.processed(sid(1), f.gen(1), pre, f.now(), f.now(), f.stamp(), 0)
+	expect(t, l.lastAt > lastAt, true, "the new one is evidence")
+}
+
+// A late delivery of the queue that was lost, handled after the replacement is announced, is
+// not evidence of the new one, taken before the announcement was handled or after.
+func TestDelay_DeliveryOfTheOldQueueHandledAfterTheRebindIsNotEvidence(t *testing.T) {
+	for _, takenAfter := range []bool{false, true} {
+		f, _ := lateLane(t)
+		old := f.gen(1)
+		taken := f.stamp()
+		generated := f.now().Add(-lateBy)
+		f.advance(10 * time.Millisecond)
+		f.lost(1)
+		f.reopened(1)
+		if takenAfter {
+			f.advance(10 * time.Millisecond)
+			taken = f.stamp() // the stamp alone would say the new queue
+		}
+		f.m.processed(sid(1), old, pre, generated, generated, taken, 0)
+		l := laneOf(f, 1, pre)
+		expect(t, l.lateSet, false, fmt.Sprintf("no start from a queue that is gone (taken after the rebind: %v)", takenAfter))
+		expect(t, l.taken, false, "no take")
+		expect(t, l.hasAge, false, "no age")
+	}
 }
 
 // A live message taken after the consumer saw snapshot_complete, and handled after the
-// actor did, is judged by the replay that ended at the actor's now: it is behind it.
-// The delay it showed is not kept, and the lane ends on time with the producer up.
-func TestDelay_LiveMessageTakenBeforeTheCompletionWasHandledEndsInANormalState(t *testing.T) {
-	f := upWith(t, all)
-	quietFor(f, 30*time.Second)
-	tr := f.m.byID[pre]
-	f.unsubscribed(pre)
-	r := f.lastSnapshot(pre)
-	f.accept(r)
-	quietFor(f, 5*time.Second)
-	generated := f.now()
-	quietFor(f, 25*time.Second)
-	taken := f.stamp()
-	f.snapshotComplete(1, pre, r.requestID) // the actor handles it now
-	f.m.processed(sid(1), f.gen(1), pre, generated, generated, taken, 0)
-	l := laneOf(f, 1, pre)
-	expect(t, l.lateSet, false, "behind the replay that ended at the actor's now")
-	f.advance(time.Second)
-	f.live(1, pre, time.Second)
-	f.advance(10 * time.Millisecond)
-	expect(t, tr.down, false, "up")
-	expect(t, f.m.hasGaps(tr) || tr.active != nil, false, "nothing is left")
+// actor did however late, is not behind the replay: it records the late start. One taken before
+// the marker is, and records nothing.
+func TestDelay_LiveMessageTakenAfterTheMarkerIsAfterTheReplay(t *testing.T) {
+	for _, afterMarker := range []bool{true, false} {
+		f := upWith(t, all)
+		quietFor(f, 30*time.Second)
+		tr := f.m.byID[pre]
+		f.unsubscribed(pre)
+		r := f.lastSnapshot(pre)
+		f.accept(r)
+		quietFor(f, 5*time.Second)
+		marker := f.stamp() // the consumer takes snapshot_complete
+		var generated time.Time
+		if afterMarker {
+			f.advance(time.Second)
+			generated = f.now() // sent after the replay ended
+		} else {
+			generated = f.now().Add(-time.Second) // queued ahead of the marker
+		}
+		quietFor(f, 25*time.Second)
+		taken := f.stamp()
+		f.m.snapshotComplete(sid(1), pre, r.requestID, marker) // the actor handles it now
+		f.m.processed(sid(1), f.gen(1), pre, generated, generated, taken, 0)
+		l := laneOf(f, 1, pre)
+		expect(t, l.lateSet, afterMarker, fmt.Sprintf("a late start (taken after the marker: %v)", afterMarker))
+		f.advance(time.Second)
+		f.live(1, pre, time.Second)
+		f.advance(10 * time.Millisecond)
+		if afterMarker {
+			// the late start is recovered once the lane is on time
+			second := f.lastSnapshot(pre)
+			expect(t, second.requestID != r.requestID, true, "a recovery of what the lateness may have dropped")
+			f.complete(second, 1)
+			f.advance(10 * time.Millisecond)
+		}
+		expect(t, tr.down, false, "up")
+		expect(t, f.m.hasGaps(tr) || tr.active != nil || f.m.anyLateStart(tr), false, "nothing is left")
+	}
 }
 
 // ---- a replay delays the whole queue
@@ -1580,10 +1668,12 @@ func TestDelay_FlappingConsumerGetsOneDelayRecoveryAMinute(t *testing.T) {
 	expect(t, tr.failures, 0, "no failure count")
 }
 
-// A late sample still queued when a lane's recovery goes out: the recovery goes out on the
-// evidence the machine had, into a backlog it has not seen yet. When the sample is
-// handled the late start is kept, the producer stays down when that recovery completes,
-// and the next recovery follows after the minute, on evidence; the producer is then up.
+// A late sample still queued when the tick sends a lane's delay recovery: the machine had
+// the evidence it had, and the recovery goes out into a backlog it has not seen yet. The
+// actor handles the samples already queued before a tick (see TestActor_Tick...), which
+// leaves only a sample posted after that look; when it is handled the late start is kept,
+// the producer stays down when that recovery completes, and the next recovery follows after
+// the minute, on evidence; the producer is then up.
 func TestDelay_LateSampleHandledAfterTheRecoveryWentOutEndsInANormalState(t *testing.T) {
 	f, _ := lateLane(t)
 	tr := f.m.byID[pre]
@@ -1609,4 +1699,21 @@ func TestDelay_LateSampleHandledAfterTheRecoveryWentOutEndsInANormalState(t *tes
 	f.complete(second, 1)
 	expect(t, tr.down, false, "up")
 	expect(t, f.m.hasGaps(tr) || tr.active != nil || f.m.anyLateStart(tr), false, "nothing is left")
+}
+
+// The same sample handled before the tick: the lane is late when the tick looks, and no
+// recovery goes out into the backlog.
+func TestDelay_LateSampleHandledBeforeTheTickSendsNoRecovery(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	f.advance(time.Second)
+	f.live(1, pre, time.Second) // on time: the evidence
+	taken := f.stamp()
+	generated := f.now().Add(-lateBy)
+	f.m.processed(sid(1), f.gen(1), pre, generated, generated, taken, 0) // the actor handles the queued sample first
+	before := len(f.snapshots(pre))
+	f.advance(10 * time.Millisecond)
+	expect(t, len(f.snapshots(pre)), before, "recoveries asked for")
+	expect(t, laneOf(f, 1, pre).lateSet, true, "the late start is kept")
+	expect(t, tr.down, true, "down")
 }
