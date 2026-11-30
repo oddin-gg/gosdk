@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -235,6 +236,12 @@ func TestProcessDelivery_Gzip_Cap(t *testing.T) {
 	wantUnparsable(t, process(t, c, gzipDelivery(gzipBadRoute, "gzip", recv)), recv[:oversizedRetainBytes])
 }
 
+func reservedFlagBody(good []byte) []byte {
+	b := bytes.Clone(good)
+	b[3] |= 0x20
+	return b
+}
+
 // windows returns every substring of b of n bytes.
 func windows(b []byte, n int) [][]byte {
 	var w [][]byte
@@ -247,15 +254,23 @@ func windows(b []byte, n int) [][]byte {
 // leaks reports every form in which a fragment of at least 8 bytes of src
 // (its first 64 bytes) appears in out: as text, as hex (both cases) and as
 // base64 (windows aligned to 3 bytes so that the encoding is verbatim).
-func leaks(out string, src []byte) []string {
+func leaks(out string, src []byte) []string { return leaksExcept(out, src, nil) }
+
+// leaksExcept is leaks ignoring the 8-byte windows of src that also occur in
+// except (a short compressed body holds its text as literals).
+func leaksExcept(out string, src, except []byte) []string {
 	if len(src) > 64 {
 		src = src[:64]
 	}
 	var found []string
 	for _, w := range windows(src, 8) {
+		if except != nil && bytes.Contains(except, w) {
+			continue
+		}
 		for form, s := range map[string]string{
 			"text": string(w), "quoted": strings.Trim(strconv.Quote(string(w)), `"`),
-			"hex": hex.EncodeToString(w), "HEX": strings.ToUpper(hex.EncodeToString(w)),
+			"quoted twice": strings.Trim(strconv.Quote(strconv.Quote(string(w))), `"`),
+			"hex":          hex.EncodeToString(w), "HEX": strings.ToUpper(hex.EncodeToString(w)),
 			"%v": fmt.Sprintf("%v", w),
 		} {
 			if strings.Contains(out, s) {
@@ -264,6 +279,9 @@ func leaks(out string, src []byte) []string {
 		}
 	}
 	for i := 0; i+9 <= len(src); i += 3 {
+		if except != nil && bytes.Contains(except, src[i:i+9]) {
+			continue
+		}
 		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding} {
 			if s := enc.EncodeToString(src[i : i+9]); strings.Contains(out, s) {
 				found = append(found, "base64 "+s)
@@ -273,11 +291,10 @@ func leaks(out string, src []byte) []string {
 	return found
 }
 
-// The log line of a refused gzip body names the level, the route, the size
-// received and the kind of failure, and holds no fragment of the decoded
-// payload or of the compressed bytes - not even the preview a plain body
-// gets.
-func TestProcessDelivery_Gzip_LogHoldsNoBody(t *testing.T) {
+// The log line of a gzip body that could NOT be decoded names the level, the
+// route, the size received and the kind of failure, and holds nothing of the
+// body: no fragment of the compressed bytes, and no preview.
+func TestProcessDelivery_Gzip_UndecodableBodyLogHoldsNoBody(t *testing.T) {
 	var buf bytes.Buffer
 	c := newConsumerForProcessDelivery()
 	c.logger = log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))
@@ -288,22 +305,21 @@ func TestProcessDelivery_Gzip_LogHoldsNoBody(t *testing.T) {
 	good := gzipBytes(t, marker)
 	broken := bytes.Clone(good)
 	broken[len(broken)-6] ^= 1
-	over := append(bytes.Clone(marker), make([]byte, 9<<20)...)
 	recv := make([]byte, 8<<20+1024)
 	copy(recv, good)
-	badXML := append(bytes.Clone(marker), "<odds_change not closed"...)
 
 	for _, tc := range []struct {
 		name string
 		body []byte
-		src  []byte // the decoded payload, when the decode succeeds
+		src  []byte // the decoded payload, when there is one
 		kind string
 	}{
 		{"received over the limit", recv, marker, "bytes received"},
-		{"decoded over the limit", gzipBytes(t, over), marker, "decoded size over"},
+		{"reserved flag", reservedFlagBody(good), marker, "reserved header flags"},
+		{"cut short", good[:len(good)-3], marker, "stream"},
 		{"damaged stream", broken, marker, "stream"},
+		{"second member", append(bytes.Clone(good), good...), marker, "bytes after the member"},
 		{"trailing bytes", append(bytes.Clone(good), 1, 2, 3, 4, 5, 6, 7, 8, 9), marker, "bytes after the member"},
-		{"malformed XML in a valid member", gzipBytes(t, badXML), badXML, "failed to unmarshall"},
 	} {
 		buf.Reset()
 		qm := process(t, c, gzipDelivery(gzipBadRoute, "gzip", tc.body))
@@ -415,4 +431,84 @@ func TestProcessDelivery_Gzip_RejectedAfterDecodeKeepsDecodedBytes(t *testing.T)
 	c := newConsumerForProcessDelivery()
 	wantUnparsable(t, process(t, c, gzipDelivery(gzipBadRoute, "", []byte(oddsChangeXML))), []byte(oddsChangeXML))
 	wantUnparsable(t, process(t, c, gzipDelivery(gzipBadRoute, "gzip", gzipBytes(t, []byte(oddsChangeXML)))), []byte(oddsChangeXML))
+}
+
+// logOf runs one delivery and returns its log output.
+func logOf(t *testing.T, d amqp.Delivery) string {
+	t.Helper()
+	var buf bytes.Buffer
+	c := newConsumerForProcessDelivery()
+	c.logger = log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))
+	if qm := process(t, c, d); qm.UnparsableMessage == nil {
+		t.Fatal("not unparsable")
+	}
+	return buf.String()
+}
+
+var (
+	logTime     = regexp.MustCompile(`^time=\S+ `)
+	logGzipAddn = regexp.MustCompile(` gzip received=\d+`)
+	logLenSum   = regexp.MustCompile(` len=\d+ sha256=[0-9a-f]+`)
+)
+
+// The log line of a gzip body that WAS decoded is the line of its plain twin
+// (the bounded preview of the decoded bytes), apart from the size received it
+// adds; it is bounded and holds no fragment of the compressed bytes.
+func TestProcessDelivery_Gzip_DecodedBodyLogIsThePlainTwinLine(t *testing.T) {
+	marker := []byte("ZQXMARKER-0123456789-abcdefghijklmno")
+	cases := map[string]struct {
+		decoded []byte
+		route   string
+	}{
+		"malformed XML":             {append(bytes.Clone(marker), "<odds_change not closed"...), gzipBadRoute},
+		"unknown root":              {[]byte(`<unknown_root timestamp="1" product="1"/>`), gzipBadRoute},
+		"identity mismatch":         {[]byte(oddsChangeXML), gzipBadRoute},
+		"required attribute absent": {[]byte(`<alive timestamp="1777832981632" product="2"/>`), gzipBadRoute},
+	}
+	for name, tc := range cases {
+		plain := logOf(t, gzipDelivery(tc.route, "", tc.decoded))
+		body := gzipBytes(t, tc.decoded)
+		gz := logOf(t, gzipDelivery(tc.route, "GZIP", body))
+		if !strings.Contains(gz, fmt.Sprintf("gzip received=%d", len(body))) {
+			t.Errorf("%s: the gzip line does not say the size received: %s", name, gz)
+		}
+		norm := func(s string) string { return logGzipAddn.ReplaceAllString(logTime.ReplaceAllString(s, ""), "") }
+		if norm(gz) != norm(plain) {
+			t.Errorf("%s: gzip line differs from the plain twin\n gzip:  %s\n plain: %s", name, gz, plain)
+		}
+		if len(gz) > 1024 {
+			t.Errorf("%s: line is %d bytes", name, len(gz))
+		}
+		for _, f := range leaksExcept(gz, body, tc.decoded) {
+			t.Errorf("%s: the line holds a fragment of the compressed bytes as %s", name, f)
+		}
+	}
+
+	// Decoded over the limit: the plain path previews the body over the
+	// limit; the gzip line carries the same bounded preview of the decoded
+	// prefix (its length is the limit plus one, all that was decoded).
+	over := append(bytes.Clone(marker), make([]byte, 9<<20)...)
+	body := gzipBytes(t, over)
+	gz := logOf(t, gzipDelivery(gzipBadRoute, "gzip", body))
+	plain := logOf(t, gzipDelivery(gzipBadRoute, "", over))
+	// Apart from the length and hash of what was decoded (all of the plain
+	// body; the limit plus one byte of the gzip one) and the size received,
+	// the line is the plain one.
+	norm := func(s string) string {
+		return logLenSum.ReplaceAllString(logGzipAddn.ReplaceAllString(logTime.ReplaceAllString(s, ""), ""), "")
+	}
+	gzNorm := strings.Replace(norm(gz), "(decoded size over 8388608 bytes)", "(N bytes)", 1)
+	plainNorm := regexp.MustCompile(`\(\d+ bytes\)`).ReplaceAllString(norm(plain), "(N bytes)")
+	if !strings.Contains(gz, "level=ERROR") || !strings.Contains(gz, "decoded size over") || !strings.Contains(gz, fmt.Sprintf("gzip received=%d", len(body))) {
+		t.Errorf("decoded over the limit: unexpected line: %s", gz)
+	}
+	if gzNorm != plainNorm {
+		t.Errorf("decoded over the limit: line differs from the plain twin\n gzip:  %s\n plain: %s", gzNorm, plainNorm)
+	}
+	if len(gz) > 2048 {
+		t.Errorf("decoded over the limit: line is %d bytes", len(gz))
+	}
+	for _, f := range leaks(gz, body) {
+		t.Errorf("decoded over the limit: fragment of the compressed bytes as %s", f)
+	}
 }

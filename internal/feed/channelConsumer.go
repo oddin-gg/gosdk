@@ -1241,7 +1241,9 @@ func (c *ChannelConsumer) deliveryBody(d amqp.Delivery) (body, rawOnError []byte
 	case err == nil:
 		return decoded, retainedBody(decoded), nil
 	case errors.Is(err, feedXML.ErrPayloadTooLarge) && len(decoded) > 0:
-		return d.Body, retainedBody(decoded), err
+		// Decoded over the limit: body is the decoded prefix (limit+1
+		// bytes), which the caller previews in its log like a plain body.
+		return decoded, retainedBody(decoded), err
 	default:
 		return d.Body, retainedBody(d.Body), err
 	}
@@ -1282,13 +1284,13 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 	// envelopes, replay) works on body. A body that cannot be decoded keeps
 	// the bytes as received (bodyErr is set, see below).
 	body, rawOnError, bodyErr := c.deliveryBody(d)
-	// What a log line says about the body: the bounded escaped prefix for a
-	// plain body; for a gzip delivery only sizes and a hash, never any of
-	// the decoded or the compressed bytes.
+	// What a log line says about a body that was read: the bounded escaped
+	// prefix of the (decoded) body, as for a plain body; a gzip delivery adds
+	// the size received.
 	bodyLog := func() string { return utils.PayloadPreview(body) }
 	if len(d.Body) > 0 && feedXML.IsGzipEncoding(d.ContentEncoding) {
 		bodyLog = func() string {
-			return fmt.Sprintf("gzip, %d bytes received, decoded %s", len(d.Body), utils.PayloadDigest(body))
+			return utils.PayloadPreview(body) + fmt.Sprintf(" gzip received=%d", len(d.Body))
 		}
 	}
 
@@ -1323,10 +1325,17 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 	queueMessage := &types.QueueMessage{}
 
 	if bodyErr != nil {
-		// Bounded diagnostics: the reason only, never the body (it is
-		// compressed, untrusted and may be large). Same event, level and
-		// ack behaviour as an unparsable plain body.
-		c.logger.WithField("err", utils.ErrorPreview(bodyErr)).Errorf("failed to decode gzip body route %s (%d bytes received)", utils.RoutePreview(d.RoutingKey), len(d.Body))
+		// Bounded diagnostics. Same event, level and ack behaviour as an
+		// unparsable plain body.
+		if errors.Is(bodyErr, feedXML.ErrPayloadTooLarge) && len(d.Body) <= feedXML.MaxFeedMessageBytes {
+			// Decoded over the limit: what the plain path logs for a body
+			// over the limit - the bounded preview - of the decoded prefix.
+			c.logger.WithField("err", utils.ErrorPreview(bodyErr)).Errorf("failed to unmarshall route %s %s", utils.RoutePreview(d.RoutingKey), bodyLog())
+		} else {
+			// Could not be decoded: reason, route and size only, nothing
+			// of the body.
+			c.logger.WithField("err", utils.ErrorPreview(bodyErr)).Errorf("failed to decode gzip body route %s (%d bytes received)", utils.RoutePreview(d.RoutingKey), len(d.Body))
+		}
 		queueMessage.UnparsableMessage = c.feedMessageFactory.BuildUnparsableMessage(ctx, &types.FeedMessage{
 			BasicFeedMessage: types.BasicFeedMessage{
 				RawMessage: rawOnError,

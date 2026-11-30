@@ -609,8 +609,11 @@ sizes are checked: a body received over the limit is not decoded and its raw
 message holds the first 64 KiB of the bytes as received; a body that decodes to
 more than the limit has a raw message of the first 64 KiB of the decoded bytes
 (as a plain body over the limit has); any other gzip failure keeps the bytes as
-received. The log holds the reason, never the body, and nothing it derives from
-the body is logged beyond a few hundred bytes.
+received. The log line of a gzip body that cannot be decoded holds the route, the size
+received and the reason, nothing of the body; once a body is decoded its log
+lines are those of a plain body (a bounded escaped preview of the decoded bytes,
+plus the size received), and an error derived from a body is cut to a few
+hundred bytes.
 
 An unparsable message within the limit keeps its whole raw message, so a body of
 almost 8 MiB that cannot be parsed is retained whole, a gzip one included: the

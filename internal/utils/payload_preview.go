@@ -35,13 +35,6 @@ func PayloadPreview(b []byte) string {
 	return fmt.Sprintf("len=%d sha256=%x preview=%s%s", len(b), sum[:8], strconv.Quote(string(preview)), truncated)
 }
 
-// PayloadDigest renders a payload for logging WITHOUT any of its content:
-// the total length and a SHA-256 prefix, enough to correlate occurrences.
-func PayloadDigest(b []byte) string {
-	sum := sha256.Sum256(b)
-	return fmt.Sprintf("len=%d sha256=%x", len(b), sum[:8])
-}
-
 // routePreviewBytes bounds the escaped routing-key form included in
 // diagnostic logs. AMQP shortstr allows up to 255 bytes; the bound is
 // belt-and-braces against pathological keys.
