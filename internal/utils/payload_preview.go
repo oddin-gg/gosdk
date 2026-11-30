@@ -35,6 +35,13 @@ func PayloadPreview(b []byte) string {
 	return fmt.Sprintf("len=%d sha256=%x preview=%s%s", len(b), sum[:8], strconv.Quote(string(preview)), truncated)
 }
 
+// PayloadDigest renders a payload for logging WITHOUT any of its content:
+// the total length and a SHA-256 prefix, enough to correlate occurrences.
+func PayloadDigest(b []byte) string {
+	sum := sha256.Sum256(b)
+	return fmt.Sprintf("len=%d sha256=%x", len(b), sum[:8])
+}
+
 // routePreviewBytes bounds the escaped routing-key form included in
 // diagnostic logs. AMQP shortstr allows up to 255 bytes; the bound is
 // belt-and-braces against pathological keys.
@@ -73,6 +80,26 @@ func IdentifierPreview(id string) string {
 		truncated = "…"
 	}
 	return fmt.Sprintf("%s%s (len=%d)", strconv.Quote(prefix), truncated, len(id))
+}
+
+// errorPreviewBytes bounds the escaped error text included in a log line.
+const errorPreviewBytes = 256
+
+// ErrorPreview renders an error derived from an untrusted payload for
+// logging: the error text cut to errorPreviewBytes bytes and escaped via
+// strconv.Quote, plus the full length when it was cut. Decoder errors can
+// carry a whole attribute value (a strconv.NumError holds its input), and
+// the payload may be up to the feed message size limit, so logging err
+// itself is unbounded; CR/LF or terminal escapes cannot forge log lines.
+func ErrorPreview(err error) string {
+	if err == nil {
+		return `""`
+	}
+	msg := err.Error()
+	if len(msg) <= errorPreviewBytes {
+		return strconv.Quote(msg)
+	}
+	return fmt.Sprintf("%s… (len=%d)", strconv.Quote(msg[:errorPreviewBytes]), len(msg))
 }
 
 // EnsureXMLEOF consumes dec's remaining token stream, permitting only

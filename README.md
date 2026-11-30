@@ -604,10 +604,19 @@ envelopes, holds the decoded bytes. The body must be exactly one gzip member wit
 nothing after it, and its decoded size must be within the message size limit.
 Any other content encoding leaves the body as it is. A gzip body that is damaged,
 cut short, holds more than one member or trailing bytes, or decodes to more than
-the limit is delivered as an unparsable message, like a malformed plain body: its
-raw message is the body as received (for a decoded size over the limit, the
-first 64 KiB of the decoded bytes, as for a plain body over the limit), and the
-log holds the reason, never the body.
+the limit is delivered as an unparsable message, like a malformed plain body. Both
+sizes are checked: a body received over the limit is not decoded and its raw
+message holds the first 64 KiB of the bytes as received; a body that decodes to
+more than the limit has a raw message of the first 64 KiB of the decoded bytes
+(as a plain body over the limit has); any other gzip failure keeps the bytes as
+received. The log holds the reason, never the body, and nothing it derives from
+the body is logged beyond a few hundred bytes.
+
+An unparsable message within the limit keeps its whole raw message, so a body of
+almost 8 MiB that cannot be parsed is retained whole, a gzip one included: the
+feed is trusted not to send such bodies. A reader that stops reading while the
+subscription buffer (256 messages by default) fills could hold about 2 GiB that
+way, from a few MiB of gzip traffic on the wire.
 
 ### Memory bound
 

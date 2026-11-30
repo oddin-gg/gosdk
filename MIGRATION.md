@@ -295,8 +295,11 @@ go func() {
 > content encoding is `gzip` is decoded by the SDK before anything parses
 > it (one gzip member, decoded size within the 8 MiB message size limit);
 > `RawMessage()` then holds the decoded bytes. A gzip body that cannot be
-> decoded within those rules becomes an `UnparsableMessage` whose raw
-> message is the body as received.
+> decoded within those rules becomes an `UnparsableMessage`. Both sizes
+> are checked: a body received over the limit is not decoded and its raw
+> message is the first 64 KiB of the bytes as received; a body that decodes
+> to more than the limit has the first 64 KiB of the decoded bytes as its
+> raw message; any other gzip failure keeps the body as received.
 
 ```go
 

@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -107,16 +109,20 @@ func TestProcessDelivery_OtherEncodingsTakeThePlainPath(t *testing.T) {
 }
 
 // The ack and the epoch handling are those of the plain twin: the envelope
-// of a gzip delivery carries the ack and fires the delivery's Ack once.
+// of a gzip delivery carries the ack and fires the delivery's Ack once, for
+// a message that parses and for one that is unparsable.
 func TestConsume_Gzip_AckLikePlainTwin(t *testing.T) {
 	for _, tc := range []struct {
-		route string
-		body  []byte
+		name     string
+		route    string
+		body     []byte
+		wantGood bool
 	}{
-		{gzipTestRoute, gzipBytes(t, []byte(oddsChangeXML))},
-		{gzipBadRoute, gzipBytes(t, []byte(oddsChangeXML))[:30]},
+		{"valid", gzipTestRoute, gzipBytes(t, []byte(oddsChangeXML)), true},
+		{"corrupt", gzipBadRoute, gzipBytes(t, []byte(oddsChangeXML))[:30], false},
 	} {
 		c := newDrainTestConsumer()
+		c.sportIDPrefix = "od:sport:" // without it the sport id of the event route is rejected
 		ack := &countingAcknowledger{}
 		deliveries := make(chan amqp.Delivery, 1)
 		d := gzipDelivery(tc.route, "gzip", tc.body)
@@ -129,19 +135,24 @@ func TestConsume_Gzip_AckLikePlainTwin(t *testing.T) {
 		select {
 		case env = <-c.outgoing:
 		case <-time.After(2 * time.Second):
-			t.Fatal("not admitted")
+			t.Fatalf("%s: not admitted", tc.name)
 		}
 		close(c.drainCh)
 		<-done
 		if env.Msg == nil || env.Ack == nil {
-			t.Fatal("envelope without message or ack")
+			t.Fatalf("%s: envelope without message or ack", tc.name)
+		}
+		if tc.wantGood {
+			wantParsed(t, env.Msg, []byte(oddsChangeXML))
+		} else if env.Msg.UnparsableMessage == nil || env.Msg.FeedMessage != nil {
+			t.Fatalf("%s: want an unparsable envelope, got %+v", tc.name, env.Msg)
 		}
 		if ack.acks.Load() != 0 || ack.nacks.Load() != 0 {
-			t.Fatal("consumer acked or nacked on admission")
+			t.Fatalf("%s: consumer acked or nacked on admission", tc.name)
 		}
 		env.Ack()
 		if ack.acks.Load() != 1 || ack.nacks.Load() != 0 {
-			t.Fatalf("acks %d nacks %d", ack.acks.Load(), ack.nacks.Load())
+			t.Fatalf("%s: acks %d nacks %d", tc.name, ack.acks.Load(), ack.nacks.Load())
 		}
 	}
 }
@@ -224,56 +235,178 @@ func TestProcessDelivery_Gzip_Cap(t *testing.T) {
 	wantUnparsable(t, process(t, c, gzipDelivery(gzipBadRoute, "gzip", recv)), recv[:oversizedRetainBytes])
 }
 
-// The log line of a refused body holds no body bytes, in any form, at any
-// level.
+// windows returns every substring of b of n bytes.
+func windows(b []byte, n int) [][]byte {
+	var w [][]byte
+	for i := 0; i+n <= len(b); i++ {
+		w = append(w, b[i:i+n])
+	}
+	return w
+}
+
+// leaks reports every form in which a fragment of at least 8 bytes of src
+// (its first 64 bytes) appears in out: as text, as hex (both cases) and as
+// base64 (windows aligned to 3 bytes so that the encoding is verbatim).
+func leaks(out string, src []byte) []string {
+	if len(src) > 64 {
+		src = src[:64]
+	}
+	var found []string
+	for _, w := range windows(src, 8) {
+		for form, s := range map[string]string{
+			"text": string(w), "quoted": strings.Trim(strconv.Quote(string(w)), `"`),
+			"hex": hex.EncodeToString(w), "HEX": strings.ToUpper(hex.EncodeToString(w)),
+			"%v": fmt.Sprintf("%v", w),
+		} {
+			if strings.Contains(out, s) {
+				found = append(found, form+" "+s)
+			}
+		}
+	}
+	for i := 0; i+9 <= len(src); i += 3 {
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding} {
+			if s := enc.EncodeToString(src[i : i+9]); strings.Contains(out, s) {
+				found = append(found, "base64 "+s)
+			}
+		}
+	}
+	return found
+}
+
+// The log line of a refused gzip body names the level, the route, the size
+// received and the kind of failure, and holds no fragment of the decoded
+// payload or of the compressed bytes - not even the preview a plain body
+// gets.
 func TestProcessDelivery_Gzip_LogHoldsNoBody(t *testing.T) {
 	var buf bytes.Buffer
 	c := newConsumerForProcessDelivery()
 	c.logger = log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))
 
-	secret := []byte("SECRETPAYLOAD-0123456789-abcdefghijkl")
-	good := gzipBytes(t, secret)
+	// 36 bytes at the START of the decoded body, a multiple of 3 so that its
+	// base64 form is verbatim.
+	marker := []byte("ZQXMARKER-0123456789-abcdefghijklmno")
+	good := gzipBytes(t, marker)
 	broken := bytes.Clone(good)
 	broken[len(broken)-6] ^= 1
-	over := make([]byte, 64<<20)
-	copy(over, secret)
-	bodies := map[string][]byte{
-		"crc":       broken,
-		"cut":       good[:len(good)-3],
-		"trailing":  append(bytes.Clone(good), 1, 2, 3),
-		"too large": gzipBytes(t, over),
-	}
-	for name, body := range bodies {
+	over := append(bytes.Clone(marker), make([]byte, 9<<20)...)
+	recv := make([]byte, 8<<20+1024)
+	copy(recv, good)
+	badXML := append(bytes.Clone(marker), "<odds_change not closed"...)
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+		src  []byte // the decoded payload, when the decode succeeds
+		kind string
+	}{
+		{"received over the limit", recv, marker, "bytes received"},
+		{"decoded over the limit", gzipBytes(t, over), marker, "decoded size over"},
+		{"damaged stream", broken, marker, "stream"},
+		{"trailing bytes", append(bytes.Clone(good), 1, 2, 3, 4, 5, 6, 7, 8, 9), marker, "bytes after the member"},
+		{"malformed XML in a valid member", gzipBytes(t, badXML), badXML, "failed to unmarshall"},
+	} {
 		buf.Reset()
-		qm := process(t, c, gzipDelivery(gzipBadRoute, "gzip", body))
+		qm := process(t, c, gzipDelivery(gzipBadRoute, "gzip", tc.body))
 		if qm.UnparsableMessage == nil {
-			t.Fatalf("%s: not unparsable", name)
+			t.Fatalf("%s: not unparsable", tc.name)
 		}
 		out := buf.String()
-		if out == "" {
-			t.Fatalf("%s: no log line", name)
+		if lines := strings.Split(strings.TrimSpace(out), "\n"); len(lines) != 1 {
+			t.Fatalf("%s: %d log lines, want 1: %q", tc.name, len(lines), out)
 		}
-		forms := map[string]string{
-			"secret": string(secret), "body": string(body),
-			"hex": hex.EncodeToString(body), "HEX": strings.ToUpper(hex.EncodeToString(body)),
-			"b64": base64.StdEncoding.EncodeToString(body), "b64url": base64.URLEncoding.EncodeToString(body),
-			"b64raw": base64.RawStdEncoding.EncodeToString(body),
-			"%v":     fmt.Sprintf("%v", body), "%x": fmt.Sprintf("%x", body), "%q": fmt.Sprintf("%q", body),
-			"secret hex": hex.EncodeToString(secret), "secret b64": base64.StdEncoding.EncodeToString(secret),
-			"secret %v": fmt.Sprintf("%v", secret),
+		if !strings.Contains(out, "level=ERROR") {
+			t.Errorf("%s: not logged at error level: %s", tc.name, out)
 		}
-		for form, s := range forms {
-			if s != "" && strings.Contains(out, s) {
-				t.Errorf("%s: log holds the body as %s", name, form)
-			}
+		if !strings.Contains(out, "alive.-.-.-.-") {
+			t.Errorf("%s: the line does not name the route: %s", tc.name, out)
 		}
-		// Not even a prefix of the body in either encoding.
-		for _, p := range []string{hex.EncodeToString(body[:12]), fmt.Sprintf("%v", body[:12]), fmt.Sprintf("%q", body[:12])} {
-			if strings.Contains(out, p) {
-				t.Errorf("%s: log holds a body prefix %q", name, p)
-			}
+		if want := strconv.Itoa(len(tc.body)) + " bytes received"; !strings.Contains(out, want) {
+			t.Errorf("%s: the line does not say %q: %s", tc.name, want, out)
+		}
+		if !strings.Contains(out, tc.kind) {
+			t.Errorf("%s: the line does not name the failure kind %q: %s", tc.name, tc.kind, out)
+		}
+		for _, f := range leaks(out, tc.src) {
+			t.Errorf("%s: the log holds a fragment of the decoded payload as %s", tc.name, f)
+		}
+		for _, f := range leaks(out, tc.body) {
+			t.Errorf("%s: the log holds a fragment of the compressed bytes as %s", tc.name, f)
+		}
+		if strings.Contains(out, string(tc.body[:min(len(tc.body), 64)])) {
+			t.Errorf("%s: the log holds the start of the body", tc.name)
 		}
 	}
+}
+
+// An error derived from the body is bounded in the log line: a decoder
+// error can carry a whole attribute value.
+func TestProcessDelivery_LogBoundsDecoderError(t *testing.T) {
+	junk := strings.Repeat("J", 1<<20)
+	xml := []byte(`<alive timestamp="1777832981632" product="` + junk + `" subscribed="1"/>`)
+	for _, enc := range []string{"", "gzip"} {
+		var buf bytes.Buffer
+		c := newConsumerForProcessDelivery()
+		c.logger = log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))
+		body := xml
+		if enc == "gzip" {
+			body = gzipBytes(t, xml)
+		}
+		qm := process(t, c, gzipDelivery(gzipBadRoute, enc, body))
+		wantUnparsable(t, qm, xml)
+		if buf.Len() == 0 || buf.Len() > 2048 {
+			t.Errorf("%q: log output is %d bytes, want 1..2048", enc, buf.Len())
+		}
+		if strings.Contains(buf.String(), strings.Repeat("J", 300)) {
+			t.Errorf("%q: the log holds a long run of the junk attribute", enc)
+		}
+	}
+}
+
+// The bytes an unparsable envelope retains for a body over the limit are a
+// small COPY, not a subslice of the multi-megabyte buffer.
+func TestDeliveryBody_OverLimitRetainsSmallCopy(t *testing.T) {
+	c := newConsumerForProcessDelivery()
+	check := func(name string, d amqp.Delivery) []byte {
+		t.Helper()
+		_, raw, err := c.deliveryBody(d)
+		if !errors.Is(err, feedXML.ErrPayloadTooLarge) && err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(raw) == 0 || len(raw) > oversizedRetainBytes || cap(raw) > oversizedRetainBytes {
+			t.Fatalf("%s: retained len %d cap %d, want a copy of at most %d", name, len(raw), cap(raw), oversizedRetainBytes)
+		}
+		return raw
+	}
+
+	// Received over the limit (gzip, not decoded) and a plain body over it.
+	for _, enc := range []string{"gzip", ""} {
+		in := bytes.Repeat([]byte{'a'}, 8<<20+1024)
+		copy(in, gzipBytes(t, []byte(oddsChangeXML)))
+		raw := check("received "+enc, gzipDelivery(gzipBadRoute, enc, in))
+		want := bytes.Clone(raw)
+		for i := range in {
+			in[i] = 'Z'
+		}
+		if !bytes.Equal(raw, want) {
+			t.Errorf("%q: the retained bytes changed with the input", enc)
+		}
+	}
+
+	// Decoded over the limit.
+	big := bytes.Repeat([]byte{'a'}, 9<<20)
+	raw := check("decoded", gzipDelivery(gzipBadRoute, "gzip", gzipBytes(t, big)))
+	if !bytes.Equal(raw, big[:len(raw)]) {
+		t.Error("decoded over the limit: not the decoded prefix")
+	}
+}
+
+// The required-attribute branch keeps the decoded bytes of a gzip body.
+func TestProcessDelivery_Gzip_RequiredAttributeRejectKeepsDecodedBytes(t *testing.T) {
+	c := newConsumerForProcessDelivery()
+	// A valid product and timestamp, `subscribed` omitted.
+	xml := []byte(`<alive timestamp="1777832981632" product="2"/>`)
+	wantUnparsable(t, process(t, c, gzipDelivery(gzipBadRoute, "", xml)), xml)
+	wantUnparsable(t, process(t, c, gzipDelivery(gzipBadRoute, "gzip", gzipBytes(t, xml))), xml)
 }
 
 // A gzip body that decodes but is rejected after the decode (an event
