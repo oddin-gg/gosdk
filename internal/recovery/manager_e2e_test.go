@@ -966,31 +966,35 @@ func TestManager_ProcessingStartedBeforeOpenMovesNoTimestamp(t *testing.T) {
 
 // ---- event recoveries
 
-// An event recovery for a producer no session receives has nothing to wait for: it
-// completes when the API accepts it, and the stream tells of it.
-func TestManager_EventRecoveryWithNoSubscriptionCompletesWhenTheApiAcceptsIt(t *testing.T) {
+// An event recovery for a producer no session receives has nothing to wait for, and
+// nothing says its snapshot reached the client: it is asked for, its handle has its request
+// id, and it ends failed when the API accepts it, not told on the stream.
+func TestManager_EventRecoveryWithNoSubscriptionFailsWhenTheApiAcceptsIt(t *testing.T) {
 	r := newRig(t)
 	r.open()
 	h, err := r.mgr.InitiateEventOddsRecoveryHandle(t.Context(), liveID, matchURN(1))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if h.RequestID() == 0 {
+		t.Fatal("no request id")
+	}
 	select {
 	case <-h.Done():
 	case <-time.After(5 * time.Second):
-		t.Fatal("an event recovery with no subscription did not complete on the API's acceptance")
+		t.Fatal("an event recovery with no subscription did not end on the API's acceptance")
 	}
-	if res := h.Result(); res.Status != types.RecoveryStatusCompleted || res.Err != nil {
-		t.Fatalf("result = %v, %v, want completed", res.Status, res.Err)
+	if res := h.Result(); res.Status != types.RecoveryStatusFailed || !errors.Is(res.Err, errNotAwaited) {
+		t.Fatalf("result = %v, %v, want failed for %v", res.Status, res.Err, errNotAwaited)
 	}
-	eventually(t, "the event recovery on the stream", func() bool {
-		for _, m := range r.streamed() {
-			if m.EventRecoveryMessage != nil && m.EventRecoveryMessage.RequestID() == h.RequestID() {
-				return true
-			}
+	if got := r.hits.eventRecover.Load(); got != 1 {
+		t.Fatalf("event recovery requests = %d, want 1", got)
+	}
+	for _, m := range r.streamed() {
+		if m.EventRecoveryMessage != nil && m.EventRecoveryMessage.RequestID() == h.RequestID() {
+			t.Fatal("the failed event recovery was told on the stream")
 		}
-		return false
-	})
+	}
 }
 
 // Only a completed event recovery is told on the stream.

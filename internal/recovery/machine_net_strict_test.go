@@ -1026,8 +1026,9 @@ func TestNet_ProducerLearnedAfterTheResetIsRecoveredFromTheClientsStart(t *testi
 }
 
 // A session closed while its reset is under way is no longer waited for, as one closed at
-// any time: an event recovery that only it awaited completes, and the producers the reset
-// took down come back up with nothing of that session missing.
+// any time: an event recovery that only it awaited, its snapshot_complete unseen, ends failed,
+// not completed, and the producers the reset took down come back up with nothing of that
+// session missing.
 func TestNet_SessionClosedWhileItsResetIsUnderWayLeavesNothingWaitingAndNothingDown(t *testing.T) {
 	f := upNet(t, all)
 	id := f.recoverEvent(live)
@@ -1039,7 +1040,7 @@ func TestNet_SessionClosedWhileItsResetIsUnderWayLeavesNothingWaitingAndNothingD
 	expectSessions(t, f.resetSessions(), []int{1}, "resets")
 	expectDown(t, f.feed, pre, true, "while the reset is under way")
 	f.close(1)
-	f.expectEnded(id, completed)
+	f.expectNotAwaited(id)
 	f.m.tick() // no session processes late any more
 	expectDown(t, f.feed, pre, false, "the prematch producer once the session is gone")
 	expectDown(t, f.feed, live, false, "the live producer once the session is gone")

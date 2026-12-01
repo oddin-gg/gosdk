@@ -361,7 +361,8 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		delete(e.awaited, id)
 		delete(e.seen, id)
 		// as for a recovery: with no snapshot_complete seen, and none left to wait
-		// for, the API's answer decides (a snapshot_complete seen has accepted it)
+		// for, the API's answer decides (a snapshot_complete seen has accepted it);
+		// with none left, eventNoneAwaited says whether it completed
 		if e.allSeen() && e.accepted {
 			if len(e.awaited) == 0 {
 				m.eventNoneAwaited(e)
@@ -1222,15 +1223,19 @@ func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 }
 
 // eventNoneAwaited ends an accepted event recovery that no session is awaited for: as
-// completed when nothing was dropped or a session that had it closed, else as failed, for
-// the sessions took it out of it.
+// failed for the drop when sessions took it out of it and none that had it closed; as
+// failed, not completed, when no session saw its snapshot_complete (eventNotAwaited); else
+// as completed.
 func (m *machine) eventNoneAwaited(e *eventActive) {
-	if len(e.discarded) > 0 && !e.delivered {
+	switch {
+	case len(e.discarded) > 0 && !e.delivered:
 		m.counters.eventAbandoned++
 		m.failEvent(e, types.RecoveryStatusFailed, errDiscarded)
-		return
+	case !e.seenAny:
+		m.eventNotAwaited(e)
+	default:
+		m.eventCompleted(e)
 	}
-	m.eventCompleted(e)
 }
 
 // downForWhatIsMissing puts an enabled producer down that is up, or down only for a
@@ -1346,6 +1351,7 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 			// sessions still awaited
 			first := !e.seen[id]
 			e.seen[id] = true
+			e.seenAny = true
 			// a snapshot_complete says the API took the request, whatever it answers later
 			e.accepted = true
 			switch {
@@ -2131,6 +2137,10 @@ var (
 	// errDiscarded is why an event recovery ends as failed: what it sent was dropped
 	// because the client had the producer disabled.
 	errDiscarded = errors.New("its messages were dropped because the producer was disabled")
+	// errNotAwaited is why an event recovery ends failed, not completed, when no session
+	// awaits its snapshot_complete and none saw it: no session received the producer when
+	// it was asked for, or the last that did closed before it.
+	errNotAwaited = errors.New("no session awaits its snapshot complete, so nothing says it arrived")
 )
 
 // recoverEvent asks for one event's messages again, odds or stateful, and
@@ -2298,7 +2308,8 @@ func (m *machine) eventAnswered(e *eventActive, err error, mono time.Duration) {
 		e.accepted = true
 		e.heardAt = mono
 		if len(e.awaited) == 0 {
-			// no session takes snapshot_completes: nothing would ever complete it
+			// no session takes its snapshot_complete: nothing says its snapshot reached
+			// the client, and nothing would ever complete it
 			m.eventNoneAwaited(e)
 		}
 	default:
@@ -2322,6 +2333,15 @@ func (m *machine) eventCompleted(e *eventActive) {
 		t.rememberEvent(ended{requestID: e.requestID, seq: e.seq})
 	}
 	m.endEvent(e, types.RecoveryStatusCompleted, nil)
+}
+
+// eventNotAwaited ends the event recovery the API accepted that no session awaits and
+// none saw: failed, not completed, as nothing says its snapshot reached the client. It
+// was asked for, and its caller had its request id.
+func (m *machine) eventNotAwaited(e *eventActive) {
+	m.counters.eventAbandoned++
+	m.log.Infof("Event recovery %d of %s ended, not completed: %s", e.requestID, e.eventID.ToString(), errNotAwaited)
+	m.failEvent(e, types.RecoveryStatusFailed, errNotAwaited)
 }
 
 // failEvent ends the event recovery without completing: what it sent may still
@@ -3726,6 +3746,9 @@ type eventActive struct {
 	// has closed since.
 	discarded map[uuid.UUID]bool
 	delivered bool
+	// seenAny says a session it awaited saw its snapshot_complete, one that closed
+	// since included: only then did its snapshot reach the client.
+	seenAny bool
 	// accepted says the API took it, or a snapshot_complete said so.
 	accepted bool
 	// heardAt is when the API accepted it, or a session that awaits it last took

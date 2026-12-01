@@ -81,6 +81,16 @@ func (f *feed) expectEnded(id int, status types.RecoveryRequestStatus) eventOutc
 	return ends[0]
 }
 
+// expectNotAwaited fails the test unless the event recovery ended once, failed for no
+// session awaiting its snapshot_complete.
+func (f *feed) expectNotAwaited(id int) {
+	f.t.Helper()
+	end := f.expectEnded(id, failedEnd)
+	if !errors.Is(end.err, errNotAwaited) {
+		f.t.Fatalf("event recovery %d failed for %v, want %v", id, end.err, errNotAwaited)
+	}
+}
+
 func (f *feed) expectNotEnded(id int) {
 	f.t.Helper()
 	if ends := f.endsOf(id); len(ends) != 0 {
@@ -844,19 +854,46 @@ func TestMachineEvents_ProducerUnsubscribedLeavesTheEventRecoveries(t *testing.T
 
 // ---- who is waited for
 
-// RecoveryMachineTest: aRecoveryNoSessionTakesSnapshotCompletesForCompletesWhenTheApiAcceptsIt
-func TestMachineEvents_EventRecoveryNoSessionTakesSnapshotCompletesForCompletesWhenTheApiAcceptsIt(t *testing.T) {
+// RecoveryMachineTest: aRecoveryNoSessionTakesSnapshotCompletesForCompletesWhenTheApiAcceptsItAnEventRecoveryFails
+//
+// An event recovery is the client's own: with no session to take its snapshot_complete,
+// nothing says its snapshot reached the client. It is asked for, and its caller has its
+// request id; the API's acceptance ends it failed, not completed.
+func TestMachineEvents_EventRecoveryNoSessionTakesSnapshotCompletesForFailsWhenTheApiAcceptsIt(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, aliveOne)
 	f.startFeed()
 	id := f.recoverEvent(live)
+	expect(t, len(f.eventsAsked()), 1, "event recoveries asked for")
 	f.expectNotEnded(id)
 	f.acceptEvent(id)
-	f.expectEnded(id, completed)
+	f.expectNotAwaited(id)
+	expect(t, f.m.counters.eventAbandoned, 1, "event recoveries abandoned")
+	f.expectNoEventState()
+}
+
+// An event recovery of a producer no session receives, a live-only feed asking for the
+// prematch producer's: it is asked for, and its caller has its request id, but nobody
+// receives what it sends, and the API's acceptance ends it failed, not completed.
+func TestMachineEvents_EventRecoveryOfAProducerNoSessionReceivesIsAskedForButNeverCompleted(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, liveOnly)
+	f.startFeed()
+	id, err := f.askEvent(pre, 1, false)
+	if err != nil {
+		t.Fatalf("the event recovery was refused: %v", err)
+	}
+	expect(t, len(f.eventsAsked()), 1, "event recoveries asked for")
+	expect(t, f.lastEventAsked().producerID, pre, "the producer asked")
+	f.acceptEvent(id)
+	f.expectNotAwaited(id)
 	f.expectNoEventState()
 }
 
 // RecoveryMachineTest: aSessionClosingBeforeTheApiAnswersAnEventRecoveryLeavesTheAnswerToDecide
+//
+// Its only session gone, no snapshot_complete seen: the acceptance ends it failed, not
+// completed.
 func TestMachineEvents_SessionClosingBeforeTheApiAnswersAnEventRecoveryLeavesTheAnswerToDecide(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
@@ -869,7 +906,39 @@ func TestMachineEvents_SessionClosingBeforeTheApiAnswersAnEventRecoveryLeavesThe
 	f.refuseEvent(refused)
 	f.expectEnded(refused, failedEnd)
 	f.acceptEvent(accepted)
-	f.expectEnded(accepted, completed)
+	f.expectNotAwaited(accepted)
+	f.expectNoEventState()
+}
+
+// The only session an event recovery awaited closes after the API accepted it, before its
+// snapshot_complete: none is left to see it, and it ends failed, not completed.
+func TestMachineEvents_EventRecoveryWhoseOnlyAwaitedSessionClosesUnseenFails(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, aliveOne)
+	f.startFeed()
+	id := f.recoverEvent(live)
+	f.acceptEvent(id)
+	f.expectNotEnded(id)
+	f.close(1)
+	f.expectNotAwaited(id)
+	f.expectNoEventState()
+}
+
+// One session saw the snapshot_complete and closed, the other closes unseen: a session took
+// it, and the event recovery completes.
+func TestMachineEvents_EventRecoveryOneSessionSawCompletesWhenTheLastAwaitedCloses(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	id := f.recoverEvent(live)
+	f.acceptEvent(id)
+	f.snapshotComplete(1, live, id)
+	f.close(1)
+	f.expectNotEnded(id)
+	f.close(2)
+	f.expectEnded(id, completed)
 	f.expectNoEventState()
 }
 
