@@ -1569,3 +1569,22 @@ func TestMachineTime_RetryOfAProducerGapCappedAtTheProducersNowStartsWhereTheFir
 	}
 	expectTime(t, again.after, first.after, "the recovery asked for again")
 }
+
+// The producer's clock steps back while a recovery is in flight: its completion moves the
+// checkpoint no further than the producer's now when it completes, not to the time it was
+// asked at, which the producer's clock has fallen behind since.
+func TestMachineTime_CompletionMovesNoCheckpointPastAStepBackSeenWhileInFlight(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	f.lost(1)
+	f.reopened(1)
+	f.alive(pre)
+	request := f.lastSnapshot(pre)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	producerNow := f.now().Add(-30 * time.Second)
+	f.complete(request, 1)
+	cp, _ := f.checkpoint(1, pre)
+	expectTime(t, cp, producerNow, "the checkpoint after the completion")
+}

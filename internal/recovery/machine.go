@@ -1948,6 +1948,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	if t.rewind != nil && t.rewind.seq <= a.covers {
 		t.rewind = nil
 	}
+	asOf := earlierOf(a.asOf, t.pointNow(m.clock.Now()))
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
@@ -1958,9 +1959,11 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			l.hasLoss = false
 		}
 		if a.seen[s.id] {
-			// the snapshot is as of the request, and what came after was in the queue before it
+			// the snapshot is as of the request, and what came after was in the queue before it;
+			// no further than the producer's now as it completes, should its clock have fallen
+			// behind the request since: what it sends then is stamped before the request
 			l.jump(mono)
-			l.checkpoint = laterOf(l.checkpoint, a.asOf)
+			l.checkpoint = laterOf(l.checkpoint, asOf)
 		}
 	}
 	t.rearm()
