@@ -344,13 +344,13 @@ func TestReplay_MarkerHeardFirstEndsTheTimeOfTheReplayedMessageBeforeIt(t *testi
 	f.acceptEvent(id)
 	waitUnticked(f, 4*time.Second)
 	replayed := f.stamp()
-	f.clock.advance(time.Second)
+	f.clock.advance(300 * time.Millisecond)
 	f.snapshotComplete(1, live, id) // taken a second after the replayed message, handled first
 	f.m.processed(sid(1), f.gen(1), live, replayed.Wall(), replayed.Wall(), replayed, id)
 	waitUnticked(f, 19*time.Second)
-	f.live(1, pre, lateBy)
+	f.live(1, pre, 20500*time.Millisecond)
 	l := laneOf(f, 1, pre)
-	expect(t, l.lateSet && l.genuine, true, "one second of replay excuses no 25 s wait")
+	expect(t, l.lateSet && l.genuine, true, "its boundary leaves 0.3 s of replay, which excuses no 20.5 s wait; the one-second bound alone would")
 }
 
 // So does an alive held, taken after the replayed message and heard of first.
@@ -362,13 +362,13 @@ func TestReplay_HeldAliveHeardFirstEndsTheTimeOfTheReplayedMessageBeforeIt(t *te
 	f.acceptEvent(id)
 	waitUnticked(f, 4*time.Second)
 	replayed := f.stamp()
-	f.clock.advance(time.Second)
+	f.clock.advance(300 * time.Millisecond)
 	f.m.sessionAlive(sid(1), f.gen(1), live, f.now(), f.now(), f.stamp(), true, true) // held, on time
 	f.m.processed(sid(1), f.gen(1), live, replayed.Wall(), replayed.Wall(), replayed, id)
 	waitUnticked(f, 19*time.Second)
-	f.live(1, pre, lateBy)
+	f.live(1, pre, 20500*time.Millisecond)
 	l := laneOf(f, 1, pre)
-	expect(t, l.lateSet && l.genuine, true, "one second of replay excuses no 25 s wait")
+	expect(t, l.lateSet && l.genuine, true, "its boundary leaves 0.3 s of replay, which excuses no 20.5 s wait; the one-second bound alone would")
 }
 
 // An alive not held, taken after a replayed message, ends that message's time: the session
@@ -381,12 +381,12 @@ func TestReplay_AliveTakenAfterAReplayedMessageEndsItsTime(t *testing.T) {
 	f.acceptEvent(id)
 	waitUnticked(f, 4*time.Second)
 	f.processed(1, live, f.now().Add(-time.Hour), id)
-	f.clock.advance(time.Second)
+	f.clock.advance(300 * time.Millisecond)
 	f.sessionAlive(1, live)
 	waitUnticked(f, 19*time.Second)
-	f.live(1, pre, lateBy)
+	f.live(1, pre, 20500*time.Millisecond)
 	l := laneOf(f, 1, pre)
-	expect(t, l.lateSet && l.genuine, true, "one second of replay excuses no 25 s wait")
+	expect(t, l.lateSet && l.genuine, true, "its boundary leaves 0.3 s of replay, which excuses no 20.5 s wait; the one-second bound alone would")
 }
 
 // Beyond replayMarks the latest marks are forgotten, and a replayed message's time ends no
@@ -408,10 +408,10 @@ func TestReplay_ForgottenMarksCountNoMoreReplayTime(t *testing.T) {
 		f.clock.advance(100 * time.Millisecond)
 	}
 	f.m.processed(sid(1), f.gen(1), live, replayed.Wall(), replayed.Wall(), replayed, id)
-	waitUnticked(f, 23*time.Second)
-	f.live(1, pre, lateBy)
+	waitUnticked(f, 19*time.Second)
+	f.live(1, pre, 20500*time.Millisecond)
 	l := laneOf(f, 1, pre)
-	expect(t, l.lateSet && l.genuine, true, "the replayed message's time ends at the first forgotten mark")
+	expect(t, l.lateSet && l.genuine, true, "its time ends at the first forgotten mark, 0.1 s on; the one-second bound alone would excuse the 20.5 s wait")
 }
 
 // ---- episodes
