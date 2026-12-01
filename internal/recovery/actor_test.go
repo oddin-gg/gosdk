@@ -2369,3 +2369,57 @@ func TestActor_RefusalThatOvertakesAQueuedSnapshotMessageLeavesItsReplayAReplay(
 		t.Fatalf("recovery %d of the prematch producer went out", a.requestID)
 	}
 }
+
+// ---- the order of a session's samples
+
+// The samples of one session reach the machine in the order the session posted them, also
+// while other sessions post into the same queue at once and the queue overflows: a full
+// queue drops samples, and those it keeps keep their order. The session posts its messages
+// in the order it took them (one pump reports them one at a time) and its alives as it
+// takes them, so the machine meets each in take order, less the ones dropped.
+func TestActor_SamplesOfOneSessionAreHandledInTheOrderItPostedThemUnderLoad(t *testing.T) {
+	r := newActorRig(t)
+	var mu sync.Mutex
+	var seen []time.Duration
+	r.a.setBeforeHandle(func(f fact) {
+		if p, ok := f.(factProcessed); ok && p.session == sid(1) {
+			mu.Lock()
+			seen = append(seen, p.taken.Mono())
+			mu.Unlock()
+		}
+	})
+	r.run()
+	const each = 3 * sampleCapacity
+	var wg sync.WaitGroup
+	for n := 2; n <= 4; n++ {
+		wg.Go(func() {
+			for i := range each {
+				r.a.postSample(factSessionAlive{gen: 1, session: sid(n), producer: liveID, taken: NewStamp(time.Time{}, time.Duration(i))})
+			}
+		})
+	}
+	wg.Go(func() {
+		for i := range each {
+			r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: NewStamp(time.Time{}, time.Duration(i+1))})
+		}
+	})
+	wg.Wait()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(r.a.samples) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	r.stop()
+	if r.a.counters.samplesDropped.Load() == 0 {
+		t.Fatal("the queue never overflowed: the load this test needs did not occur")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("no sample of the session was handled")
+	}
+	for i := 1; i < len(seen); i++ {
+		if seen[i] <= seen[i-1] {
+			t.Fatalf("sample taken at %v handled after one taken at %v", seen[i], seen[i-1])
+		}
+	}
+}
