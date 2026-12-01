@@ -307,6 +307,33 @@ func (c *ChannelConsumer) ReportChannelBound() {
 	c.onChannelBound(gen)
 }
 
+// ReportChannelRestored tells the restored hook that a new channel's queue is bound in
+// place of a lost one, with the current generation, as run() does; exported so the
+// session's wiring can be exercised without a broker.
+func (c *ChannelConsumer) ReportChannelRestored() {
+	if c.onChannelRestored == nil || c.gone.Load() {
+		return
+	}
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
+	c.onChannelRestored(gen)
+}
+
+// ReportResetDone tells the reset-done hook that a reset ended, as Reset does; exported so
+// the session's wiring can be exercised without a broker.
+func (c *ChannelConsumer) ReportResetDone(number uint64, replaced bool, ended, gen uint64) {
+	c.reportResetDone(number, replaced, ended, gen)
+}
+
+// SetGeneration sets the generation of the current channel, which a channel installed
+// sets: for the session's wiring to be exercised without a broker.
+func (c *ChannelConsumer) SetGeneration(gen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gen = gen
+}
+
 // SetChannelBoundHook installs the callback Open invokes once the first
 // channel's queue is declared and bound, before the loop that can report its
 // loss starts. Must be called before Open.
