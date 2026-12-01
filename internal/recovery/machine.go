@@ -785,7 +785,6 @@ func (m *machine) pruneResets(s *session, mono time.Duration) {
 // the end was, is evidence of the queue that took its place, and stays.
 func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	l.above = false
-	l.lost, l.lostAt, l.lostCause = true, m.mono(), cause
 	// the queue that held the backlog of a late lane is gone, and the gap starts
 	// where that backlog may have lost messages; what the new queue holds says
 	// nothing of the lane yet
@@ -918,22 +917,18 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		measured := min(max(received.mono-t.lastAliveAt, time.Second), max(time.Second, m.settings.maxInactivity))
 		t.aliveInterval += (measured - t.aliveInterval) / 4
 	}
-	hadAlive, previous := t.hasAlive, t.lastAliveReading
-	oldClock := t.producerNow(received)
+	first := !t.hasAlive
 	t.hasAlive = true
 	t.lastAliveAt = received.mono
-	t.lastAliveReading = received
 	t.offset = measureOffset(generatedAt, received)
 	t.recentOffsets = recentOffsets(t.recentOffsets, t.offset, received.mono)
 	// the mark is a point: no later than the producer's now as the SDK has evidence
-	// for it, which this alive alone does not move forward; and no point kept is
-	// after that now, or after the producer's clock at the alive before should this one
-	// show the clock fallen back since
+	// for it, which this alive alone does not move forward
 	point := t.pointNow(received)
-	if hadAlive {
-		m.clockRead(t, point, oldClock, t.producerNow(received), previous)
-	} else {
-		m.holdPointsAt(t, point)
+	if first {
+		// the producer's clock is known from now on: a client's start the lanes took
+		// before it, at the SDK's clock, goes back to it should the producer's be behind
+		m.holdLanesAt(t, point)
 	}
 	markAt = earlierOf(markAt, point)
 	t.lastAliveMark = markAt
@@ -981,11 +976,7 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 	if t == nil || !m.catalog.enabled(t.id) || !validStamp(generatedAt) {
 		return
 	}
-	oldClock := t.producerNow(received)
 	t.recentOffsets = recentOffsets(t.recentOffsets, measureOffset(generatedAt, received), received.mono)
-	if t.hasAlive {
-		m.clockRead(t, t.pointNow(received), oldClock, measureOffset(generatedAt, received).producerNow(received), t.lastAliveReading)
-	}
 }
 
 // processed says a session has finished a message of the producer. A live one
@@ -1029,7 +1020,7 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 		if current {
 			m.observeLate(s, l, t, generatedAt, taken)
 		}
-		l.checkpoint = laterOf(l.checkpoint, l.afterFall(markAt))
+		l.checkpoint = laterOf(l.checkpoint, markAt)
 		if current {
 			m.sample(s, l, t, generatedAt, taken)
 		}
@@ -1075,7 +1066,7 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 		m.observeLate(s, l, t, generatedAt, taken)
 	}
 	if subscribed && !held {
-		l.checkpoint = laterOf(l.checkpoint, l.afterFall(markAt))
+		l.checkpoint = laterOf(l.checkpoint, markAt)
 	}
 	if current {
 		m.sample(s, l, t, generatedAt, taken)
@@ -1526,7 +1517,6 @@ func (m *machine) request(t *track, mono time.Duration) {
 		}
 	}
 	now := m.clock.Now()
-	m.holdPointsAt(t, t.pointNow(now))
 	gapStart := m.oldestGap(t)
 	after := m.after(t, gapStart)
 	requestID := m.newRequestID()
@@ -1573,51 +1563,30 @@ func (m *machine) request(t *track, mono time.Duration) {
 // session's own late start accounts for it.
 const whyFirstFoundLate = "where the session was first found late"
 
-// holdPointsAt keeps the one rule of the points against the producer's clock: no
-// point the machine keeps of the producer lies after point, the producer's now as a
-// point may be placed at it (pointNow); one that does is lowered to it, never raised.
-// The kept points are the producer's safe point, the mark of its last alive, its gap's
-// and its rewind's start, and of each lane the checkpoint, its gap's start, the late
-// start that gap took in (which a reset of the net that is not made gives back to the
-// lane, dropPending), where a lost queue began and where the lane was late from; the
-// published resume point is computed from them, and the client's start is taken capped
-// (seed). It is kept whenever the machine reads the producer's clock anew: at every
-// alive it handles, a clock of an alive joined with others included (clockSeen), which
-// is the only thing that moves pointNow back, and at every request, which is capped
-// there. A point that lies ahead of the producer's clock is either a client's start
-// taken before that clock was known or one the clock has fallen behind since, by a step
-// back: the producer then stamps what it sends before it, and a recovery from there, or
-// a resume point there, would skip it. Lowered, a point repeats what was had, never
-// skips what was not. A gap whose start goes back takes a new number, so a recovery in
-// flight, asked for from where it started before, does not close it, and one more is
-// asked for from its new start.
-func (m *machine) holdPointsAt(t *track, point time.Time) {
+// holdLanesAt lowers what the producer's lanes hold after point, the producer's now as a
+// point may be placed at it (pointNow), to it, never raising anything: a client's start a
+// lane took at the SDK's clock before the producer's clock was known. The machine holds
+// them so at the producer's first alive, when its clock is known: a recovery is capped
+// there (capped), a completion moves no checkpoint back, and a point kept ahead of it would
+// start a later loss's gap where no recovery reached, and the resume point with it. Every
+// point taken since is taken capped (seed, markOf, the request's asOf). What a lane holds
+// is its checkpoint, its gap's start and the late start the gap took in (which a reset of
+// the net that is not made gives back to the lane, dropPending), where a lost queue began
+// and where the lane was late from.
+func (m *machine) holdLanesAt(t *track, point time.Time) {
 	lower := func(at *time.Time) {
 		if at.After(point) {
 			*at = point
 		}
 	}
-	// a gap whose start goes back takes a new number: a recovery asked for before did not
-	// ask for what lies between, and does not close it
-	lowerGap := func(g *gap) {
-		if g != nil && g.from.After(point) {
-			g.from = point
-			m.gapSeq++
-			g.seq = m.gapSeq
-		}
-	}
-	lower(&t.safePoint)
-	lower(&t.lastAliveMark)
-	lowerGap(t.gap)
-	lowerGap(t.rewind)
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
 			continue
 		}
 		lower(&l.checkpoint)
-		lowerGap(l.gap)
 		if l.gap != nil {
+			lower(&l.gap.from)
 			if l.gap.fromLate {
 				lower(&l.gap.lateFrom)
 			}
@@ -1984,9 +1953,6 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	if t.rewind != nil && t.rewind.seq <= a.covers {
 		t.rewind = nil
 	}
-	// the producer's now at the request as the offsets known now place it: a clock that
-	// fell back since sends what follows stamped before the request
-	asOf := earlierOf(a.asOf, t.pointNow(Stamp{wall: a.issuedWall, mono: a.issuedMono}))
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
@@ -1997,12 +1963,9 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			l.hasLoss = false
 		}
 		if a.seen[s.id] {
-			// the snapshot is as of the request, and what came after was in the queue before it;
-			// no further than the producer's now at the request as the offsets known now place
-			// it, should its clock have fallen back since: what it sends then is stamped before
-			// the request
+			// the snapshot is as of the request, and what came after was in the queue before it
 			l.jump(mono)
-			l.checkpoint = laterOf(l.checkpoint, asOf)
+			l.checkpoint = laterOf(l.checkpoint, a.asOf)
 		}
 	}
 	t.rearm()
@@ -2818,9 +2781,7 @@ func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int
 // has enabled, one whose checkpoint for the session lies after the producer's now,
 // as a recovery is capped at it (see capped): after a step back of the producer's
 // clock the queue may hold messages stamped between, which a recovery asked for from
-// the producer's now would not repeat. The alive that shows the step takes every
-// checkpoint back to the producer's clock before the step (holdPointsAt), so this
-// guards what nothing else should leave.
+// the producer's now would not repeat.
 func (m *machine) checkpointAhead(s *session, enabled func(int) bool) (int, bool) {
 	for _, l := range s.lanes {
 		// a lane with no checkpoint (the zero time) is never after a producer's now
@@ -3348,8 +3309,6 @@ type track struct {
 	// recentOffsets are the offsets measured on the alives of the last offsetWindow,
 	// the last one always among them, oldest first: what pointNow reads.
 	recentOffsets []measuredOffset
-	// lastAliveReading is when the SDK received the last alive handled, both readings.
-	lastAliveReading Stamp
 	// aliveInterval is how often the producer sends an alive, a moving average.
 	aliveInterval time.Duration
 	// inactive says the producer went too long without an alive, and no alive has
@@ -3460,8 +3419,8 @@ func (t *track) producerNow(at Stamp) time.Time {
 // among them, each with a producer's clock ahead of the SDK's taken as the SDK's
 // (clockOffset.notAhead). So an alive stamped ahead moves no point forward by
 // itself, the alives before it hold it, and a producer's clock that runs ahead of
-// the SDK's places no point there, which a step back of that clock would leave
-// uncovered. Ages and lateness are judged by producerNow, the producer's clock as
+// the SDK's places no point there: the SDK's clock is the one it trusts for that.
+// Ages and lateness are judged by producerNow, the producer's clock as
 // its last alive shows it, not by this: they compare two readings of that one
 // clock. Before the first alive it is the SDK's wall clock.
 func (t *track) pointNow(at Stamp) time.Time {
@@ -3475,83 +3434,6 @@ func (t *track) pointNow(at Stamp) time.Time {
 		}
 	}
 	return at.wall.Add(-offset)
-}
-
-// clockRead holds the producer's points once an alive moved the producer's now a point is
-// placed at to after, and its clock from oldClock, by the offset of the alive before, to
-// newClock: at after, or, when its clock fell back by more than wallStep, at the producer's
-// clock at the alive before (previous) as the offsets known now place it. The step back
-// happened after that alive, so what the producer sent since is stamped from there on, and
-// a point held there skips none of it. The producer's clock itself is read, not the point:
-// a clock ahead of the SDK's that steps back and stays ahead moves no point, but stamps
-// what it sends after the step before what it sent ahead of it; and a point that falls with
-// the SDK's wall clock, which caps it, while the producer's clock runs on, is no fall of the
-// producer's. Less than wallStep is the jitter of the network between two alives. Each lane of the producer keeps
-// the fall (lane.fellFrom, heldAt), joined with one it keeps still: nothing sent before the
-// step is stamped after oldClock (afterFall).
-func (m *machine) clockRead(t *track, after, oldClock, newClock time.Time, previous Stamp) {
-	if oldClock.Sub(newClock) <= wallStep {
-		m.holdPointsAt(t, after)
-		return
-	}
-	held := earlierOf(after, t.pointNow(previous))
-	for _, s := range m.sessions {
-		if l := s.lane(t.id); l != nil {
-			l.fall(oldClock, held)
-		}
-	}
-	m.holdPointsAt(t, held)
-	for _, s := range m.sessions {
-		l := s.lane(t.id)
-		if l == nil || !l.lost || l.lostAt <= previous.mono || (l.gap != nil && !l.gap.from.After(held)) {
-			continue
-		}
-		// the lane's queue was lost after the alive before the step: what the producer sent
-		// after the step went with it, stamped from held on, and a recovery asked for before
-		// this alive, from where the lane was then, did not cover it, completed or not; its
-		// gap opens again from held, with a new number
-		cause := l.lostCause
-		if cause == causeSafetyNetReset {
-			// the reset is done: the gap is a lost queue's
-			cause = causeChannelLost
-		}
-		l.gap = m.openGap(l.gap, held, false, cause)
-		l.lossFrom = earlierOf(l.lossFrom, held)
-		if !l.hasLoss {
-			l.hasLoss, l.lossFrom = true, held
-		}
-		m.markDown(t, cause)
-	}
-}
-
-// fall keeps a fall of the producer's clock from fellFrom, which held the points at heldAt,
-// joined with the one the lane keeps still: the later from, the earlier held. The lane keeps
-// one until it takes what was sent after it (afterFall): the clock passing where it fell
-// from says nothing of what the lane's queue still holds of before the fall.
-func (l *lane) fall(fellFrom, heldAt time.Time) {
-	if l.fellFrom.IsZero() {
-		l.fellFrom, l.heldAt = fellFrom, heldAt
-		return
-	}
-	l.fellFrom, l.heldAt = laterOf(l.fellFrom, fellFrom), earlierOf(l.heldAt, heldAt)
-}
-
-// afterFall is the mark a delivery the lane took moves its checkpoint to while it keeps a fall
-// of the producer's clock: one stamped no later than where the clock fell from (fellFrom) may
-// have been sent before the fall, and the lane takes it ahead of what was sent after the
-// fall, stamped earlier, so it moves no checkpoint past where the points were held then
-// (heldAt). One stamped later was sent after the fall, behind everything sent before it in
-// the lane's queue: the lane has taken all of that, and keeps the fall no more.
-func (l *lane) afterFall(mark time.Time) time.Time {
-	switch {
-	case l.fellFrom.IsZero():
-		return mark
-	case mark.After(l.fellFrom):
-		l.fellFrom, l.heldAt = time.Time{}, time.Time{}
-		return mark
-	default:
-		return earlierOf(mark, l.heldAt)
-	}
 }
 
 // offsetWindow is how long an offset measured on an alive holds the producer's now
@@ -3720,18 +3602,6 @@ type lane struct {
 	// evGen is the newest generation of a queue the lane took a delivery from as
 	// evidence: what a queue that ends later than that says nothing of it.
 	evGen uint64
-	// fellFrom is where the producer's clock fell back from, by its offset before the alive
-	// that showed it, and heldAt where that alive held the points (clockRead), as long as the
-	// lane may still hold what was sent before the fall: what it takes stamped no later than
-	// fellFrom moves no checkpoint past heldAt (afterFall). Zero for none. A lost queue
-	// does not end it: what the session took of it may still be handled after the loss.
-	fellFrom, heldAt time.Time
-	// lost says the lane's queue was lost at lostAt, on the monotonic clock, for lostCause:
-	// a step back of the producer's clock shown after it reaches into what went with it
-	// (clockRead).
-	lost      bool
-	lostAt    time.Duration
-	lostCause statusCause
 	// jumps are the checkpoints the completions of the lane's recoveries moved, oldest
 	// first, each with when it moved, on the monotonic clock: a delivery taken before a
 	// completion and handled after it, after several perhaps, started from the checkpoint

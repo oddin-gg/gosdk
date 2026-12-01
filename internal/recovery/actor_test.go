@@ -387,31 +387,6 @@ func TestActor_AlivesJoinedInASlotKeepTheClockEachShows(t *testing.T) {
 	}
 }
 
-// A step back of the producer's clock that only alives joined in one slot show: the first
-// of them takes the points back to the producer's clock at the alive before, as for an alive
-// handled on its own.
-func TestActor_StepBackShownByAlivesJoinedInASlotTakesThePointsBackToTheAliveBefore(t *testing.T) {
-	r := newActorRig(t)
-	r.startWith(types.AllMessageInterest, 1)
-	r.postAlive(liveID, true)
-	r.a.drain()
-	before := r.stamp()
-	r.a.handle(factProcessed{session: sid(1), producer: liveID, generatedAt: before.Wall(), taken: before, gen: 1})
-	r.clock.advance(10 * time.Second)
-	now := r.stamp()
-	r.a.onAlive(liveID, now.Wall().Add(-30*time.Second), now, true, 0)
-	r.clock.advance(time.Second)
-	now = r.stamp()
-	r.a.onAlive(liveID, now.Wall().Add(-30*time.Second), now, true, 0)
-	r.a.drain()
-	// sent five seconds after the alive before, after the step
-	sentAfterTheStep := before.Wall().Add(5*time.Second - 30*time.Second)
-	cp := r.a.machine.session(sid(1)).lane(liveID).checkpoint
-	if cp.After(sentAfterTheStep) {
-		t.Fatalf("checkpoint %v after a message sent after the step %v", cp, sentAfterTheStep)
-	}
-}
-
 // Each alive counts once among the offsets of the last minute, whether the actor hands it
 // over alone or joined with others: forty alives in forty seconds, the first of a producer's
 // clock ten seconds behind, keep that one among them, so the producer's now a point is

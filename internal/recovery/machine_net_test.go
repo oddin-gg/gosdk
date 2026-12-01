@@ -1096,10 +1096,10 @@ func (f *feed) monoStale(session, limit int, until func() bool) int {
 		f.advanceMono(time.Second)
 		f.monoCount++
 		if f.monoCount%10 == 0 {
-			f.runningAlive(pre)
-			f.runningAlive(live)
+			f.alive(pre)
+			f.alive(live)
 		}
-		at := f.runningClock().Add(-oldAge)
+		at := f.now().Add(-oldAge)
 		f.m.processed(sid(session), f.gen(session), pre, at, at, f.stamp(), 0)
 		f.m.tick()
 		if until() {
@@ -1117,16 +1117,6 @@ func (f *feed) checkpointsFollowTheProducersClock() {
 	for _, s := range f.m.sessions {
 		for _, l := range s.lanes {
 			l.checkpoint = earlierOf(l.checkpoint, f.m.byID[l.producer].producerNow(f.clock.Now()))
-		}
-	}
-}
-
-// completeWhatIsInFlight has the session see the snapshot_complete of each producer's
-// recovery in flight, accepted.
-func (f *feed) completeWhatIsInFlight(n int) {
-	for _, p := range []int{pre, live} {
-		if f.inFlight(p) != 0 {
-			f.complete(f.lastSnapshot(p), n)
 		}
 	}
 }
@@ -1173,22 +1163,18 @@ func TestNetClock_BackoffAndCapCountOnTheMonotonicClock(t *testing.T) {
 
 		// the third reset waits for the backoff of two minutes, not the window of 61 s
 		f.stepWall(time.Duration(300*direction) * time.Second)
-		f.runningAlive(pre)
-		f.runningAlive(live)
+		f.alive(pre)
+		f.alive(live)
 		f.checkpointsFollowTheProducersClock()
-		// a step back shown after the queue the reset replaced was lost asks for that queue
-		// once more: it may have held what was sent after the step
-		f.completeWhatIsInFlight(1)
 		before := len(f.out.calls)
 		expect(t, f.monoStale(1, 300, func() bool { return len(f.out.calls) > before }), 120, "seconds to the net's request in round 3")
 		f.resetAndRecover()
 
 		// three resets spend the cap: the session lags, whatever the wall clock says of the cool-down
 		f.stepWall(time.Duration(20*direction) * time.Minute)
-		f.runningAlive(pre)
-		f.runningAlive(live)
+		f.alive(pre)
+		f.alive(live)
 		f.checkpointsFollowTheProducersClock()
-		f.completeWhatIsInFlight(1)
 		spent := len(f.out.calls)
 		expect(t, f.monoStale(1, 300, func() bool { return f.lagging(1) }), 61, "seconds to lagging")
 		expect(t, len(f.out.calls), spent, "requests with the cap spent")

@@ -242,10 +242,10 @@ func TestMachine_SessionOpenedLaterTakesAClientStartAheadCappedAtTheProducersNow
 }
 
 // A late start a lane folded into the net's gap, ahead of the producer's now (taken from a
-// client's start before the producer's clock was known): the recovery lowers it with the
-// gap's start, so a reset of the net that is not made gives the lane back a late start no
-// later than that now.
-func TestMachine_ResetNotMadeGivesBackALateStartNoLaterThanTheProducersNowAtTheRequest(t *testing.T) {
+// client's start before the producer's clock was known): the producer's first alive lowers
+// it with the gap's start, so a reset of the net that is not made gives the lane back a late
+// start no later than that now.
+func TestMachine_ResetNotMadeGivesBackALateStartNoLaterThanTheProducersNowAtTheFirstAlive(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
@@ -267,10 +267,10 @@ func TestMachine_ResetNotMadeGivesBackALateStartNoLaterThanTheProducersNowAtTheR
 }
 
 // Where a lost queue began and where a late lane began, ahead of the producer's now (taken
-// from a client's start before the producer's clock was known): the recovery lowers both,
-// so a start the client sets later (reseed keeps the earlier of it and the loss) and the
-// lane's late start, once asked for, are no later than that now.
-func TestMachine_RecoveryLowersALossStartAndALateStartAheadOfTheProducersNow(t *testing.T) {
+// from a client's start before the producer's clock was known): the producer's first alive
+// lowers both, so a start the client sets later (reseed keeps the earlier of it and the
+// loss) and the lane's late start, once asked for, are no later than that now.
+func TestMachine_FirstAliveLowersALossStartAndALateStartAheadOfTheProducersNow(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()

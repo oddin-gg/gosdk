@@ -2,7 +2,6 @@ package recovery
 
 import (
 	"errors"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -536,28 +535,22 @@ func TestNet_ProducerThatCannotBeAskedAtTheLastAcceptanceCancelsTheReset(t *test
 	expect(t, s.nextResetAt > f.m.mono(), true, "the net waits before it tries again")
 }
 
-// After a step back of the producers' clocks the alive that shows it takes the session's
-// checkpoints back to the producers' clocks at the alive before: what the producers sent
-// since is stamped from there on, so the net asks from there as usual, and no checkpoint
-// lies after the producers' clocks.
-func TestNet_StepBackOfTheProducersClockTakesTheCheckpointsBackAndTheNetActs(t *testing.T) {
+// After a step back of the producers' clocks the session's checkpoints lie after their
+// now: a recovery is capped at it, so the net waits, with no lagging or backoff, until
+// the clocks have passed them.
+func TestNet_CheckpointAheadOfTheProducersClockHoldsTheNetBack(t *testing.T) {
 	f := upNet(t, all)
-	stepAt := f.now()
 	f.preSkew, f.liveSkew = 30*time.Minute, 30*time.Minute
 	before := f.calls()
-	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)) > 0, true, "a request")
-	for _, p := range []int{pre, live} {
-		cp, _ := f.checkpoint(1, p)
-		expect(t, cp.After(stepAt.Add(-30*time.Minute)), false, "the checkpoint of producer "+strconv.Itoa(p)+" after the clock it stepped back to")
-		expect(t, f.lastSnapshot(p).after.After(f.m.byID[p].producerNow(f.stamp())), false, "the net's recovery of producer "+strconv.Itoa(p)+" after the producer's clock")
-	}
+	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
+	expect(t, f.calls(), before, "requests")
 	expect(t, f.lagging(1), false, "the session lags")
+	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
+	expect(t, f.m.session(sid(1)).nextResetAt, time.Duration(0), "the net's backoff")
 }
 
-// The same step back between the net's request and the last acceptance: the checkpoints go
-// back with it, and the reset is made; the recoveries asked for after it start no later
-// than the producers' clocks.
-func TestNet_StepBackOfTheProducersClockAtTheLastAcceptanceLeavesTheResetToBeMade(t *testing.T) {
+// The same step back between the net's request and the last acceptance cancels the reset.
+func TestNet_CheckpointAheadOfTheProducersClockAtTheLastAcceptanceCancelsTheReset(t *testing.T) {
 	f := upNet(t, all)
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
@@ -567,14 +560,11 @@ func TestNet_StepBackOfTheProducersClockAtTheLastAcceptanceLeavesTheResetToBeMad
 	f.m.alive(live, at, at, f.stamp(), true)
 	f.accept(preReq)
 	f.accept(liveReq)
-	expectSessions(t, f.resetSessions(), []int{1}, "resets")
-	expect(t, f.logCount("lies after the producer's clock"), 0, "warnings of the clock")
-	f.alive(pre)
-	f.alive(live)
-	f.resetDone()
-	for _, p := range []int{pre, live} {
-		expect(t, f.lastSnapshot(p).after.After(at), false, "the recovery of producer "+strconv.Itoa(p)+" after the reset, after the clock it stepped back to")
-	}
+	expect(t, len(f.out.resets), 0, "resets")
+	s := f.m.session(sid(1))
+	expect(t, s.pending == nil, true, "a reset pending")
+	expect(t, s.nextResetAt > f.m.mono(), true, "the net waits before it tries again")
+	expect(t, f.logCount("lies after the producer's clock"), 1, "warnings of the clock")
 }
 
 // A recovery that reaches its absolute deadline while the reset of its session is
@@ -768,21 +758,20 @@ func TestNet_ProducerEnabledWhileTheLastAcceptanceIsCheckedIsOneEnabledDuringThe
 	expect(t, f.calls(), underway+2, "requests in the step that ends the reset: both producers")
 }
 
-// Only the sibling producer's clock goes back: its checkpoint goes back with it, and the
-// net asks for both producers as usual, the sibling from no later than its clock.
-func TestNet_SiblingOnlyClockRollbackTakesItsCheckpointBackAndTheNetActs(t *testing.T) {
+// Only the sibling producer's clock goes back: its checkpoint lies after its now while the
+// sampled producer's is valid. The net waits at the trigger.
+func TestNet_SiblingOnlyClockRollbackHoldsTheNetBack(t *testing.T) {
 	f := upNet(t, all)
-	stepAt := f.now()
 	f.liveSkew = 30 * time.Minute
 	before := f.calls()
-	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)) > 0, true, "a request")
-	cp, _ := f.checkpoint(1, live)
-	expect(t, cp.After(stepAt.Add(-30*time.Minute)), false, "the sibling's checkpoint after the clock it stepped back to")
+	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
+	expect(t, f.calls(), before, "requests")
+	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
 	expect(t, f.lagging(1), false, "the session lags")
 }
 
-// The same between the net's requests and the last acceptance: the reset is made.
-func TestNet_SiblingOnlyClockRollbackBeforeTheLastAcceptanceLeavesTheResetToBeMade(t *testing.T) {
+// The same between the net's requests and the last acceptance: no reset.
+func TestNet_SiblingOnlyClockRollbackBeforeTheLastAcceptanceCancelsTheReset(t *testing.T) {
 	f := upNet(t, all)
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
@@ -791,8 +780,8 @@ func TestNet_SiblingOnlyClockRollbackBeforeTheLastAcceptanceLeavesTheResetToBeMa
 	f.m.alive(live, at, at, f.stamp(), true)
 	f.accept(preReq)
 	f.accept(liveReq)
-	expectSessions(t, f.resetSessions(), []int{1}, "resets")
-	expect(t, f.logCount("lies after the producer's clock"), 0, "warnings of the clock")
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.logCount("lies after the producer's clock"), 1, "warnings of the clock")
 }
 
 // A producer down for a processing delay, disabled so that the reset skips it, and enabled
