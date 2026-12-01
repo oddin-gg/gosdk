@@ -2210,3 +2210,23 @@ func TestActor_TickWaitsOnlyForTheFactsQueuedWhenItFired(t *testing.T) {
 	expect(t, strings.Join(order, " "), "factChannelReopened factTick", "the facts handled in the tick's turn")
 	expect(t, r.a.essentialQueued(), 1, "facts left queued for the drain after the tick")
 }
+
+// A close signalled while a tick's turn handles the facts queued before it stops that drain,
+// and the tick is not handled: the facts left are the close's, and no deadline is judged
+// without them (an event recovery timed out whose report of dropped messages was left, say).
+func TestActor_TickIsNotHandledWhenTheCloseInterruptsItsDrain(t *testing.T) {
+	r := newActorRig(t)
+	r.a.postEssential(factChannelReopened{session: sid(1)})
+	r.a.postEssential(factDiscarded{session: sid(1), producer: liveID, requestID: 1})
+	takes := 0
+	r.a.beforeEssential = func() {
+		takes++
+		if takes == 2 {
+			r.a.signalStop() // after the first fact, before the report
+		}
+	}
+	h := r.record()
+	r.a.tickTurn()
+	expect(t, strings.Join(kinds(h.all()), " "), "factChannelReopened", "the facts handled in the tick's turn")
+	expect(t, r.a.essentialQueued(), 1, "facts left for the close")
+}

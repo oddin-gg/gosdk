@@ -542,9 +542,13 @@ func (a *recoveryActor) run() {
 // say, would tell the producer up and count a failure). Only those: a fact posted while they
 // are handled waits for the drain after the tick, so a stream of them cannot hold the tick
 // back. The tick waits for at most the facts queued when it fired, which the drain after it
-// would have handled at once anyway.
+// would have handled at once anyway. A close signalled meanwhile stops that drain, and the
+// tick is not handled: the facts left are the close's, and no deadline is judged without them.
 func (a *recoveryActor) tickTurn() {
 	a.drainEssentialUpTo(a.essentialQueued())
+	if a.stopping() {
+		return
+	}
 	a.handle(factTick{})
 }
 
