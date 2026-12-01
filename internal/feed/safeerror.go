@@ -87,8 +87,8 @@ func newSafeError(err error, token string) error {
 	if errors.As(err, &ae) && ae != amqp.ErrClosed {
 		be := &sdkerr.BrokerError{Code: ae.Code, Server: ae.Server, Recover: ae.Recover}
 		var shown string
-		if reason, ok := redactText(ae.Reason, token); ok {
-			be.Reason = escapeReason(reason)
+		if reason, ok := safeReason(ae.Reason, token); ok {
+			be.Reason = reason
 			shown = be.Error()
 		} else {
 			shown = fmt.Sprintf("gosdk: broker error (code %d): reason withheld", ae.Code)
@@ -157,6 +157,18 @@ func containsForm(s, token string) bool {
 	return false
 }
 
+// safeReason is the broker's reason as BrokerError carries it: redacted,
+// escaped to one bounded line, and redacted again, because escaping can write
+// the token (a token holding a literal `\n` comes back when the reason holds a
+// newline). ok is false when the text cannot be made safe.
+func safeReason(reason, token string) (string, bool) {
+	reason, ok := redactText(reason, token)
+	if !ok {
+		return "", false
+	}
+	return redactText(escapeReason(reason), token)
+}
+
 // reasonMaxLen bounds the broker reason carried in an error.
 const reasonMaxLen = 256
 
@@ -188,6 +200,11 @@ func redactText(s, token string) (string, bool) {
 		s = strings.ReplaceAll(s, f, redactedPlaceholder)
 	}
 	for _, f := range forms {
+		// A form shorter than the window can be formed again by the
+		// replacement when it overlaps the placeholder.
+		if strings.Contains(s, f) {
+			return "", false
+		}
 		for i := 0; i+leakWindow <= len(f); i++ {
 			if strings.Contains(s, f[i:i+leakWindow]) {
 				return "", false

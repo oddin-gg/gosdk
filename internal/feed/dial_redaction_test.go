@@ -274,6 +274,53 @@ func TestBrokerReasonIsOneBoundedLine(t *testing.T) {
 	}
 }
 
+// Escaping the reason must not write the token: a token holding a literal
+// backslash sequence is recreated when the broker's text holds the character
+// that sequence stands for. Short tokens, so no 8-byte piece catches it first.
+func TestEscapingTheReasonDoesNotRecreateTheToken(t *testing.T) {
+	cases := map[string]string{
+		`Xy\nZw`:     "user Xy\nZw refused",
+		`Xy\tZw`:     "user Xy\tZw refused",
+		`Xy\x00Zw`:   "user Xy\x00Zw refused",
+		`Xy\"Zw`:     "user Xy\"Zw refused",
+		`Xy\\Zw`:     "user Xy\\Zw refused",
+		`Xy\u200bZw`: "user Xy\u200bZw refused",
+	}
+	for tok, reason := range cases {
+		t.Run(tok, func(t *testing.T) {
+			if strings.Contains(reason, tok) {
+				t.Fatalf("fixture: the reason already holds the token")
+			}
+			err := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: reason}, tok)
+			var be *sdkerr.BrokerError
+			if !errors.As(err, &be) || be.Code != amqp.AccessRefused {
+				t.Fatalf("no BrokerError with the code: %v", err)
+			}
+			for _, text := range []string{be.Reason, be.Error(), err.Error()} {
+				for _, form := range tokenForms(tok) {
+					if strings.Contains(text, form) {
+						t.Errorf("%q contains %q", text, form)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The replacement itself can form the token again when the token overlaps the
+// placeholder; such a text is not used.
+func TestRedactionDoesNotFormTheTokenAgain(t *testing.T) {
+	const tok = "]]"
+	if got, ok := redactText("user ]]] refused", tok); ok && strings.Contains(got, tok) {
+		t.Errorf("redactText = %q, ok", got)
+	}
+	err := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: "user ]]] refused"}, tok)
+	var be *sdkerr.BrokerError
+	if !errors.As(err, &be) || strings.Contains(be.Reason, tok) || strings.Contains(err.Error(), tok) {
+		t.Errorf("err = %q, reason = %q", err, be.Reason)
+	}
+}
+
 // reconnectLoop, run for real: the Disconnected event and the log line carry
 // the redacted error.
 func TestReconnectLoopReportsARedactedDisconnect(t *testing.T) {
