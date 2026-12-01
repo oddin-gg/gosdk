@@ -477,9 +477,9 @@ func (m *machine) quiet(t *track, l *lane, mono time.Duration) bool {
 }
 
 // anyLateStart reports whether a lane of the producer keeps where it was late from: a late
-// start, or a genuine late start folded into a gap the safety net opened for a reset it has
-// not made (which keeps no producer down by itself). Each keeps the producer down for the
-// processing delay.
+// start, a late alive held and not judged yet, or a genuine late start folded into a gap the
+// safety net opened for a reset it has not made (which keeps no producer down by itself).
+// Each keeps the producer down for the processing delay.
 func (m *machine) anyLateStart(t *track) bool {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && l.keepsLateStart() {
@@ -490,5 +490,5 @@ func (m *machine) anyLateStart(t *track) bool {
 }
 
 func (l *lane) keepsLateStart() bool {
-	return l.lateSet || (l.gap != nil && l.gap.pendingReset && l.gap.fromLate)
+	return l.lateSet || len(l.held) > 0 || (l.gap != nil && l.gap.pendingReset && l.gap.fromLate)
 }

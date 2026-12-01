@@ -74,3 +74,21 @@ func TestNet_ResetNotMadeLeavesTheGenuineLateStartItTookIn(t *testing.T) {
 		})
 	}
 }
+
+// A late alive held and not judged keeps the producer down for the processing delay, as a
+// late start does, though a newer sample says the lane is on time.
+func TestDelay_HeldLateAliveKeepsTheProducerDown(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	expectDown(t, f, pre, false, "up")
+	f.clock.advance(time.Second)
+	f.alive(pre)
+	heldLateAlive(f)
+	f.clock.advance(10 * time.Millisecond)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, f.now(), f.now(), f.stamp(), true, true) // held, on time
+	l := laneOf(f, 1, pre)
+	expect(t, len(l.held), 1, "the late alive waits for its judgement")
+	f.advance(10 * time.Millisecond)
+	expectDown(t, f, pre, true, "down for the late alive not judged")
+}
