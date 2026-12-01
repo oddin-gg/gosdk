@@ -2882,3 +2882,63 @@ func TestActor_AnEventRecoveryEndedDuringARetryAfterNeverSendsAgain(t *testing.T
 		})
 	}
 }
+
+// The actor shutting down while the API client stays open ends every recovery
+// call that waits for a Retry-After: none sends again once the actor has stopped
+// handling answers.
+func TestActor_ShutdownEndsRecoveryCallsWaitingForARetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		path  string
+		start func(a *recoveryActor)
+	}{
+		{"snapshot", "/recovery/initiate_request", func(a *recoveryActor) {
+			a.request(snapshotRequest{producerID: liveID, producer: "live", requestID: 81})
+		}},
+		{"event odds", "/odds/events/", func(a *recoveryActor) {
+			a.eventRequest(eventRequest{producerID: liveID, producer: "live", requestID: 82, eventID: matchURN(1)})
+		}},
+		{"event stateful", "/stateful_messages/events/", func(a *recoveryActor) {
+			a.eventRequest(eventRequest{producerID: liveID, producer: "live", requestID: 83, eventID: matchURN(1), stateful: true})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newActorRig(t)
+			var served atomic.Int32
+			rateLimited := make(chan struct{}, 1)
+			serve := func(w http.ResponseWriter, req *http.Request) bool {
+				if !strings.Contains(req.URL.Path, tc.path) {
+					return false
+				}
+				served.Add(1)
+				select {
+				case rateLimited <- struct{}{}:
+				default:
+				}
+				w.Header().Set("Retry-After", strconv.FormatInt(time.Now().Unix()+120, 10))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return true
+			}
+			r.hits.override.Store(&serve)
+			r.run()
+
+			tc.start(r.a)
+			select {
+			case <-rateLimited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request never reached the API")
+			}
+			// the API client stays open: only the actor stops
+			started := time.Now()
+			if !r.stop() {
+				t.Fatal("the actor and its workers did not end: a call is still waiting for its Retry-After")
+			}
+			if took := time.Since(started); took > 2*time.Second {
+				t.Fatalf("the shutdown took %v", took)
+			}
+			if got := served.Load(); got != 1 {
+				t.Fatalf("%d POSTs reached the API, want the one that was rate limited", got)
+			}
+		})
+	}
+}
