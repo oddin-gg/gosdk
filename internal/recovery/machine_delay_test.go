@@ -1837,6 +1837,31 @@ func TestDelay_LateDeliveryHandledAfterSeveralCompletionsStartsBeforeThem(t *tes
 	}
 }
 
+// A recovery that covers a delay gap starts where the session was first found late, and
+// names it: the delay recovery of a lane on time again, and one of another cause that takes
+// along the late start of a lane waiting for the interval.
+func TestDelay_RecoveryOfADelayGapNamesWhereTheSessionWasFirstFoundLate(t *testing.T) {
+	for _, how := range []string{"on time again", "another cause"} {
+		t.Run(how, func(t *testing.T) {
+			f, from := lateLane(t)
+			lateFor(f, 30*time.Second)
+			if how == "another cause" {
+				f.m.byID[pre].delayNotBefore = f.m.mono() + time.Hour // the lane waits for the interval
+			}
+			f.live(1, pre, time.Second)
+			f.advance(10 * time.Millisecond)
+			if how == "another cause" {
+				expect(t, f.m.byID[pre].active == nil, true, "nothing asked for the lane alone")
+				f.unsubscribed(pre)
+			}
+			a := f.m.byID[pre].active
+			expect(t, a != nil, true, "a recovery in flight")
+			expectTime(t, a.after, from, "it starts at the late start")
+			expect(t, a.earlier[sid(1)], "where the session was first found late", "why it starts before the checkpoint")
+		})
+	}
+}
+
 // A late start kept provisionally (taken while a request that has delivered nothing yet is
 // awaited) within the margin of the window's edge stops the net as a confirmed one does,
 // though the checkpoint has moved well inside the window since.

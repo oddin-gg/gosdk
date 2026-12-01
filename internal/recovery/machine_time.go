@@ -375,8 +375,12 @@ func (m *machine) onTimeAgain(t *track, l *lane, mono time.Duration) bool {
 // recovery goes out for another reason and covers it (request).
 func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 	alone := l.gap == nil || l.gap.onlyLate
+	lateFrom := l.lateFrom
+	if l.gap != nil && l.gap.fromLate {
+		lateFrom = earlierOf(lateFrom, l.gap.lateFrom)
+	}
 	l.gap = m.openGap(l.gap, l.lateFrom, false, causeProcessingDelay)
-	l.gap.fromLate = true
+	l.gap.fromLate, l.gap.lateFrom = true, lateFrom
 	l.gap.onlyLate = alone
 	// where the lateness may have dropped messages from, as for a lost queue: a seed the
 	// client sets later does not move it

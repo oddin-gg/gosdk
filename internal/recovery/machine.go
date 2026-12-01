@@ -1436,7 +1436,8 @@ func (m *machine) earlierThanCheckpoints(t *track, a *active) map[uuid.UUID]stri
 		// the start is the oldest gap of the producer, whichever lane or alive opened it:
 		// this session's own late start is named only when it accounts for it
 		why := "an earlier gap of the producer"
-		if (l.lateSet && !l.lateFrom.After(a.after)) || (l.maybe && !l.maybeFrom.After(a.after)) {
+		lateGap := l.gap != nil && l.gap.fromLate && !l.gap.lateFrom.After(a.after)
+		if lateGap || (l.lateSet && !l.lateFrom.After(a.after)) || (l.maybe && !l.maybeFrom.After(a.after)) {
 			why = "where the session was first found late"
 		}
 		if t.rewind != nil && !t.rewind.from.After(a.after) {
@@ -3397,8 +3398,9 @@ type gap struct {
 	cause statusCause
 	// fromLate says a lane that was late and is on time again opened it, or joined
 	// it: the recovery that covers it recovers what a queue length limit may have
-	// dropped while the lane was late.
+	// dropped while the lane was late, from lateFrom, the earliest late start it took.
 	fromLate bool
+	lateFrom time.Time
 	// onlyLate says nothing but a lane that was late and is on time again opened it:
 	// a lane that turns late again before it is asked for takes it back into its late
 	// start, since a recovery sent into the renewed backlog could be cut from the
