@@ -785,6 +785,7 @@ func (m *machine) pruneResets(s *session, mono time.Duration) {
 // the end was, is evidence of the queue that took its place, and stays.
 func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	l.above = false
+	l.lost, l.lostAt, l.lostCause = true, m.mono(), cause
 	// the queue that held the backlog of a late lane is gone, and the gap starts
 	// where that backlog may have lost messages; what the new queue holds says
 	// nothing of the lane yet
@@ -917,7 +918,7 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		measured := min(max(received.mono-t.lastAliveAt, time.Second), max(time.Second, m.settings.maxInactivity))
 		t.aliveInterval += (measured - t.aliveInterval) / 4
 	}
-	before, hadAlive, previous := t.pointNow(received), t.hasAlive, t.lastAliveReading
+	hadAlive, previous := t.hasAlive, t.lastAliveReading
 	oldClock := t.producerNow(received)
 	t.hasAlive = true
 	t.lastAliveAt = received.mono
@@ -930,7 +931,7 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	// show the clock fallen back since
 	point := t.pointNow(received)
 	if hadAlive {
-		m.clockRead(t, before, point, oldClock, t.producerNow(received), previous)
+		m.clockRead(t, point, oldClock, t.producerNow(received), previous)
 	} else {
 		m.holdPointsAt(t, point)
 	}
@@ -980,10 +981,10 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 	if t == nil || !m.catalog.enabled(t.id) || !validStamp(generatedAt) {
 		return
 	}
-	before, oldClock := t.pointNow(received), t.producerNow(received)
+	oldClock := t.producerNow(received)
 	t.recentOffsets = recentOffsets(t.recentOffsets, measureOffset(generatedAt, received), received.mono)
 	if t.hasAlive {
-		m.clockRead(t, before, t.pointNow(received), oldClock, measureOffset(generatedAt, received).producerNow(received), t.lastAliveReading)
+		m.clockRead(t, t.pointNow(received), oldClock, measureOffset(generatedAt, received).producerNow(received), t.lastAliveReading)
 	}
 }
 
@@ -3477,18 +3478,19 @@ func (t *track) pointNow(at Stamp) time.Time {
 }
 
 // clockRead holds the producer's points once an alive moved the producer's now a point is
-// placed at from before to after, and its clock from oldClock, by the offset of the alive
-// before, to newClock: at after, or, when either fell back by more than wallStep, at the
-// producer's clock at the alive before (previous) as the offsets known now place it. The
-// step back happened after that alive, so what the producer sent since is stamped from
-// there on, and a point held there skips none of it. The clock itself is read, not only
-// the point: a clock ahead of the SDK's that steps back and stays ahead moves no point,
-// but stamps what it sends after the step before what it sent ahead of it. Less than
-// wallStep is the jitter of the network between two alives. Each lane of the producer keeps
+// placed at to after, and its clock from oldClock, by the offset of the alive before, to
+// newClock: at after, or, when its clock fell back by more than wallStep, at the producer's
+// clock at the alive before (previous) as the offsets known now place it. The step back
+// happened after that alive, so what the producer sent since is stamped from there on, and
+// a point held there skips none of it. The producer's clock itself is read, not the point:
+// a clock ahead of the SDK's that steps back and stays ahead moves no point, but stamps
+// what it sends after the step before what it sent ahead of it; and a point that falls with
+// the SDK's wall clock, which caps it, while the producer's clock runs on, is no fall of the
+// producer's. Less than wallStep is the jitter of the network between two alives. Each lane of the producer keeps
 // the fall (lane.fellFrom, heldAt), joined with one it keeps still: nothing sent before the
 // step is stamped after oldClock (afterFall).
-func (m *machine) clockRead(t *track, before, after, oldClock, newClock time.Time, previous Stamp) {
-	if before.Sub(after) <= wallStep && oldClock.Sub(newClock) <= wallStep {
+func (m *machine) clockRead(t *track, after, oldClock, newClock time.Time, previous Stamp) {
+	if oldClock.Sub(newClock) <= wallStep {
 		m.holdPointsAt(t, after)
 		return
 	}
@@ -3499,6 +3501,27 @@ func (m *machine) clockRead(t *track, before, after, oldClock, newClock time.Tim
 		}
 	}
 	m.holdPointsAt(t, held)
+	for _, s := range m.sessions {
+		l := s.lane(t.id)
+		if l == nil || !l.lost || l.lostAt <= previous.mono || (l.gap != nil && !l.gap.from.After(held)) {
+			continue
+		}
+		// the lane's queue was lost after the alive before the step: what the producer sent
+		// after the step went with it, stamped from held on, and a recovery asked for before
+		// this alive, from where the lane was then, did not cover it, completed or not; its
+		// gap opens again from held, with a new number
+		cause := l.lostCause
+		if cause == causeSafetyNetReset {
+			// the reset is done: the gap is a lost queue's
+			cause = causeChannelLost
+		}
+		l.gap = m.openGap(l.gap, held, false, cause)
+		l.lossFrom = earlierOf(l.lossFrom, held)
+		if !l.hasLoss {
+			l.hasLoss, l.lossFrom = true, held
+		}
+		m.markDown(t, cause)
+	}
 }
 
 // fall keeps a fall of the producer's clock from fellFrom, which held the points at heldAt,
@@ -3703,6 +3726,12 @@ type lane struct {
 	// fellFrom moves no checkpoint past heldAt (afterFall). Zero for none. A lost queue
 	// does not end it: what the session took of it may still be handled after the loss.
 	fellFrom, heldAt time.Time
+	// lost says the lane's queue was lost at lostAt, on the monotonic clock, for lostCause:
+	// a step back of the producer's clock shown after it reaches into what went with it
+	// (clockRead).
+	lost      bool
+	lostAt    time.Duration
+	lostCause statusCause
 	// jumps are the checkpoints the completions of the lane's recoveries moved, oldest
 	// first, each with when it moved, on the monotonic clock: a delivery taken before a
 	// completion and handled after it, after several perhaps, started from the checkpoint

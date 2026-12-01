@@ -60,10 +60,20 @@ func (f *feed) monoSeconds(n int) {
 		f.advanceMono(time.Second)
 		f.monoCount++
 		if f.monoCount%10 == 0 {
-			f.alive(pre)
-			f.alive(live)
+			f.runningAlive(pre)
+			f.runningAlive(live)
 		}
 	}
+}
+
+// runningClock is the producers' clock while only the monotonic clock moves: it runs on,
+// as a real producer's does, while the SDK's wall clock stands still.
+func (f *feed) runningClock() time.Time { return f.now().Add(time.Duration(f.monoCount) * time.Second) }
+
+// runningAlive is an alive of the producer stamped by its running clock.
+func (f *feed) runningAlive(p int) {
+	at := f.runningClock()
+	f.m.alive(p, at, at, f.stamp(), true)
 }
 
 // withSettings is a feed whose default settings were changed.
@@ -1864,4 +1874,33 @@ func TestMachineTime_SessionPastAFallIsHeldByTheNextOneAlone(t *testing.T) {
 	f.processed(1, pre, sentBeforeTheSecond, 0)
 	cp, _ := f.checkpoint(1, pre)
 	expectTime(t, cp, heldBySecond, "the checkpoint, held where the second fall held the points")
+}
+
+// The producer's clock steps back, the connection is lost before the alive that shows it,
+// and the recovery of the lost queues, asked for from the checkpoint the session had,
+// completes before that alive: the messages the producer sent between the step and the
+// loss, stamped before that checkpoint, went with the queue, and nothing covers them. The
+// alive that shows the step opens the lane's gap again, from the producer's clock at the
+// alive before it, and they are asked for.
+func TestMachineTime_QueueLostAfterAStepBackIsAskedForAgainWhenTheStepShows(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	t0 := f.now()
+	f.processed(1, pre, t0, 0)
+	// the step, five seconds on, half a minute back; sent six seconds on, lost at seven
+	sentAfterTheStep := t0.Add(6*time.Second - 30*time.Second)
+	f.clock.advance(7 * time.Second)
+	f.connectionDown()
+	f.m.connectionUp()
+	first := f.lastSnapshot(pre)
+	expect(t, first.after.After(sentAfterTheStep), true, "the first recovery starts after what the step sent (the machine cannot know yet)")
+	f.complete(first, 1)
+	f.clock.advance(3 * time.Second)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	again := f.lastSnapshot(pre)
+	if again.requestID == first.requestID {
+		t.Fatal("no recovery asked for once the step shows")
+	}
+	expect(t, again.after.After(sentAfterTheStep), false, "the recovery asked for again from "+fmtTime(again.after)+", after "+fmtTime(sentAfterTheStep))
 }
