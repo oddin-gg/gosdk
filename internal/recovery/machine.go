@@ -1561,7 +1561,8 @@ func (m *machine) holdLanesAt(t *track, point time.Time) {
 			l.gap.from = point
 		}
 		if l.gap != nil && l.gap.fromLate && l.gap.lateFrom.After(point) {
-			// what a reset of the net that is not made rebuilds a delay gap from (dropPending)
+			// what a reset of the net that is not made gives back to the lane as its late
+			// start (dropPending)
 			l.gap.lateFrom = point
 		}
 		if l.hasLoss && l.lossFrom.After(point) {

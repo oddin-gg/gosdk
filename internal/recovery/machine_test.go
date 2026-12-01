@@ -241,24 +241,29 @@ func TestMachine_SessionOpenedLaterTakesAClientStartAheadCappedAtTheProducersNow
 	expectTime(t, got, setAt, "the resume point five minutes after the new start, nothing received")
 }
 
-// A late start a lane folded into its gap, ahead of the producer's now (taken from a client's
-// start before the producer's clock was known): the recovery lowers it with the gap's start,
-// so a reset of the net that is not made rebuilds the delay gap from no later than that now.
-func TestMachine_RecoveryLowersTheLateStartOfALaneGapAheadOfTheProducersNow(t *testing.T) {
+// A late start a lane folded into the net's gap, ahead of the producer's now (taken from a
+// client's start before the producer's clock was known): the recovery lowers it with the
+// gap's start, so a reset of the net that is not made gives the lane back a late start no
+// later than that now.
+func TestMachine_ResetNotMadeGivesBackALateStartNoLaterThanTheProducersNowAtTheRequest(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
 	ahead := f.now().Add(time.Hour)
-	l := f.m.session(sid(1)).lane(pre)
-	l.gap.from = ahead
+	s := f.m.session(sid(1))
+	l := s.lane(pre)
+	l.gap.from, l.gap.pendingReset = ahead, true
 	l.gap.fromLate, l.gap.lateFrom = true, ahead
 	l.checkpoint = ahead
 	f.aliveOffBy(pre, -time.Hour, true)
 	expect(t, len(f.snapshots(pre)), 1, "the first recovery")
 	now := f.now().Add(-time.Hour)
 	expectTime(t, l.gap.from, now, "the gap's start")
-	expectTime(t, l.gap.lateFrom, now, "the late start the gap took in")
 	expectTime(t, l.checkpoint, now, "the checkpoint")
+
+	f.m.dropPending(s)
+	expect(t, l.lateSet, true, "a late start given back")
+	expectTime(t, l.lateFrom, now, "the late start given back")
 }
 
 // RecoveryMachineTest: theWindowIsCountedBackByTheProducersClockWhicheverWayItIsOff
