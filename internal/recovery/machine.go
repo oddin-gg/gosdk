@@ -3570,6 +3570,15 @@ func (r *replay) settled(settled time.Duration) []int {
 	return none
 }
 
+// lastEnd is when the session's last replay ended, on the monotonic clock: zero for none.
+func (r *replay) lastEnd() time.Duration {
+	var end time.Duration
+	for _, e := range r.past {
+		end = max(end, e.end)
+	}
+	return end
+}
+
 // busy reports whether a request the session awaits is not decided yet.
 func (r *replay) busy() bool { return len(r.pending) > 0 }
 

@@ -298,8 +298,9 @@ func (m *machine) seenLate(t *track, l *lane, at time.Duration) {
 // replay included.
 //
 // Where a lane was late from is kept by observeLate, from the deliveries that prove it,
-// and here by a lane that takes nothing while alives flow on a bound queue and no
-// recovery is in flight for it. No gap opens, and nothing is asked, while it is late: a
+// and here by a lane that takes nothing while alives flow on a bound queue, with no
+// request of the session's pending, for longer than the limit since its last delivery and
+// since the end of the session's last replay. No gap opens, and nothing is asked, while it is late: a
 // recovery then would land behind the backlog, and could be dropped from the queue with
 // it. The lane opens a gap from there when it is on time again, on the evidence of a
 // sample taken on its queue within the limit with the producer's clock offset fresh;
@@ -321,7 +322,9 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		if l.late {
 			m.seenLate(t, l, mono)
 		}
-		if quiet && m.bound(s) && !s.replay.busy() {
+		if quiet && m.bound(s) && !s.replay.busy() && mono-max(l.lastAt, s.replay.lastEnd()) > limit {
+			// the silence that a replay explains is no evidence: it counts from the end of
+			// the session's last replay
 			m.lateFound(t, l, l.checkpoint, mono)
 		}
 		switch {

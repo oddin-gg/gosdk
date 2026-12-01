@@ -291,6 +291,37 @@ func TestReplay_RequestWithoutAReplayDoesNotStretchAnOverlappingReplay(t *testin
 	expectTime(t, l.lateFrom, checkpoint, "before the late delivery")
 }
 
+// The silence of a lane while the session takes another producer's replay is the replay's:
+// a look at the clock after the marker and before the lane's next delivery sets no start,
+// and the lane asks for nothing once it is on time.
+func TestReplay_SilenceDuringAReplayStartsNothingAfterItsMarker(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.unsubscribed(live)
+	r := f.lastSnapshot(live)
+	f.accept(r)
+	f.alive(live)
+	for range 40 { // the session takes the live producer's replay, nothing of the prematch one
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.alive(pre)
+			f.alive(live)
+		}
+		f.processed(1, live, f.now().Add(-time.Hour), r.requestID)
+		f.m.tick()
+	}
+	expect(t, laneOf(f, 1, pre).lateSet, false, "nothing during the replay")
+	f.snapshotComplete(1, live, r.requestID)
+	f.advance(time.Second) // a look at the clock before the prematch lane takes anything
+	expect(t, laneOf(f, 1, pre).lateSet, false, "the silence was the replay's")
+	f.live(1, pre, 42*time.Second) // queued behind the replay
+	f.advance(time.Second)
+	before := len(f.snapshots(pre))
+	f.live(1, pre, time.Second) // on time
+	f.advance(time.Second)
+	expectCalls(t, f, pre, before, "no delay recovery")
+}
+
 // A request that ended with nothing of it handled is not decided until the session has
 // taken something after the end that says every delivery taken before it was handled: a
 // snapshot message taken before the end and reported after it still proves the replay. An

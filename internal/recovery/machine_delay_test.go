@@ -295,7 +295,8 @@ func TestDelay_MessagesQueuedBehindAReplayAreLateForTheStatusButAskNothing(t *te
 }
 
 // A lane that takes nothing for longer than the limit while alives flow sets the start,
-// unless a recovery is in flight.
+// unless a recovery is in flight; after its replay, once the silence has lasted longer
+// than the limit since the replay ended.
 func TestDelay_QuietLaneSetsTheStartOutsideARecoveryOnly(t *testing.T) {
 	quiet := func(f *feed) {
 		for range 30 {
@@ -317,7 +318,9 @@ func TestDelay_QuietLaneSetsTheStartOutsideARecoveryOnly(t *testing.T) {
 	expect(t, laneOf(f, 1, pre).lateSet, false, "no start in flight")
 	f.complete(r, 1)
 	f.advance(time.Second)
-	expect(t, laneOf(f, 1, pre).lateSet, true, "the start once the recovery is over")
+	expect(t, laneOf(f, 1, pre).lateSet, false, "the silence so far is the replay's")
+	quiet(f)
+	expect(t, laneOf(f, 1, pre).lateSet, true, "the start once the silence outlasts the replay by the limit")
 
 	g := upWith(t, all)
 	g.runWithAlives(30 * time.Second)
