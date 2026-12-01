@@ -247,12 +247,9 @@ func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Ti
 	if verdict == behind {
 		return
 	}
-	from := l.checkpoint
-	if l.jumpAt != 0 && taken.mono < l.jumpAt {
-		// a completion moved the checkpoint after this delivery was taken: what the
-		// session had finished then is where the queue may have lost messages from
-		from = earlierOf(from, l.jumpFrom)
-	}
+	// completions may have moved the checkpoint after this delivery was taken: what the
+	// session had finished then is where the queue may have lost messages from
+	from := l.checkpointAt(taken.mono)
 	if verdict == provisional {
 		if l.maybe {
 			l.maybeFrom = earlierOf(l.maybeFrom, from)

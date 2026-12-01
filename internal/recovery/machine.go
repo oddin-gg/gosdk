@@ -894,6 +894,7 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 	if requestID != 0 {
 		m.seeReplay(s, requestID, producerID)
 	}
+	m.settle(s, taken.mono)
 	if !validStamp(generatedAt) {
 		// not a time: as the sample it would read as an age from the epoch. A
 		// snapshot message is still heard: the request id says it is on its way,
@@ -934,6 +935,9 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 	s, t, l := m.laneOf(id, producerID)
 	if l == nil {
 		return
+	}
+	if !held {
+		m.settle(s, taken.mono)
 	}
 	current := m.current(s, gen)
 	if current {
@@ -1160,6 +1164,19 @@ func (m *machine) gapCause(t *track) statusCause {
 		}
 	}
 	return causeRecoveryDiscarded
+}
+
+// settle says the machine has handled every delivery the session took before taken, on the
+// monotonic clock (see session.settled): a completion's jump that only such a delivery
+// could need is forgotten.
+func (m *machine) settle(s *session, taken time.Duration) {
+	if taken <= s.settled {
+		return
+	}
+	s.settled = taken
+	for _, l := range s.lanes {
+		l.jumps = slices.DeleteFunc(l.jumps, func(j jump) bool { return j.at <= taken })
+	}
 }
 
 // endReplay says the replay of the request ended for the session at mono. An episode that
@@ -1760,7 +1777,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		}
 		if a.seen[s.id] {
 			// the snapshot is as of the request, and what came after was in the queue before it
-			l.jumpFrom, l.jumpAt = l.checkpoint, mono
+			l.jump(mono)
 			l.checkpoint = laterOf(l.checkpoint, a.requestedAt)
 		}
 	}
@@ -3232,6 +3249,14 @@ type session struct {
 	lagging bool
 	// replay is where the session's queue stands against the replays delivered to it.
 	replay replay
+	// settled is a take time, on the monotonic clock, before which the machine has handled
+	// every delivery the session took: the session hands its messages to the client in
+	// the order it took them and reports each once it settled, and it reports an alive
+	// as it takes it, held while a message handed over has not settled. So a message's
+	// report, or an alive's that is not held, comes after the reports of everything taken
+	// before it, in the one queue of the samples. A sample the full queue dropped is
+	// never handled; settled passes it all the same.
+	settled time.Duration
 }
 
 // start is where a recovery of the lane's producer would have to start for the
@@ -3313,11 +3338,45 @@ type lane struct {
 	// evGen is the newest generation of a queue the lane took a delivery from as
 	// evidence: what a queue that ends later than that says nothing of it.
 	evGen uint64
-	// jumpFrom is the checkpoint the completion of the lane's last recovery moved, and
-	// jumpAt when it did, on the monotonic clock, zero for never: a delivery taken before
-	// it and handled after started from the checkpoint it had before.
-	jumpFrom time.Time
-	jumpAt   time.Duration
+	// jumps are the checkpoints the completions of the lane's recoveries moved, oldest
+	// first, each with when it moved, on the monotonic clock: a delivery taken before a
+	// completion and handled after it, after several perhaps, started from the checkpoint
+	// the earliest of them moved (checkpointAt). One is kept until the session has handled
+	// every delivery it took before it (session.settled).
+	jumps []jump
+}
+
+// jump is a checkpoint a completion moved, and when, on the monotonic clock.
+type jump struct {
+	at   time.Duration
+	from time.Time
+}
+
+// maxJumps bounds the jumps a lane keeps while its session settles nothing. Beyond it the
+// two oldest are joined, the earlier checkpoint with the later time: a delivery taken
+// between them starts further back, which repeats what it had finished, and never skips
+// what it had not.
+const maxJumps = 8
+
+// jump says a completion at at moves the lane's checkpoint on from where it is now.
+func (l *lane) jump(at time.Duration) {
+	l.jumps = append(l.jumps, jump{at: at, from: l.checkpoint})
+	if len(l.jumps) > maxJumps {
+		l.jumps[1].from = l.jumps[0].from
+		l.jumps = slices.Delete(l.jumps, 0, 1)
+	}
+}
+
+// checkpointAt is the checkpoint the lane had when it took a delivery at taken, on the
+// monotonic clock, as far as completions moved it since: the one the earliest completion
+// after taken moved, since a checkpoint only moves on.
+func (l *lane) checkpointAt(taken time.Duration) time.Time {
+	for _, j := range l.jumps {
+		if taken < j.at {
+			return earlierOf(l.checkpoint, j.from)
+		}
+	}
+	return l.checkpoint
 }
 
 // gap is what a session misses of a producer, from from; the zero time for

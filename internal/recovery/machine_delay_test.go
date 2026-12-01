@@ -1811,3 +1811,28 @@ func TestDelay_GapOfAnotherCauseIsAskedForInsideTheInterval(t *testing.T) {
 	expect(t, len(f.snapshots(pre)), before+1, "asked after the ordinary backoff")
 	expect(t, f.m.mono() < tr.delayNotBefore, true, "inside the interval")
 }
+
+// A late delivery taken before several recoveries of the producer completed, handled after
+// them, starts where the session was before it, not at the checkpoint the first completion
+// left; also past the completions a lane keeps apart, and after an alive held behind it.
+func TestDelay_LateDeliveryHandledAfterSeveralCompletionsStartsBeforeThem(t *testing.T) {
+	for _, n := range []int{2, maxJumps + 2} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			f, finished, late := quietThenLate(t)
+			taken := f.stamp()
+			for range n {
+				f.clock.advance(10 * time.Millisecond)
+				f.unsubscribed(pre)
+				f.alive(pre)
+				f.complete(f.lastSnapshot(pre), 1)
+			}
+			expect(t, laneOf(f, 1, pre).checkpoint.After(finished), true, "the completions moved the checkpoint")
+			// an alive taken since, while the delivery has not settled: it settles nothing
+			f.m.sessionAlive(sid(1), f.gen(1), pre, f.now(), f.now(), f.stamp(), true, true)
+			late(taken)
+			l := laneOf(f, 1, pre)
+			expect(t, l.lateSet, true, "the delivery is late")
+			expectTime(t, l.lateFrom, finished, "its start is before the completions")
+		})
+	}
+}
