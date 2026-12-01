@@ -1749,8 +1749,6 @@ func (c *Client) toAPIError(method, path string, status int, body []byte) error 
 	return e
 }
 
-// makeRequest builds an absolute request URL from the configured API host and
-// attaches the access token using canonicalized headers.
 // errInvalidAccessToken is returned, with a fixed text, for an access token
 // that is not a valid header value.
 var errInvalidAccessToken = errors.New("api: the access token contains characters that cannot be sent in an HTTP header")
@@ -1768,6 +1766,8 @@ func ValidAccessToken(token string) bool {
 	return token != ""
 }
 
+// makeRequest builds an absolute request URL from the configured API host and
+// attaches the access token using canonicalized headers.
 func (c *Client) makeRequest(ctx context.Context, method, path string) (*http.Request, error) {
 	basePath, err := c.cfg.APIURL()
 	if err != nil {

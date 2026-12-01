@@ -19,6 +19,10 @@ func TestInvalidHeaderTokenNeverAppearsInErrorsLogsOrEvents(t *testing.T) {
 		"carriage return": "dummyAAAA\rBBBBsecretpart",
 		"nul":             "dummyAAAA\x00BBBBsecretpart",
 		"del":             "dummyAAAA\x7fBBBBsecretpart",
+		// accepted by net/http, refused by the SDK's stricter rule
+		"space":     "dummyAAAA BBBBsecretpart",
+		"tab":       "dummyAAAA\tBBBBsecretpart",
+		"non-ASCII": "dummyAAAA\u00e9BBBBsecretpart",
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gotRequests int
