@@ -11,11 +11,14 @@ import (
 	"log/slog"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -634,3 +637,45 @@ func TestProcessDelivery_Gzip_EmptyBodies(t *testing.T) {
 		}
 	}
 }
+
+// ackFor builds the ack closure of a delivery whose body is large and
+// returns it with a weak pointer to the body's backing array. It is not
+// inlined and keeps no reference to the delivery, so that only the closure
+// can keep the body alive.
+//
+//go:noinline
+func ackFor(c *ChannelConsumer, ack amqp.Acknowledger, size int) (func(), weak.Pointer[byte]) {
+	body := make([]byte, size)
+	d := gzipDelivery(gzipBadRoute, "gzip", body)
+	d.Acknowledger = ack
+	d.DeliveryTag = 7
+	return c.ackFunc(d, 0), weak.Make(&body[0])
+}
+
+// The ack closure that travels with an envelope holds the acknowledger, the
+// tag and the route, not the delivery: the received body (up to 8 MiB, and
+// for gzip a body the envelope does not even keep) is collectable while the
+// closure is alive, and the closure still acks the right tag.
+func TestAckFunc_DoesNotRetainTheReceivedBody(t *testing.T) {
+	c := newConsumerForProcessDelivery()
+	ack := &tagRecordingAcknowledger{}
+	fn, body := ackFor(c, ack, 8<<20)
+	for range 5 {
+		runtime.GC()
+	}
+	if body.Value() != nil {
+		t.Fatal("the received body is still reachable from the ack closure")
+	}
+	c.addUnsettled()
+	fn()
+	runtime.KeepAlive(fn)
+	if got := ack.tags.Load(); got != 7 {
+		t.Fatalf("acked tag %d, want 7", got)
+	}
+}
+
+type tagRecordingAcknowledger struct{ tags atomic.Uint64 }
+
+func (a *tagRecordingAcknowledger) Ack(tag uint64, _ bool) error  { a.tags.Store(tag); return nil }
+func (a *tagRecordingAcknowledger) Nack(uint64, bool, bool) error { return nil }
+func (a *tagRecordingAcknowledger) Reject(uint64, bool) error     { return nil }

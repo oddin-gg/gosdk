@@ -1131,7 +1131,16 @@ func (c *ChannelConsumer) consume(ctx context.Context, deliveries <-chan amqp.De
 // epoch is the reset count of the channel generation the delivery came from:
 // a Reset that closes that channel, also while the delivery is in hand, moves
 // the count past it.
-func (c *ChannelConsumer) ackFunc(d amqp.Delivery, epoch uint64) func() {
+//
+// The closure holds only the acknowledger, the delivery tag and the routing
+// key, never the delivery: the received body stays out of reach of an
+// envelope that waits in the subscription buffer, however large it is.
+func (c *ChannelConsumer) ackFunc(delivered amqp.Delivery, epoch uint64) func() {
+	d := amqp.Delivery{
+		Acknowledger: delivered.Acknowledger,
+		DeliveryTag:  delivered.DeliveryTag,
+		RoutingKey:   delivered.RoutingKey,
+	}
 	return func() {
 		defer c.settleOne() // settle: terminal disposition reached
 		// Serialize against the graceful-teardown Close (see ackMu). If
@@ -1211,8 +1220,9 @@ func (c *ChannelConsumer) admit(ctx context.Context, reset <-chan struct{}, d am
 // decode path keeps the full body too). A body OVER the cap is truncated
 // to a COPIED oversizedRetainBytes prefix: the copy both bounds retention
 // and severs the (possibly multi-megabyte, upstream-controlled) backing
-// array so it stays garbage-collectable even though RawMessage() clones
-// per call. The malformed-route path reaches this BEFORE feedXML.Decode's
+// array, so that nothing the envelope holds - not its ack closure either,
+// which keeps only the acknowledger, tag and route - reaches it, and it is
+// garbage-collectable even though RawMessage() clones per call. The malformed-route path reaches this BEFORE feedXML.Decode's
 // size gate, so without the explicit length check an oversized body there
 // would bypass the 8 MiB robustness boundary entirely.
 func retainedBody(body []byte) []byte {
