@@ -478,8 +478,9 @@ func fmtResume(point time.Time) string {
 //
 // Until the producer has completed a first recovery its start is the seed, and a value
 // the client sets replaces it: the lanes that got the seed gap start from the new
-// value, unless a loss of their queue opened the gap from an earlier checkpoint, which
-// a start never moves, and so does every lane opened later. A value the seed already
+// value, unless a loss of their queue opened the gap from an earlier checkpoint, or a
+// recovery they dropped left them the producer's own gap, which a start never moves, and
+// so does every lane opened later. A value the seed already
 // has does nothing. The recovery that is in flight, if any, keeps what it asked for,
 // and does not close the new start: one more is asked for from it.
 //
@@ -533,7 +534,8 @@ func (m *machine) reseed(t *track, to time.Time) {
 		}
 		from := to
 		if l.hasLoss {
-			// the queue was lost at a checkpoint: what it held is missing whatever the start
+			// the queue was lost at a checkpoint, or the producer stopped sending: what that
+			// left out is missing whatever the start
 			from = earlierOf(to, l.lossFrom)
 		}
 		if l.checkpoint.Equal(l.gap.from) {
@@ -708,10 +710,16 @@ func (m *machine) pruneResets(s *session, mono time.Duration) {
 func (m *machine) loseLane(l *lane, cause statusCause) {
 	l.above = false
 	l.gap = m.openGap(l.gap, l.checkpoint, false, cause)
+	l.lose(l.checkpoint)
+}
+
+// lose says the lane misses what came after from whatever the client's start: its gap
+// never starts later than from, however the seed changes.
+func (l *lane) lose(from time.Time) {
 	if l.hasLoss {
-		l.lossFrom = earlierOf(l.lossFrom, l.checkpoint)
+		l.lossFrom = earlierOf(l.lossFrom, from)
 	} else {
-		l.hasLoss, l.lossFrom = true, l.checkpoint
+		l.hasLoss, l.lossFrom = true, from
 	}
 }
 
@@ -1561,13 +1569,17 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 //
 // What the lane's gap carries is kept: a reset's mark (the producer stays down for it
 // until a recovery has reached the session) and where a loss of the queue began (a start
-// the client sets later never replaces that). A pending reset's mark is cleared, as the
+// the client sets later never replaces that). The producer's own gap, when the recovery
+// covered it, is a loss of the lane's from then on: what the producer did not send is
+// missing whatever the start, as it was while the gap was the producer's. A pending reset's mark is cleared, as the
 // gap now stands for a recovery that is missing, not for a reset not made yet.
 func (m *machine) retryWhatWasDropped(t *track, a *active, s *session) {
 	l := s.lane(t.id)
 	from := a.after
 	if t.gap != nil && t.gap.seq <= a.covers {
 		from = earlierOf(from, t.gap.from)
+		// the producer's gap, which a start the client sets never moved, is the lane's now
+		l.lose(t.gap.from)
 	}
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
 }
@@ -2926,8 +2938,10 @@ type lane struct {
 	// checkpoint is the running maximum of what it finished, zero for nothing.
 	checkpoint time.Time
 	gap        *gap
-	// hasLoss says a loss of the session's queue opened the lane's gap, and lossFrom is
-	// where the earliest began: the checkpoint it had then.
+	// hasLoss says a loss opened the lane's gap, and lossFrom is where the earliest began: a
+	// loss of the session's queue, at the checkpoint it had then, or the producer's own gap,
+	// which a recovery the session dropped had covered. A start the client sets never moves
+	// the gap past it.
 	hasLoss  bool
 	lossFrom time.Time
 	// age is the last sample's age, when hasAge.
