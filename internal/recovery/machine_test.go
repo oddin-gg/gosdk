@@ -1241,6 +1241,13 @@ func TestMachine_ClosingTheLastSessionWhileTheConnectionIsDownKeepsTheProducerDo
 	f.m.connectionDown()
 	f.close(1)
 	expectDown(t, f, pre, true, "while the connection is down")
+	// no gap is left and nothing is in flight, yet the tick must not bring it up
+	expect(t, f.m.hasDownGaps(f.m.byID[pre]), false, "gaps that keep it down")
+	told := len(f.out.statuses)
+	f.advance(time.Second)
+	f.advance(time.Second)
+	expectDown(t, f, pre, true, "at the ticks while the connection is down")
+	expect(t, len(f.out.statuses), told, "status changes while the connection is down")
 	f.m.connectionUp()
 	expectDown(t, f, pre, false, "no session misses anything")
 }
