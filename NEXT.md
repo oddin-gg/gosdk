@@ -1112,7 +1112,10 @@ is achieved structurally instead:
   - `session.replayed` (`replayTime`, machine_replay.go) is the time the session spent on
     replayed messages, of any producer and any request id, its own requests or not: its
     queue is one for every producer it receives. A replayed message counts from its take
-    to the session's next take. The machine hears of the messages in take order (one
+    to the session's next take, `maxReplaySpan` (1 s) at most: its next take may be one the
+    machine never hears of (a disabled producer's delivery, an unparsable message), or
+    come after a stall or a lost queue, and one message must not excuse a lateness of any
+    size. The machine hears of the messages in take order (one
     pump reports them as they settle) but of a held alive, or a marker (an essential fact),
     possibly before a message taken earlier: those takes are kept (`marks`, at most
     `replayMarks`, 8, the earliest; the later ones forgotten count as ending a span no
@@ -1124,7 +1127,8 @@ is achieved structurally instead:
     counts less: one recovery more at most, never a loss hidden by it. Requests, answers,
     markers as markers, and their ends play no part. Times are on the monotonic clock: a
     message's generation time is taken to it with its own producer's offset.
-  - a held alive (`sessionAlive` with `held`) may wait behind a replayed message not
+  - a held alive (`sessionAlive` with `held`) is judged later, not never (the review's
+    design left it unjudged; judging it errs toward recovering): it may wait behind a replayed message not
     reported yet: a late one is kept (`lane.held`, at most `maxHeld`, 4, the oldest judged
     at once beyond) and judged when `session.settled` passes its take (`settle`):
     `settled` is a take time before which the machine has handled every delivery the
@@ -1173,7 +1177,10 @@ is achieved structurally instead:
   `track.delayNotBefore` when the recovery it sends covers a `fromLate` gap, and
   `checkDelay` opens a lane's gap (`lateAgain`) only from that time, and `maybeRequest` holds
   back (`delayHeld`) any request while every gap the producer has is such a delay-only gap
-  (`gap.onlyLate`) and the time is not up, a retry after a refusal included; a gap of any other
+  (`gap.onlyLate`) and the time is not up, a retry after a refusal included, or the lane of
+  one is quiet now (`machine.quiet`): a silence crosses the limit between two ticks, and a
+  request then (an alive, a completion) would go into the stalled queue before the next tick
+  takes the gap back; a gap of any other
   cause is not held and takes the delay gap with it. A retained late start takes an up
   producer down for the processing delay (`checkDelay`), the same predicate (`anyLateStart`)
   that keeps it down. Until then the lane

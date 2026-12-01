@@ -535,7 +535,7 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   subscription spent on replayed messages in it: the snapshots of any recovery or event
   recovery that reach its queue, of any producer, its own requests or another client's on
   a shared feed, each counted from when the subscription took it to when it took the next
-  thing. The lateness is genuine when the rest of the wait is still longer than
+  thing, a second at most: one replayed message followed by a stall is no replay. The lateness is genuine when the rest of the wait is still longer than
   `WithMaxInactivity`, and so is a silence that the replayed messages do not explain.
   The producer's status is judged on every message as before and does not wait for
   that: the producer is down for the delay while the subscription works through a
@@ -595,13 +595,14 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   recovery at most, one a minute: a replayed message whose fact is dropped from the
   recovery actor's full queue, more than eight separate replays or more than eight alives
   and snapshot_completes heard of out of order inside one wait, more than four late alives
-  waiting for the message before them to settle, and a drain after a replay that is
-  longer than the limit plus the time the replay took. A few make it count more, which
-  can hide a loss the queue limit caused: a queue that overflows while it holds replay
-  traffic (the risk any exemption of a replay takes), a client that stalls just after the
-  subscription took a replayed message (takes run ahead of the client by what the
-  subscription's buffer holds), and the time spent right after a replayed message on
-  deliveries the SDK reports nothing of (a disabled producer's, an unparsable message).
+  waiting for the message before them to settle, a client slower than a second on each
+  replayed message, and a drain after a replay that is longer than the limit plus the
+  time the replay took. A few make it count more, which can hide a loss the queue limit
+  caused: a queue that overflows while it holds replay traffic (the risk any exemption of
+  a replay takes), and, up to a second for each replayed message, a client that stalls
+  just after the subscription took one (takes run ahead of the client by what the
+  subscription's buffer holds) and the time spent right after one on deliveries the SDK
+  reports nothing of (a disabled producer's, an unparsable message).
 - **The clock.** The actor looks at the clock once a second, so deadlines and
   backoffs are exact to about a second; a producer that sends no alive within
   `WithMaxInactivity` of the feed opening is reported down with
