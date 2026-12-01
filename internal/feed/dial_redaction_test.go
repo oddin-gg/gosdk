@@ -134,7 +134,7 @@ func walkErrors(err error) []error {
 			return
 		}
 		out = append(out, e)
-		switch u := e.(type) {
+		switch u := e.(type) { //nolint:errorlint // walking the graph node by node
 		case interface{ Unwrap() error }:
 			walk(u.Unwrap())
 		case interface{ Unwrap() []error }:
@@ -159,7 +159,7 @@ func assertNoToken(t *testing.T, err error, tok string, forms []string, logs *by
 	}
 	for _, e := range walkErrors(err) {
 		texts = append(texts, e.Error(), fmt.Sprintf("%#v %+v", e, e))
-		switch v := e.(type) {
+		switch v := e.(type) { //nolint:errorlint // inspecting each node of the graph, not searching it
 		case *amqp.Error:
 			if v != amqp.ErrClosed {
 				t.Errorf("an *amqp.Error is in the error graph: %#v", v)

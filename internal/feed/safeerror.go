@@ -79,7 +79,7 @@ func newSafeError(err error, token string) error {
 	var ae *amqp.Error
 	if errors.As(err, &ae) && ae != amqp.ErrClosed {
 		be := &sdkerr.BrokerError{Code: ae.Code, Server: ae.Server, Recover: ae.Recover}
-		shown := ""
+		var shown string
 		if reason, ok := redactText(ae.Reason, token); ok {
 			be.Reason = escapeReason(reason)
 			shown = be.Error()
@@ -96,7 +96,7 @@ func newSafeError(err error, token string) error {
 		msg = "feed: error (details withheld: the text matched the access token)"
 		var be *sdkerr.BrokerError
 		for _, c := range chain {
-			if b, isBroker := c.(*sdkerr.BrokerError); isBroker {
+			if b, isBroker := c.(*sdkerr.BrokerError); isBroker { //nolint:errorlint // the chain holds only the values built above, matched node by node
 				be = b
 			}
 		}
@@ -117,14 +117,14 @@ func networkErrors(err error, token string) []error {
 		if e == nil {
 			return
 		}
-		switch e.(type) {
+		switch e.(type) { //nolint:errorlint // walking the graph node by node; errors.As would skip the nodes under a kept one
 		case *net.OpError, *os.SyscallError, syscall.Errno:
 			if _, ok := redactText(e.Error(), token); ok && !containsForm(e.Error(), token) {
 				out = append(out, e)
 				return
 			}
 		}
-		switch u := e.(type) {
+		switch u := e.(type) { //nolint:errorlint // walking the graph node by node
 		case interface{ Unwrap() error }:
 			walk(u.Unwrap())
 		case interface{ Unwrap() []error }:
