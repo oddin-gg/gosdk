@@ -1195,7 +1195,9 @@ func (m *machine) settle(s *session, taken time.Duration) {
 		if len(l.held) == 0 {
 			l.held = nil
 		}
-		l.jumps = slices.DeleteFunc(l.jumps, func(j jump) bool { return j.at <= taken })
+		// the quiet lane's start is the checkpoint at its own last take: a jump after that
+		// stays until the lane takes something after it, whatever the other lanes take
+		l.jumps = slices.DeleteFunc(l.jumps, func(j jump) bool { return j.at <= min(taken, l.lastAt) })
 	}
 }
 
@@ -3322,7 +3324,8 @@ type lane struct {
 	// first, each with when it moved, on the monotonic clock: a delivery taken before a
 	// completion and handled after it, after several perhaps, started from the checkpoint
 	// the earliest of them moved (checkpointAt). One is kept until the session has handled
-	// every delivery it took before it (session.settled).
+	// every delivery it took before it (session.settled) and the lane has taken something
+	// after it (lastAt): a quiet lane starts at the checkpoint of its last take.
 	jumps []jump
 }
 

@@ -75,6 +75,28 @@ func TestNet_ResetNotMadeLeavesTheGenuineLateStartItTookIn(t *testing.T) {
 	}
 }
 
+// A completion after a lane's last take moves its checkpoint; a delivery of another
+// producer that the session takes afterwards does not take away the checkpoint the quiet
+// lane had at that last take.
+func TestDelay_DeliveryOfAnotherProducerLeavesAQuietLaneItsStart(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	start := laneOf(f, 1, pre).checkpoint
+	f.clock.advance(2 * time.Second)
+	f.alive(pre)
+	f.unsubscribed(pre)
+	f.clock.advance(3 * time.Second)
+	f.complete(f.lastSnapshot(pre), 1) // its marker only: nothing of the prematch producer taken
+	l := laneOf(f, 1, pre)
+	expect(t, l.checkpoint.After(start), true, "the completion moved the checkpoint")
+	f.clock.advance(time.Second)
+	f.live(1, live, 0) // the live producer's: the session settles past the completion
+	quietFor(f, 16*time.Second)
+	expect(t, l.lateSet, true, "a quiet start")
+	expectTime(t, l.lateFrom, start, "the checkpoint at its last take")
+}
+
 // A late alive held and not judged keeps the producer down for the processing delay, as a
 // late start does, though a newer sample says the lane is on time.
 func TestDelay_HeldLateAliveKeepsTheProducerDown(t *testing.T) {
