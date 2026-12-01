@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -45,8 +46,14 @@ func TestInvalidHeaderTokenNeverAppearsInErrorsLogsOrEvents(t *testing.T) {
 			if strings.Contains(strings.Join(strings.Fields(logs.String()), " "), "will retry") {
 				t.Errorf("an invalid header was logged as a retry: %s", logs.String())
 			}
-			if len(events) != 1 {
-				t.Errorf("events = %d, want exactly one attempt", len(events))
+			if gotRequests != 0 {
+				t.Errorf("%d requests reached the server", gotRequests)
+			}
+			if len(events) != 0 {
+				t.Errorf("events = %d, want none: nothing was sent", len(events))
+			}
+			if anyOpen(c.Breaker()) {
+				t.Error("the failure opened a circuit breaker")
 			}
 			secrets := []string{tok, "BBBBsecretpart", "dummyAAAA"}
 			check := func(where, text string) {
@@ -68,3 +75,26 @@ func TestInvalidHeaderTokenNeverAppearsInErrorsLogsOrEvents(t *testing.T) {
 		})
 	}
 }
+
+// The classification must never depend on error text: a transport error that
+// merely says "invalid header field" (a proxy or server can influence such
+// text) is an ordinary transport failure and is retried.
+func TestTransportErrorTextDoesNotMakeAFailurePermanent(t *testing.T) {
+	var calls int
+	c := New(&testConfig{apiURL: "api.example.invalid", token: "dummyAAAA"})
+	c.SetHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("net/http: invalid header field value for \"X-Access-Token\"")
+	})})
+	c.maxAttempts = 3
+	if _, err := c.FetchProducers(t.Context()); err == nil {
+		t.Fatal("expected an error")
+	}
+	if calls != 3 {
+		t.Errorf("attempts = %d, want 3: the text must not stop the retries", calls)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
