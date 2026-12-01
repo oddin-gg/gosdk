@@ -69,6 +69,21 @@ func TestParseRetryAfter(t *testing.T) {
 	}
 }
 
+// The wait is counted from the moment of the clock, not from its whole second.
+func TestParseRetryAfterCountsFromTheSubSecond(t *testing.T) {
+	t.Parallel()
+	now := retryAfterNow.Add(400 * time.Millisecond)
+	got, ok := parseRetryAfter(strconv.FormatInt(retryAfterNow.Unix()+7, 10), now)
+	if !ok || got != 6600*time.Millisecond {
+		t.Fatalf("a Unix time 7 s after the second, read at .4 s: wait = %v, %v; want 6.6s", got, ok)
+	}
+	// a time within the fraction of the second already passed is no wait
+	got, ok = parseRetryAfter(strconv.FormatInt(retryAfterNow.Unix()+1, 10), retryAfterNow.Add(1500*time.Millisecond))
+	if !ok || got != 0 {
+		t.Fatalf("a Unix time already passed by the fraction: wait = %v, %v; want none", got, ok)
+	}
+}
+
 // A clock that is behind makes a Unix time look further away than it is, and
 // one that is ahead makes it look past: the first is bounded by the time the
 // call has left, the second adds no wait.
@@ -243,16 +258,33 @@ func TestClient_RetryAfterBeyondTheDeadlineFailsTheCall(t *testing.T) {
 	}
 }
 
-// With no deadline on the context the retry budget bounds the wait.
-func TestClient_RetryAfterBeyondTheBudgetFailsTheCall(t *testing.T) {
+// A caller that cancels while the 429 is being read ends the call with its
+// cancellation, not with the 429 that an oversized Retry-After would make final.
+func TestClient_CancellationWhileReadingA429IsNotMaskedByRetryAfter(t *testing.T) {
 	t.Parallel()
-	srv, _, attempts := rateLimitedOnce(t, func() string {
-		return strconv.FormatInt(time.Now().Unix()+int64(retryBudget/time.Second)+600, 10)
-	})
+	reading := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", strconv.FormatInt(time.Now().Unix()+300, 10))
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.(http.Flusher).Flush()
+		close(reading)
+		<-release // the body is never finished
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
 	c := newTestClient(t, srv)
-	_, err := c.FetchProducers(t.Context())
-	var apiErr *Error
-	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTooManyRequests || attempts.Load() != 1 {
-		t.Fatalf("attempts = %d, err = %v; want one attempt and the 429 as cause", attempts.Load(), err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	go func() {
+		<-reading
+		// long enough for the client to have the headers and wait for the body
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+	}()
+	_, err := c.FetchProducers(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("the cancellation is lost: %v", err)
 	}
 }

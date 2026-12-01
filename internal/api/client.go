@@ -1241,7 +1241,10 @@ func (c *Client) do(ctx context.Context, method, path string, locale *types.Loca
 			c.emitEventReqResp(req, r.StatusCode, latency, attempts, reqBody, reqTruncated, eventBytes, truncated, locale, retryErr)
 			c.breaker.failure(endpointOf(path))
 			if asked, ok := parseRetryAfter(r.Header.Get("Retry-After"), time.Now()); ok && asked > 0 {
-				if asked > timeLeft(ctx, begun, time.Now()) {
+				// A caller that cancelled meanwhile ends the call with its
+				// cancellation, which the retry loop returns: a wait that
+				// does not fit must not make this 429 final first.
+				if ctx.Err() == nil && asked > timeLeft(ctx, begun, time.Now()) {
 					return nil, backoff.Permanent(retryErr)
 				}
 				pacing.asked = asked
