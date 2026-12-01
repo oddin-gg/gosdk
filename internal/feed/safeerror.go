@@ -92,7 +92,10 @@ func newSafeError(err error, token string) error {
 			be.Reason = reason
 			shown = be.Error()
 		} else {
-			shown = fmt.Sprintf("gosdk: broker error (code %d): reason withheld", ae.Code)
+			shown = neutralText(token,
+				fmt.Sprintf("gosdk: broker error (code %d): reason withheld", ae.Code),
+				fmt.Sprintf("gosdk: broker error (code %d): reason not shown", ae.Code),
+				fmt.Sprintf("gosdk: broker error (code %d)", ae.Code))
 		}
 		msg = strings.ReplaceAll(msg, ae.Error(), shown)
 		chain = append(chain, be)
@@ -101,7 +104,6 @@ func newSafeError(err error, token string) error {
 	if !ok {
 		// A piece of the token is left in a text that is not the broker's
 		// reason: keep a fixed text, and the code when there is one.
-		msg = "feed: error (details withheld: the text matched the access token)"
 		var be *sdkerr.BrokerError
 		for _, c := range chain {
 			if b, isBroker := c.(*sdkerr.BrokerError); isBroker { //nolint:errorlint // the chain holds only the values built above, matched node by node
@@ -109,7 +111,15 @@ func newSafeError(err error, token string) error {
 			}
 		}
 		if be != nil {
-			msg = fmt.Sprintf("gosdk: broker error (code %d): details withheld", be.Code)
+			msg = neutralText(token,
+				fmt.Sprintf("gosdk: broker error (code %d): details withheld", be.Code),
+				fmt.Sprintf("gosdk: broker error (code %d): details not shown", be.Code),
+				fmt.Sprintf("gosdk: broker error (code %d)", be.Code))
+		} else {
+			msg = neutralText(token,
+				"feed: error (details withheld: the text matched the access token)",
+				"feed: error (details not shown)",
+				"feed: error")
 		}
 	}
 	return &safeError{msg: msg, chain: chain}
@@ -210,6 +220,19 @@ func unwrapAll(e error) []error {
 		return u.Unwrap()
 	}
 	return nil
+}
+
+// neutralText returns the first of texts that holds no piece of the token,
+// so the fixed text that replaces a withheld one cannot itself leak a piece
+// (a token can share 8 bytes with any fixed text). If every one does, it
+// returns "-" or "?", too short to hold a piece and not both the token.
+func neutralText(token string, texts ...string) string {
+	for _, t := range append(texts, "-") {
+		if cleanText(t, token) {
+			return t
+		}
+	}
+	return "?"
 }
 
 // cleanText reports whether s holds neither a form of the token nor a long

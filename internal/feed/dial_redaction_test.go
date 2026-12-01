@@ -780,6 +780,51 @@ func TestPartialEchoOfAnEncodedFormIsDropped(t *testing.T) {
 	}
 }
 
+// The fixed text that replaces a withheld reason or message must not itself
+// hold a piece of the token: a token can share 8 bytes with any fixed text.
+func TestWithheldTextDoesNotFormAPieceOfTheToken(t *testing.T) {
+	tokens := []string{
+		"withheldXYZ",
+		"XYZthe access token",
+		"XYZdetails not shown, reason withheld",
+		"XYZ(details withheld",
+	}
+	for _, tok := range tokens {
+		inputs := map[string]error{
+			"reason":         &amqp.Error{Code: amqp.AccessRefused, Reason: "user " + tok[:8]},
+			"plain text":     errors.New("failure near " + tok[:8]),
+			"around a reply": fmt.Errorf("near %s: %w", tok[:8], &amqp.Error{Code: amqp.AccessRefused, Reason: "refused"}),
+		}
+		for name, in := range inputs {
+			t.Run(tok+"/"+name, func(t *testing.T) {
+				err := newSafeError(in, tok)
+				if err.Error() == "" {
+					t.Error("empty text")
+				}
+				assertNoToken(t, err, tok, tokenForms(tok), &bytes.Buffer{})
+				var be *sdkerr.BrokerError
+				if name != "plain text" && (!errors.As(err, &be) || be.Code != amqp.AccessRefused) {
+					t.Errorf("the code is lost: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// When every fixed text holds the token, the last resort is a text too short
+// to hold a piece of it.
+func TestNeutralTextLastResort(t *testing.T) {
+	if got := neutralText("dummyAAAA", "x dummyAAAA", "dummyAAAA y"); got != "-" {
+		t.Errorf("got %q, want -", got)
+	}
+	if got := neutralText("-", "a-b"); got != "?" {
+		t.Errorf("got %q, want ?", got)
+	}
+	if got := neutralText("dummyAAAA", "fine", "other"); got != "fine" {
+		t.Errorf("got %q, want the first clean text", got)
+	}
+}
+
 // The partial-echo rule: an interior 8-byte piece of the token drops the reason
 // text, 7 bytes do not, and the reply code and a fixed text survive.
 func TestPartialEchoBoundary(t *testing.T) {
