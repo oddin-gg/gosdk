@@ -6,13 +6,15 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
-// A token with a character forbidden in HTTP headers (dummy value only).
-// The request must fail without the token in the error, the logs or the API event.
+// A token with a character forbidden in HTTP headers, or an empty one (dummy
+// values only). The SDK refuses it before the transport is reached: the
+// transport fails the test if it is called at all. Nothing is retried, and the
+// token is not in the error, the logs or an API event.
 func TestInvalidHeaderTokenNeverAppearsInErrorsLogsOrEvents(t *testing.T) {
 	for name, tok := range map[string]string{
 		"newline":         "dummyAAAA\nBBBBsecretpart",
@@ -23,17 +25,18 @@ func TestInvalidHeaderTokenNeverAppearsInErrorsLogsOrEvents(t *testing.T) {
 		"space":     "dummyAAAA BBBBsecretpart",
 		"tab":       "dummyAAAA\tBBBBsecretpart",
 		"non-ASCII": "dummyAAAA\u00e9BBBBsecretpart",
+		// non-nil but empty: nothing to authenticate with
+		"empty": "",
 	} {
 		t.Run(name, func(t *testing.T) {
-			var gotRequests int
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotRequests++
-				w.Header().Set("Content-Type", "application/xml")
-				_, _ = io.WriteString(w, `<producers response_code="OK"/>`)
-			}))
-			defer srv.Close()
-			c := newTestClient(t, srv)
-			c.cfg = &testConfig{apiURL: strings.TrimPrefix(srv.URL, "http://"), token: tok}
+			var transportCalls atomic.Int32
+			c := New(&testConfig{apiURL: "api.example.invalid", token: tok})
+			c.SetHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				transportCalls.Add(1)
+				t.Errorf("the transport was called for %s %s: the token must be refused before it", r.Method, r.URL.Path)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/xml"}},
+					Body: io.NopCloser(strings.NewReader(`<producers response_code="OK"/>`)), Request: r}, nil
+			})})
 			var logs bytes.Buffer
 			c.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 			var events []APIEvent
@@ -42,7 +45,13 @@ func TestInvalidHeaderTokenNeverAppearsInErrorsLogsOrEvents(t *testing.T) {
 
 			_, err := c.FetchProducers(t.Context())
 			if err == nil {
-				t.Fatalf("a header-invalid token was sent: %d requests reached the server", gotRequests)
+				t.Fatalf("the request succeeded: the transport was called %d times", transportCalls.Load())
+			}
+			if !errors.Is(err, errInvalidAccessToken) {
+				t.Errorf("err = %v, want the SDK's token refusal", err)
+			}
+			if n := transportCalls.Load(); n != 0 {
+				t.Errorf("the transport was called %d times", n)
 			}
 			if strings.Contains(err.Error(), "gave up after 3") {
 				t.Errorf("an invalid header was retried as retryable: %v", err)
@@ -50,16 +59,16 @@ func TestInvalidHeaderTokenNeverAppearsInErrorsLogsOrEvents(t *testing.T) {
 			if strings.Contains(strings.Join(strings.Fields(logs.String()), " "), "will retry") {
 				t.Errorf("an invalid header was logged as a retry: %s", logs.String())
 			}
-			if gotRequests != 0 {
-				t.Errorf("%d requests reached the server", gotRequests)
-			}
 			if len(events) != 0 {
 				t.Errorf("events = %d, want none: nothing was sent", len(events))
 			}
 			if anyOpen(c.Breaker()) {
 				t.Error("the failure opened a circuit breaker")
 			}
-			secrets := []string{tok, "BBBBsecretpart", "dummyAAAA"}
+			secrets := []string{"BBBBsecretpart", "dummyAAAA"}
+			if tok != "" {
+				secrets = append(secrets, tok)
+			}
 			check := func(where, text string) {
 				for _, s := range secrets {
 					if strings.Contains(text, s) {
