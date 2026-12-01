@@ -103,6 +103,8 @@ func TestInvariant_RegressionRuns(t *testing.T) {
 		{"two steps of a producer's clock between two alives, the eager net", 3806, worldOptions{eagerNet: true, clocks: true}},
 		{"the model counted a replayed message followed by a stall as replay time without bound", 5861, worldOptions{clocks: true}},
 		{"a step back seen after the last genuine lateness took a lane's delay gap back, and it was asked for once more", 140117, worldOptions{clocks: true}},
+		{"a step back before the first alive the machine handled of a producer, disabled from the start", 158639, worldOptions{eagerNet: true, clocks: true}},
+		{"a second step back dropped the hold of the first on a session that still held what was sent before it", 156468, worldOptions{eagerNet: true, clocks: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, c.opts) })
 	}
@@ -315,6 +317,9 @@ type world struct {
 	// alive that showed it took the gaps back, and one taken back while its recovery was in
 	// flight is asked for once more (rule 11 allows it).
 	fallsSeen map[int][]time.Duration
+	// aliveHandled says, by producer, that the machine has handled an alive of it: before
+	// that it has no clock of the producer to see a step against, and the clock steps not.
+	aliveHandled map[int]bool
 }
 
 type resetTodo struct {
@@ -341,7 +346,7 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 		lastDelayOnly: map[int]time.Duration{}, lastGenuine: map[laneKey]time.Duration{},
 		calmDelay: map[laneKey][]time.Duration{}, prevLanes: map[laneKey]laneSnap{}, broken: map[string]string{},
 		statusCount: map[int]int{}, statusAt: map[int]time.Duration{},
-		skew: map[int]time.Duration{}, steppedBack: map[int]bool{}, stepped: map[int]bool{}, fallsSeen: map[int][]time.Duration{},
+		skew: map[int]time.Duration{}, steppedBack: map[int]bool{}, stepped: map[int]bool{}, fallsSeen: map[int][]time.Duration{}, aliveHandled: map[int]bool{},
 	}
 	if opts.clocks {
 		w.clockRnd = rand.New(rand.NewSource(seed ^ 0x5eed))
@@ -797,6 +802,7 @@ func (w *world) aliveOf(p int, subscribed bool) {
 			w.fallsSeen[p] = append(w.fallsSeen[p], w.mono())
 		}
 		w.steppedBack[p], w.stepped[p] = false, false
+		w.aliveHandled[p] = true
 	}
 }
 
@@ -804,7 +810,7 @@ func (w *world) aliveOf(p int, subscribed bool) {
 // up to a minute, once at most between two alives the machine handles; never in the calm
 // end.
 func (w *world) stepClock(p int) {
-	if !w.opts.clocks || w.calm || w.clockRnd.Intn(400) != 0 || w.stepped[p] {
+	if !w.opts.clocks || w.calm || w.clockRnd.Intn(400) != 0 || w.stepped[p] || !w.aliveHandled[p] {
 		return
 	}
 	w.stepped[p] = true
