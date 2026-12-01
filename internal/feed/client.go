@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strconv"
@@ -110,6 +111,10 @@ type Client struct {
 	closeOnce sync.Once
 	closed    chan struct{}
 	wg        sync.WaitGroup
+
+	// dialAMQP opens the AMQP connection; nil means amqp.DialConfig. Tests
+	// replace it with a stub that plays a broker.
+	dialAMQP func(url string, cfg amqp.Config) (*amqp.Connection, error)
 }
 
 // openResult is one Open attempt's outcome record — see openAttempt.
@@ -648,13 +653,53 @@ func (c *Client) dial(ctx context.Context) (*amqp.Connection, error) {
 	// logs the REST layer carefully redacts everywhere else.
 	vhost := details.VirtualHost()
 	target := fmt.Sprintf("%s vhost=%s", u.Host, sanitizeVHostForError(vhost, tok))
-	return orchestrateCtxBoundedDial(ctx, target, func(capture func(net.Conn)) (*amqp.Connection, error) {
-		return amqp.DialConfig(u.String(), amqp.Config{
+	dialAMQP := c.dialAMQP
+	if dialAMQP == nil {
+		dialAMQP = amqp.DialConfig
+	}
+	conn, err := orchestrateCtxBoundedDial(ctx, target, func(capture func(net.Conn)) (*amqp.Connection, error) {
+		return dialAMQP(u.String(), amqp.Config{
 			Vhost:      vhost,
 			Properties: amqpClientProperties(),
 			Dial:       newCtxBoundDialerWithCapture(ctx, capture),
 		})
 	})
+	if err != nil {
+		// The access token is the AMQP user name, and a broker may quote
+		// the user in its refusal text: nothing that leaves the dial path
+		// may carry it.
+		return nil, redactSecrets(err, tok, u.User.Username(), url.QueryEscape(tok), url.PathEscape(tok))
+	}
+	return conn, nil
+}
+
+// redactedError carries the text of an error with secrets replaced by a
+// fixed placeholder. errors.Is and errors.As still see the original error
+// through Unwrap; every formatting verb prints only the redacted text.
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// Format keeps %+v and %#v from printing the cause's fields.
+func (e *redactedError) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, e.msg) }
+
+// redactSecrets returns err with every non-empty secret replaced by
+// "[REDACTED]" in its text. A nil err stays nil.
+func redactSecrets(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	for _, s := range secrets {
+		if s != "" {
+			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+		}
+	}
+	return &redactedError{msg: msg, cause: err}
 }
 
 // vhostErrorMaxLen caps how much of the server-supplied virtual host a
