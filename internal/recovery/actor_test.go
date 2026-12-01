@@ -420,7 +420,7 @@ func TestActor_EachAliveCountsOnceAmongTheOffsetsOfTheLastMinute(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	now := r.stamp()
-	r.a.onAlive(liveID, now.Wall().Add(-10*time.Second), now, true)
+	r.a.onAlive(liveID, now.Wall().Add(-10*time.Second), now, true, 0)
 	r.a.drain()
 	for range 39 {
 		r.clock.advance(time.Second)

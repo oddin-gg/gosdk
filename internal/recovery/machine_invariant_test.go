@@ -99,6 +99,9 @@ func TestInvariant_RegressionRuns(t *testing.T) {
 		{"a reset not made gave a lane late again its start back as a gap, which went out into the backlog", 60829, worldOptions{eagerNet: true}},
 		{"another client's marker was dropped, and one replayed message excused a lateness its second did not", 201692, worldOptions{eagerNet: true}},
 		{"a disabled producer's replay, which the session reports nothing of, was counted as excusing a lateness", 901157, worldOptions{}},
+		{"two steps of a producer's clock between two alives left a low point no alive shows", 112161, worldOptions{clocks: true}},
+		{"two steps of a producer's clock between two alives, the eager net", 3806, worldOptions{eagerNet: true, clocks: true}},
+		{"the model counted a replayed message followed by a stall as replay time without bound", 5861, worldOptions{clocks: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, c.opts) })
 	}
@@ -1097,7 +1100,13 @@ func (w *world) handleSample(pf postedFact) {
 	for _, sp := range s.spans {
 		replay += overlap(sp, wait)
 	}
-	if age-replay > limit || (age > limit && w.anyDisabledSince(wait.from)) {
+	// genuine as the machine judges it: a replayed message counts a second at most, however
+	// long nothing follows it
+	var counted time.Duration
+	for _, sp := range s.spans {
+		counted += overlap(span{from: sp.from, to: min(sp.to, sp.from+time.Second)}, wait)
+	}
+	if age-counted > limit || (age > limit && w.anyDisabledSince(wait.from)) {
 		// a disabled producer's replay in the wait is one the session reports nothing of:
 		// the machine may judge the delivery genuine, and a recovery of its delay gap after it
 		// is its due
