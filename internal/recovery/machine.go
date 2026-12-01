@@ -2575,12 +2575,16 @@ func (m *machine) underwayFor(t *track) bool {
 // Enabling is no event of the machine's, so the tick, which walks the enabled
 // producers, is where it is seen.
 //
-// A producer that may not be told up yet stays down: markUp waits for its alive.
+// Not before an alive read since the producer was last disabled says it is
+// subscribed: nothing missing says nothing of whether it sends, and the alives of a
+// disabled producer are not read. A recovery that completes is what brings it up
+// otherwise, whatever the alive that asked for it said.
 func (m *machine) upIfNothingMissing(t *track) {
 	if t.down &&
 		m.connected &&
 		!m.closing &&
 		t.everRecovered &&
+		t.subscribed &&
 		t.active == nil &&
 		t.cause != causeProcessingDelay &&
 		!m.hasDownGaps(t) {
@@ -2620,14 +2624,8 @@ func (m *machine) markDown(t *track, cause statusCause) {
 // markUp puts the producer up for cause; the first time since the feed opened,
 // whatever brought it up, it is up for its first recovery, which the client
 // hears of once per producer.
-//
-// Every way up goes through it, and none is taken unless the last alive read of the
-// producer said it is subscribed: one that said unsubscribed says nothing is sent, and
-// once the machine has seen the producer disabled, whose alives it does not read,
-// nothing is known until an alive is read again. The producer stays down as it is, and
-// the tick brings it up after that alive (upIfNothingMissing, or the delay check).
 func (m *machine) markUp(t *track, given statusCause) {
-	if !m.catalog.enabled(t.id) || !t.down || !t.subscribed {
+	if !m.catalog.enabled(t.id) || !t.down {
 		return
 	}
 	cause := given
@@ -2853,7 +2851,8 @@ type track struct {
 	// everything before it.
 	safePoint time.Time
 	// subscribed says the last alive read said the producer is subscribed, and the
-	// machine has not seen the producer disabled since: it may be told up.
+	// machine has not seen the producer disabled since: the tick may bring it up with
+	// nothing missing.
 	subscribed bool
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset

@@ -802,8 +802,6 @@ func TestMachine_UnsubscribedAliveRecoversFromTheLastSubscribedOneEvenWithSessio
 	r := f.lastSnapshot(pre)
 	expectTime(t, r.after, lastWhileUp, "the recovery's start")
 
-	// subscribed again: a producer whose last alive said unsubscribed is not told up
-	f.alive(pre)
 	f.complete(r, 1)
 	back := f.lastStatus(pre)
 	expect(t, back.down, false, "back")
@@ -909,7 +907,6 @@ func TestMachine_ProducerThatRestartsDuringARecoveryGivesItUpAndIsAskedAgainAtTh
 	// what the lost one would have completed changes nothing
 	f.snapshotComplete(2, pre, lost.requestID)
 	expect(t, f.m.counters.unknownCompletions, 1, "unknown completions")
-	f.alive(pre) // subscribed again: one whose last alive said unsubscribed is not told up
 	f.complete(again, 1, 2)
 	expectDown(t, f, pre, false, "after the new one")
 }
@@ -1323,7 +1320,6 @@ func TestMachine_ProducerIsUpForItsFirstRecoveryTheFirstTimeItComesUpAfterAFollo
 	f.snapshotComplete(1, pre, first.requestID)
 	followUp := f.lastSnapshot(pre)
 	expect(t, followUp.requestID != first.requestID, true, "a follow-up")
-	f.alive(pre) // subscribed again: one whose last alive said unsubscribed is not told up
 	f.complete(followUp, 1)
 	var ups []statusCause
 	for _, c := range f.statusesOf(pre) {

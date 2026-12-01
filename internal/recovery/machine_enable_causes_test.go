@@ -207,39 +207,3 @@ func TestUpAfterDisabled_SubscribedProducerIsUpAtTheTickAfterTheFirstAliveSinceT
 	f.advance(time.Second)
 	expectDown(t, f, live, false, "the live producer at the tick after its alive")
 }
-
-// Enabled throughout, the producer says unsubscribed; its recovery is asked and completes
-// before the next alive. The completion does not tell it up while the last alive said
-// unsubscribed; the tick after a subscribed alive does.
-func TestUpAfterDisabled_RecoveryCompletingWhileTheLastAliveSaidUnsubscribedDoesNotBringItUp(t *testing.T) {
-	f := upWith(t, all)
-	f.runWithAlives(30 * time.Second)
-	f.unsubscribed(live)
-	told := len(f.statusesOf(live))
-	f.complete(f.lastSnapshot(live), 1)
-	f.advance(time.Second)
-	for _, c := range f.statusesOf(live)[told:] {
-		if !c.down {
-			t.Fatalf("told up (%s) while the last alive said unsubscribed", c.cause)
-		}
-	}
-	f.alive(live)
-	f.advance(time.Second)
-	expectDown(t, f, live, false, "the live producer at the tick after a subscribed alive")
-}
-
-// Disabled and enabled again between two ticks, with an alive that said unsubscribed in
-// between, which was not read: the recovery that completes next does not tell it up.
-func TestUpAfterDisabled_AliveNotReadBetweenTwoTicksLeavesItsSubscriptionUnknown(t *testing.T) {
-	f := upWith(t, all)
-	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
-	f.alive(live)
-	r := f.lastSnapshot(live)
-	f.cat.disabled[live] = true
-	f.unsubscribed(live) // not read: disabled
-	delete(f.cat.disabled, live)
-	f.complete(r, 1)
-	expectDown(t, f, live, true, "the live producer whose last alive was not read")
-}
