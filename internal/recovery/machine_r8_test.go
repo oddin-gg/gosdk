@@ -143,3 +143,21 @@ func TestDelay_LossHandledBeforeALateDeliveryOfItsQueueStartsBeforeTheCompletion
 	f.m.processed(sid(1), 1, pre, at, at, taken, 0) // of the lost queue
 	expect(t, l.gap != nil && !l.gap.from.After(finished), true, "the loss's gap starts before the completion")
 }
+
+// A marker the actor handled ends the time of the replayed message before it also for a
+// look at the clock before the next message: the silence after it is not the replay's.
+func TestReplay_TickCountsNoReplayTimePastAMarkerAlreadyHandled(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	id := f.recoverEvent(live)
+	f.acceptEvent(id)
+	f.live(1, pre, 0)
+	waitUnticked(f, 19800*time.Millisecond)
+	f.processed(1, live, f.now().Add(-time.Hour), id)
+	f.clock.advance(100 * time.Millisecond)
+	f.snapshotComplete(1, live, id)
+	f.clock.advance(600 * time.Millisecond)
+	f.m.tick() // 20.5 s of silence, 0.1 s of it replay
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet && l.genuine, true, "a genuine quiet start")
+}

@@ -140,6 +140,16 @@ func (r *replayTime) markAfter(at time.Duration) (time.Duration, bool) {
 // close ends the span of the open replayed message at the next take known, next at most.
 func (r *replayTime) close(next time.Duration) {
 	r.open = false
+	end := r.spanEnd(next)
+	if end <= r.openFrom {
+		return
+	}
+	r.add(r.openFrom, end)
+}
+
+// spanEnd is where the span of the open replayed message ends, next at most: at the first
+// take known after it, no later than maxReplaySpan after it.
+func (r *replayTime) spanEnd(next time.Duration) time.Duration {
 	end := min(next, r.openFrom+maxReplaySpan)
 	if m, ok := r.markAfter(r.openFrom); ok {
 		end = min(end, m)
@@ -149,10 +159,7 @@ func (r *replayTime) close(next time.Duration) {
 		// nothing at all when that is not after the start
 		end = min(end, max(r.cutFrom, r.openFrom))
 	}
-	if end <= r.openFrom {
-		return
-	}
-	r.add(r.openFrom, end)
+	return end
 }
 
 func (r *replayTime) add(from, to time.Duration) {
@@ -174,8 +181,9 @@ func (r *replayTime) add(from, to time.Duration) {
 // client's in the subscription's buffer ahead of it.
 func (r *replayTime) until(from, now time.Duration) time.Duration {
 	sum := r.within(from, now)
-	if r.open && !r.cut {
-		sum += max(0, min(now, r.openFrom+maxReplaySpan)-max(r.openFrom, from))
+	if r.open {
+		// up to the take after it the machine knows of already, as a closed span is
+		sum += max(0, r.spanEnd(now)-max(r.openFrom, from))
 	}
 	return sum
 }
