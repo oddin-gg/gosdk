@@ -2836,3 +2836,49 @@ func TestActor_ASnapshotRequestGivenUpDuringARetryAfterNeverSendsAgain(t *testin
 		t.Fatalf("%d POSTs reached the API, want the one that was rate limited", got)
 	}
 }
+
+// The twin for an event recovery, odds and stateful: when the recovery ends
+// (expired, closed) while its REST call waits for a Retry-After, the worker
+// ends with it and the request is not sent again.
+func TestActor_AnEventRecoveryEndedDuringARetryAfterNeverSendsAgain(t *testing.T) {
+	for _, stateful := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateful=%v", stateful), func(t *testing.T) {
+			r := newActorRig(t)
+			var served atomic.Int32
+			rateLimited := make(chan struct{}, 1)
+			serve := func(w http.ResponseWriter, req *http.Request) bool {
+				if !strings.Contains(req.URL.Path, "/events/") {
+					return false
+				}
+				served.Add(1)
+				select {
+				case rateLimited <- struct{}{}:
+				default:
+				}
+				w.Header().Set("Retry-After", strconv.FormatInt(time.Now().Unix()+120, 10))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return true
+			}
+			r.hits.override.Store(&serve)
+
+			r.a.eventRequest(eventRequest{producerID: liveID, producer: "live", requestID: 78, eventID: matchURN(1), stateful: stateful})
+			select {
+			case <-rateLimited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request never reached the API")
+			}
+			r.a.eventEnded(eventOutcome{producerID: liveID, requestID: 78, status: types.RecoveryStatusTimedOut})
+
+			done := make(chan struct{})
+			go func() { r.a.detached.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the worker kept waiting for the Retry-After after its recovery ended")
+			}
+			if got := served.Load(); got != 1 {
+				t.Fatalf("%d POSTs reached the API, want the one that was rate limited", got)
+			}
+		})
+	}
+}
