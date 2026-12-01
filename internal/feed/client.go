@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"strconv"
@@ -362,7 +361,7 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 	select {
 	case r := <-chanCh:
 		if r.err != nil {
-			return nil, nil, fmt.Errorf("feed: open channel: %w", r.err)
+			return nil, nil, fmt.Errorf("feed: open channel: %w", c.safeError(r.err))
 		}
 		channel = r.ch
 	case <-ctx.Done():
@@ -399,7 +398,7 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 	go func() {
 		fail := func(step string, err error) {
 			_ = channel.Close() // best-effort; may itself park until conn teardown
-			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, err)}
+			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, c.safeError(err))}
 		}
 		if prefetch > 0 {
 			if err := channel.Qos(prefetch, 0, false); err != nil {
@@ -556,11 +555,11 @@ func (c *Client) reconnectLoop(ctx context.Context, initial *amqp.Connection) {
 				}
 				c.logger.Warn("feed: connection closed before close-notification was registered; reconnecting")
 			} else {
-				c.logger.WithField("error", amqpErr.Error()).Warn("feed: connection lost; reconnecting")
+				c.logger.WithField("error", c.safeError(amqpErr).Error()).Warn("feed: connection lost; reconnecting")
 			}
 		}
 
-		c.emit(EventDisconnected, amqpErr)
+		c.emit(EventDisconnected, c.safeError(amqpErr))
 		c.emit(EventReconnecting, nil)
 
 		// Dial with exponential backoff until ctx cancels or we succeed.
@@ -666,40 +665,11 @@ func (c *Client) dial(ctx context.Context) (*amqp.Connection, error) {
 	})
 	if err != nil {
 		// The access token is the AMQP user name, and a broker may quote
-		// the user in its refusal text: nothing that leaves the dial path
-		// may carry it.
-		return nil, redactSecrets(err, tok, u.User.Username(), url.QueryEscape(tok), url.PathEscape(tok))
+		// the user in its refusal text: the error that leaves the dial path
+		// is rebuilt from safe parts and never carries it.
+		return nil, c.safeError(err)
 	}
 	return conn, nil
-}
-
-// redactedError carries the text of an error with secrets replaced by a
-// fixed placeholder. errors.Is and errors.As still see the original error
-// through Unwrap; every formatting verb prints only the redacted text.
-type redactedError struct {
-	msg   string
-	cause error
-}
-
-func (e *redactedError) Error() string { return e.msg }
-func (e *redactedError) Unwrap() error { return e.cause }
-
-// Format keeps %+v and %#v from printing the cause's fields.
-func (e *redactedError) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, e.msg) }
-
-// redactSecrets returns err with every non-empty secret replaced by
-// "[REDACTED]" in its text. A nil err stays nil.
-func redactSecrets(err error, secrets ...string) error {
-	if err == nil {
-		return nil
-	}
-	msg := err.Error()
-	for _, s := range secrets {
-		if s != "" {
-			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
-		}
-	}
-	return &redactedError{msg: msg, cause: err}
 }
 
 // vhostErrorMaxLen caps how much of the server-supplied virtual host a

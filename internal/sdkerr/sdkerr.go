@@ -6,9 +6,36 @@
 // cannot import the gosdk root. Both sides reference this leaf instead.
 package sdkerr
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrClosed is the closed-client sentinel. gosdk.ErrAlreadyClosed IS
 // this value; internal layers wrap it so every post-Close error path
 // classifies under the single public sentinel.
 var ErrClosed = errors.New("gosdk: client closed")
+
+// BrokerError is a message broker's refusal or close, reduced to the parts
+// that are safe to hand to callers: the AMQP reply code and a copy of the
+// reply text from which the access token has been removed. The library error
+// the broker's reply arrived in is deliberately not kept: its exported fields
+// would carry the unredacted text.
+type BrokerError struct {
+	// Code is the AMQP reply code (for example 403 for a refused access).
+	Code int
+	// Reason is the broker's reply text with every form of the access token
+	// replaced by a placeholder. Empty when the text could not be made safe.
+	Reason string
+	// Server is true when the broker, not the client, initiated the close.
+	Server bool
+	// Recover is true when the broker says the operation may succeed if retried.
+	Recover bool
+}
+
+func (e *BrokerError) Error() string {
+	if e.Reason == "" {
+		return fmt.Sprintf("gosdk: broker error (code %d)", e.Code)
+	}
+	return fmt.Sprintf("gosdk: broker error (code %d): %s", e.Code, e.Reason)
+}
