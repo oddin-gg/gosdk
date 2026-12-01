@@ -371,9 +371,14 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   ahead of the SDK's counting as the SDK's. One alive stamped ahead moves none of them
   forward, and a producer's clock that runs ahead and then steps back leaves nothing
   between uncovered. A producer whose clock really is ahead of the SDK's gets its
-  recoveries from the SDK's clock: they repeat up to that lead more than needed. A
-  subscription's lateness and the safety net still read the producer's clock as its last
-  alive shows it.
+  recoveries from the SDK's clock: they repeat up to that lead more than needed. When an
+  alive shows the producer's clock fallen back, every point the SDK keeps of it goes back
+  to the producer's clock at the alive before, and what a subscription takes afterwards
+  that was sent before the step moves its checkpoint no further: points may repeat what
+  was had, never skip what was not. Between the step and that alive the SDK cannot know of
+  it. A subscription's lateness and the safety net still read the producer's clock as its
+  last alive shows it; after a step back the safety net acts from the points the step
+  took back, instead of waiting for the clock to pass the old ones.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
   is the seed of a producer's first recovery, and the zero time clears it (a full
   snapshot). After `Connect` the zero time does nothing: what was set before it stays
