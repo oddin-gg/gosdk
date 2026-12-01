@@ -243,27 +243,38 @@ func TestMachine_SessionOpenedLaterTakesAClientStartAheadCappedAtTheProducersNow
 
 // A late start a lane folded into the net's gap, ahead of the producer's now (taken from a
 // client's start before the producer's clock was known): the producer's first alive lowers
-// it with the gap's start, so a reset of the net that is not made gives the lane back a late
-// start no later than that now.
-func TestMachine_ResetNotMadeGivesBackALateStartNoLaterThanTheProducersNowAtTheFirstAlive(t *testing.T) {
-	f := newFeed(t)
-	f.open(1, all)
-	f.startFeed()
-	ahead := f.now().Add(time.Hour)
-	s := f.m.session(sid(1))
-	l := s.lane(pre)
-	l.gap.from, l.gap.pendingReset = ahead, true
-	l.gap.fromLate, l.gap.lateFrom = true, ahead
-	l.checkpoint = ahead
-	f.aliveOffBy(pre, -time.Hour, true)
-	expect(t, len(f.snapshots(pre)), 1, "the first recovery")
-	now := f.now().Add(-time.Hour)
-	expectTime(t, l.gap.from, now, "the gap's start")
-	expectTime(t, l.checkpoint, now, "the checkpoint")
+// it with the gap's start, so a reset of the net that is not made leaves no later a start:
+// the gap of the recovery in flight that covers it, or, with none in flight, the late start
+// the lane gets back.
+func TestMachine_ResetNotMadeKeepsALateStartNoLaterThanTheProducersNowAtTheFirstAlive(t *testing.T) {
+	for _, inFlight := range []bool{true, false} {
+		f := newFeed(t)
+		f.open(1, all)
+		f.startFeed()
+		ahead := f.now().Add(time.Hour)
+		s := f.m.session(sid(1))
+		l := s.lane(pre)
+		l.gap.from, l.gap.pendingReset = ahead, true
+		l.gap.fromLate, l.gap.lateFrom = true, ahead
+		l.checkpoint = ahead
+		f.aliveOffBy(pre, -time.Hour, true)
+		expect(t, len(f.snapshots(pre)), 1, "the first recovery")
+		now := f.now().Add(-time.Hour)
+		expectTime(t, l.gap.from, now, "the gap's start")
+		expectTime(t, l.checkpoint, now, "the checkpoint")
+		if !inFlight {
+			f.refuse(f.lastSnapshot(pre))
+		}
 
-	f.m.dropPending(s)
-	expect(t, l.lateSet, true, "a late start given back")
-	expectTime(t, l.lateFrom, now, "the late start given back")
+		f.m.dropPending(s)
+		if inFlight {
+			expect(t, l.gap != nil, true, "the gap of the recovery in flight")
+			expectTime(t, l.gap.lateFrom, now, "the late start the gap keeps")
+			continue
+		}
+		expect(t, l.lateSet, true, "a late start given back")
+		expectTime(t, l.lateFrom, now, "the late start given back")
+	}
 }
 
 // Where a lost queue began and where a late lane began, ahead of the producer's now (taken
