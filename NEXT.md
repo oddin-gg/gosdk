@@ -1085,10 +1085,13 @@ gap took in, where a lost queue began and where it was late from) is lowered to 
 raised; a gap lowered so takes a new number, so a recovery in flight does not close it.
 An alive that shows the clock fallen back by more than a second, read off the producer's
 own clock as well as off `pointNow` (`clockRead`), holds them at the producer's clock at
-the alive before, as the new offset places it, and keeps where the clock fell from and
-where it held them (`track.fellFrom`, `heldAt`): a delivery stamped no later than where
-the clock fell from, possibly sent before the fall and taken ahead of what was sent after
-it, moves no checkpoint past where they were held (`afterFall`). A completion moves a
+the alive before, as the new offset places it, and each lane keeps where the clock fell
+from and where it held them (`lane.fellFrom`, `heldAt`; a later fall is joined with it,
+the later from and the earlier held): a delivery stamped no later than where the clock
+fell from, possibly sent before the fall and taken ahead of what was sent after it, moves
+no checkpoint past where they were held (`afterFall`), until the lane takes one stamped
+after it, which its queue sent behind everything from before the fall. A step back before
+the first alive the machine handles of a producer cannot be seen. A completion moves a
 checkpoint to the request's time as the offsets known then place it. Between a step back
 and the alive that shows it the machine cannot know of it: a request or a resume point
 then can still lie after the producer's clock, and the alive that follows takes them
