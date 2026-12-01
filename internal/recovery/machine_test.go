@@ -266,6 +266,25 @@ func TestMachine_ResetNotMadeGivesBackALateStartNoLaterThanTheProducersNowAtTheR
 	expectTime(t, l.lateFrom, now, "the late start given back")
 }
 
+// Where a lost queue began and where a late lane began, ahead of the producer's now (taken
+// from a client's start before the producer's clock was known): the recovery lowers both,
+// so a start the client sets later (reseed keeps the earlier of it and the loss) and the
+// lane's late start, once asked for, are no later than that now.
+func TestMachine_RecoveryLowersALossStartAndALateStartAheadOfTheProducersNow(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	ahead := f.now().Add(time.Hour)
+	l := f.m.session(sid(1)).lane(pre)
+	l.hasLoss, l.lossFrom = true, ahead
+	l.lateSet, l.lateFrom = true, ahead
+	f.aliveOffBy(pre, -time.Hour, true)
+	expect(t, len(f.snapshots(pre)), 1, "the first recovery")
+	now := f.now().Add(-time.Hour)
+	expectTime(t, l.lossFrom, now, "where the lost queue began")
+	expectTime(t, l.lateFrom, now, "where the lane was late from")
+}
+
 // RecoveryMachineTest: theWindowIsCountedBackByTheProducersClockWhicheverWayItIsOff
 func TestMachine_WindowIsCountedBackByTheProducersClockWhicheverWayItIsOff(t *testing.T) {
 	for _, offset := range []time.Duration{10 * time.Minute, -10 * time.Minute} {
