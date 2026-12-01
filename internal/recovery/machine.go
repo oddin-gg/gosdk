@@ -775,7 +775,12 @@ func (m *machine) notSeen(s *session, mono time.Duration) {
 // the recovery's acceptance.
 func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received Stamp, subscribed bool) {
 	t := m.known(producerID)
-	if t == nil || !m.catalog.enabled(t.id) {
+	if t == nil {
+		return
+	}
+	if !m.catalog.enabled(t.id) {
+		// not read: what it says of the producer's subscription is not known either
+		t.subscribed = false
 		return
 	}
 	if !validStamp(generatedAt) {
@@ -805,7 +810,7 @@ func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received 
 		t.inactive = false
 		t.rearm()
 	}
-	t.unsubscribed = !subscribed
+	t.subscribed = subscribed
 	if subscribed {
 		t.safePoint = laterOf(t.safePoint, markAt)
 	} else {
@@ -2570,15 +2575,12 @@ func (m *machine) underwayFor(t *track) bool {
 // Enabling is no event of the machine's, so the tick, which walks the enabled
 // producers, is where it is seen.
 //
-// Not while the last alive it read said the producer is unsubscribed: nothing has
-// said since that it sends again. A disabled producer's alives are not read, so one
-// enabled again waits for its next alive.
+// A producer that may not be told up yet stays down: markUp waits for its alive.
 func (m *machine) upIfNothingMissing(t *track) {
 	if t.down &&
 		m.connected &&
 		!m.closing &&
 		t.everRecovered &&
-		!t.unsubscribed &&
 		t.active == nil &&
 		t.cause != causeProcessingDelay &&
 		!m.hasDownGaps(t) {
@@ -2618,8 +2620,14 @@ func (m *machine) markDown(t *track, cause statusCause) {
 // markUp puts the producer up for cause; the first time since the feed opened,
 // whatever brought it up, it is up for its first recovery, which the client
 // hears of once per producer.
+//
+// Every way up goes through it, and none is taken unless the last alive read of the
+// producer said it is subscribed: one that said unsubscribed says nothing is sent, and
+// once the machine has seen the producer disabled, whose alives it does not read,
+// nothing is known until an alive is read again. The producer stays down as it is, and
+// the tick brings it up after that alive (upIfNothingMissing, or the delay check).
 func (m *machine) markUp(t *track, given statusCause) {
-	if !m.catalog.enabled(t.id) || !t.down {
+	if !m.catalog.enabled(t.id) || !t.down || !t.subscribed {
 		return
 	}
 	cause := given
@@ -2844,8 +2852,9 @@ type track struct {
 	// safePoint is the last subscribed alive's mark: the producer has sent
 	// everything before it.
 	safePoint time.Time
-	// unsubscribed says the last alive read said the producer is unsubscribed.
-	unsubscribed bool
+	// subscribed says the last alive read said the producer is subscribed, and the
+	// machine has not seen the producer disabled since: it may be told up.
+	subscribed bool
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset
 	// aliveInterval is how often the producer sends an alive, a moving average.

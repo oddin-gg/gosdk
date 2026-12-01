@@ -838,6 +838,7 @@ func TestMachineTime_RecoveryThatCompletesWhileASessionProcessesTheProducerLateK
 	f.bothUp(1)
 	f.unsubscribed(pre)
 	r := f.lastSnapshot(pre)
+	f.alive(pre) // subscribed again: one whose last alive said unsubscribed is not told up
 	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
 	f.complete(r, 1)
