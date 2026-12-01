@@ -2758,9 +2758,13 @@ func (m *machine) dropPending(s *session) {
 		l.gap = nil
 		if g.fromLate {
 			// a genuine late start the lane folded into the net's gap (lateAgain) is evidence
-			// of its own, which a reset not made does not take back: it stays a delay gap
-			l.gap = m.openGap(nil, g.lateFrom, false, causeProcessingDelay)
-			l.gap.fromLate, l.gap.lateFrom, l.gap.onlyLate = true, g.lateFrom, true
+			// of its own, which a reset not made does not take back: it goes back into the
+			// lane's late start, the earliest kept, and is asked for as any once the lane is
+			// on time (the lane may be late again meanwhile, and a gap would go out into
+			// its backlog)
+			if t := m.byID[l.producer]; t != nil {
+				m.lateFound(t, l, g.lateFrom, l.lateAt, true)
+			}
 		}
 	}
 }

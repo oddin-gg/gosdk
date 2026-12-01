@@ -68,8 +68,9 @@ func TestInvariant_RandomRuns(t *testing.T) {
 // Runs that broke a rule, named by what broke: the first five when the exemption of a late
 // delivery went by the life of the requests the session awaited, the next when one replayed
 // message could count without bound, the next when a delay gap could be asked for between
-// two ticks into a lane quiet since the first, the last when a reset not made dropped the
-// late start its gap had taken in. Each must hold its rules now.
+// two ticks into a lane quiet since the first, the last two when a reset not made dropped
+// the late start its gap had taken in, and then gave it back as a gap to a lane late again.
+// Each must hold its rules now.
 func TestInvariant_RegressionRuns(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -84,6 +85,7 @@ func TestInvariant_RegressionRuns(t *testing.T) {
 		{"one replayed message, then deliveries reported of nothing and a stall, excused a 50 s lateness", 3874, worldOptions{}},
 		{"a waiting delay gap went out between two ticks into a lane that had just turned quiet", 6207, worldOptions{}},
 		{"a refused preflight of the net dropped the genuine late start its gap had taken in", 1464, worldOptions{eagerNet: true}},
+		{"a reset not made gave a lane late again its start back as a gap, which went out into the backlog", 60829, worldOptions{eagerNet: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, c.opts) })
 	}

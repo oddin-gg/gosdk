@@ -40,9 +40,9 @@ func netAbsorbsLateStart(t *testing.T) (*netFeed, time.Time) {
 	return f, from
 }
 
-// The net's reset that is not made, its preflight refused or cancelled, leaves the genuine
-// late start it took in as a delay gap of the lane: the producer stays down, and the lane
-// asks for it.
+// The net's reset that is not made, its preflight refused or cancelled, gives the genuine
+// late start it took in back to the lane: the producer stays down, and the lane asks for it
+// once it is on time.
 func TestNet_ResetNotMadeLeavesTheGenuineLateStartItTookIn(t *testing.T) {
 	for _, how := range []string{"refused", "cancelled by a lost channel"} {
 		t.Run(how, func(t *testing.T) {
@@ -55,7 +55,7 @@ func TestNet_ResetNotMadeLeavesTheGenuineLateStartItTookIn(t *testing.T) {
 				f.lost(2) // another session's channel: the reset waiting for the API is dropped
 			}
 			expect(t, f.m.session(sid(1)).pending == nil, true, "no reset pending")
-			expect(t, l.gap != nil && !l.gap.from.After(from), true, "a gap from the late start")
+			expect(t, l.lateSet && l.genuine && !l.lateFrom.After(from), true, "the genuine late start is the lane's again")
 			expectDown(t, f.feed, pre, true, "down")
 			for range 120 {
 				f.clock.advance(time.Second)
@@ -160,4 +160,21 @@ func TestReplay_TickCountsNoReplayTimePastAMarkerAlreadyHandled(t *testing.T) {
 	f.m.tick() // 20.5 s of silence, 0.1 s of it replay
 	l := laneOf(f, 1, pre)
 	expect(t, l.lateSet && l.genuine, true, "a genuine quiet start")
+}
+
+// A reset not made while the lane, its start folded into the net's gap, is late again: the
+// start goes back into the lane's late start, and nothing is asked into the backlog.
+func TestNet_ResetNotMadeWhileTheLaneIsLateAgainAsksNothing(t *testing.T) {
+	f, from := netAbsorbsLateStart(t)
+	l := laneOf(f.feed, 1, pre)
+	tr := f.m.byID[pre]
+	f.clock.advance(time.Second)
+	f.live(1, pre, lateBy) // late again, the net's gap still waiting
+	f.refuse(f.lastSnapshot(pre))
+	tr.retryAt, tr.delayNotBefore = 0, 0 // nothing holds a request back by time
+	before := len(f.snapshots(pre))
+	f.aliveBoth() // a request may go out now, before the next tick
+	expectCalls(t, f.feed, pre, before, "nothing asked into the backlog")
+	expect(t, l.lateSet && l.genuine, true, "a genuine late start")
+	expect(t, !l.lateFrom.After(from), true, "from the start the net's gap took in")
 }
