@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -463,22 +464,63 @@ func TestRealDialErrorsKeepTheirClassification(t *testing.T) {
 // A reason is one bounded line: it cannot forge a log line or smuggle control
 // characters.
 func TestBrokerReasonIsOneBoundedLine(t *testing.T) {
-	reason := "refused\nlevel=ERROR msg=forged\r\x00\x1b[31m" + strings.Repeat("x", 1000)
-	err := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: reason}, "dummyAAAA")
-	var be *sdkerr.BrokerError
-	if !errors.As(err, &be) {
-		t.Fatal("no BrokerError")
+	cases := []struct {
+		name, tok, reason string
+		exact             bool // long enough to be cut: exactly reasonMaxLen bytes
+	}{
+		{"control characters", "dummyAAAA", "refused\nlevel=ERROR msg=forged\r\x00\x1b[31m" + strings.Repeat("x", 1000), true},
+		{"just over the bound", "dummyAAAA", strings.Repeat("x", reasonMaxLen+1), true},
+		{"multi-byte runes at the cut", "dummyAAAA", strings.Repeat("é", 400), false},
+		// every escaped echo of a short token grows from 6 to 10 bytes when
+		// the escaped reason is redacted again
+		{"second redaction expands", `Xy\nZw`, strings.Repeat("Xy\nZw ", 60), true},
 	}
-	for _, text := range []string{err.Error(), be.Reason, be.Error()} {
-		if strings.ContainsAny(text, "\n\r\x00\x1b") {
-			t.Errorf("control character in %q", text)
-		}
-		if len(text) > 400 {
-			t.Errorf("unbounded: %d bytes", len(text))
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: tc.reason}, tc.tok)
+			var be *sdkerr.BrokerError
+			if !errors.As(err, &be) {
+				t.Fatal("no BrokerError")
+			}
+			if be.Reason == "" {
+				t.Fatalf("the reason was dropped: %v", err)
+			}
+			for _, text := range []string{err.Error(), be.Reason, be.Error()} {
+				if strings.ContainsAny(text, "\n\r\x00\x1b") {
+					t.Errorf("control character in %q", text)
+				}
+			}
+			if len(be.Reason) > reasonMaxLen || (tc.exact && len(be.Reason) != reasonMaxLen) {
+				t.Errorf("len(Reason) = %d, want %s%d", len(be.Reason), map[bool]string{true: "", false: "<= "}[tc.exact], reasonMaxLen)
+			}
+			if !utf8.ValidString(be.Reason) {
+				t.Errorf("the cut split a rune: %q", be.Reason)
+			}
+			if prefix := fmt.Sprintf("gosdk: broker error (code %d): ", amqp.AccessRefused); len(be.Error()) > len(prefix)+reasonMaxLen {
+				t.Errorf("len(Error()) = %d", len(be.Error()))
+			}
+		})
 	}
+	be := new(sdkerr.BrokerError)
+	_ = errors.As(newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: cases[0].reason}, "dummyAAAA"), &be)
 	if !strings.Contains(be.Reason, `\n`) {
 		t.Errorf("the newline is not escaped: %q", be.Reason)
+	}
+}
+
+// The cut adds an ellipsis; with the text before it, that can form a token
+// that ends in one. Such a reason is not used.
+func TestCuttingTheReasonDoesNotFormTheToken(t *testing.T) {
+	const tok = "xxx…"
+	err := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: strings.Repeat("x", 1000)}, tok)
+	var be *sdkerr.BrokerError
+	if !errors.As(err, &be) || be.Code != amqp.AccessRefused {
+		t.Fatalf("no BrokerError with the code: %v", err)
+	}
+	for _, text := range []string{be.Reason, be.Error(), err.Error()} {
+		if strings.Contains(text, tok) {
+			t.Errorf("%q contains the token", text)
+		}
 	}
 }
 

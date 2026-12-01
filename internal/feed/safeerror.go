@@ -220,34 +220,52 @@ func cleanText(s, token string) bool {
 }
 
 // safeReason is the broker's reason as BrokerError carries it: redacted,
-// escaped to one bounded line, and redacted again, because escaping can write
-// the token (a token holding a literal `\n` comes back when the reason holds a
-// newline). ok is false when the text cannot be made safe.
+// escaped to one line, redacted again (escaping can write the token: a token
+// holding a literal `\n` comes back when the reason holds a newline), and then
+// cut to at most reasonMaxLen bytes. ok is false when the text cannot be made
+// safe.
 func safeReason(reason, token string) (string, bool) {
 	reason, ok := redactText(reason, token)
 	if !ok {
 		return "", false
 	}
-	return redactText(escapeReason(reason), token)
+	reason, ok = redactText(escapeReason(reason), token)
+	if !ok {
+		return "", false
+	}
+	reason = boundReason(reason)
+	// The cut only drops a tail and adds the ellipsis; checked anyway.
+	if !cleanText(reason, token) {
+		return "", false
+	}
+	return reason, true
 }
 
-// reasonMaxLen bounds the broker reason carried in an error.
+// reasonMaxLen bounds the broker reason carried in an error, in bytes.
 const reasonMaxLen = 256
 
-// escapeReason makes the broker's text one bounded line: control characters,
-// newlines and quotes are escaped the way strconv.Quote does, so a reason
-// cannot forge a log line.
+// ellipsis marks a reason that was cut.
+const ellipsis = "…"
+
+// escapeReason makes the broker's text one line: control characters, newlines
+// and quotes are escaped the way strconv.Quote does, so a reason cannot forge a
+// log line.
 func escapeReason(s string) string {
 	q := strconv.Quote(s)
-	q = q[1 : len(q)-1]
-	if len(q) > reasonMaxLen {
-		cut := reasonMaxLen
-		for cut > 0 && !utf8.RuneStart(q[cut]) {
-			cut--
-		}
-		q = q[:cut] + "…"
+	return q[1 : len(q)-1]
+}
+
+// boundReason cuts s on a rune boundary so that it, with the ellipsis, is at
+// most reasonMaxLen bytes.
+func boundReason(s string) string {
+	if len(s) <= reasonMaxLen {
+		return s
 	}
-	return q
+	cut := reasonMaxLen - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + ellipsis
 }
 
 // redactText replaces every form of the token in s. ok is false when a long
