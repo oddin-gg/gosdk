@@ -24,6 +24,8 @@ type fakeSnapshotProcessor struct {
 	// discards are the reports of dropped recovery messages, as session, producer and request id.
 	discardMu sync.Mutex
 	discards  [][3]any
+	// completes are the completions, as session, producer and request id.
+	completes [][3]any
 	// order is the calls in the order they came: "discarded" and "complete".
 	order []string
 	// discardErr is what OnRecoveryDiscarded answers.
@@ -42,9 +44,10 @@ func (f *fakeSnapshotProcessor) OnMessageProcessingStarted(uuid.UUID, int, recov
 func (f *fakeSnapshotProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (f *fakeSnapshotProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool) {
 }
-func (f *fakeSnapshotProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (f *fakeSnapshotProcessor) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, req int) error {
 	f.calls.Add(1)
 	f.discardMu.Lock()
+	f.completes = append(f.completes, [3]any{s, p, req})
 	f.order = append(f.order, "complete")
 	f.discardMu.Unlock()
 	return f.err

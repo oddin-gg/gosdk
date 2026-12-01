@@ -76,8 +76,12 @@ func TestSession_SnapshotCompleteOfADisabledProducerIsReportedAsDiscardedThenAsC
 	if acks != 1 {
 		t.Fatalf("acks = %d, want 1", acks)
 	}
-	if len(proc.discards) != 1 || proc.discards[0][1] != 1 || proc.discards[0][2] != 42 {
-		t.Fatalf("discards = %v, want one, of producer 1 and request 42", proc.discards)
+	want := [3]any{o.sessionID, 1, 42}
+	if len(proc.discards) != 1 || proc.discards[0] != want {
+		t.Fatalf("discards = %v, want one, of the session, producer 1 and request 42", proc.discards)
+	}
+	if len(proc.completes) != 1 || proc.completes[0] != want {
+		t.Fatalf("completions = %v, want one, of the session, producer 1 and request 42", proc.completes)
 	}
 	if got := proc.order; len(got) != 2 || got[0] != "discarded" || got[1] != "complete" {
 		t.Fatalf("order = %v, want the discard before the completion", got)
@@ -113,7 +117,7 @@ func TestSession_RecoveryMessagesOfADisabledProducerAreReportedOncePerRequest(t 
 	if acks != 7 {
 		t.Fatalf("acks = %d, want 7", acks)
 	}
-	if len(proc.discards) != 2 || proc.discards[0][2] != 42 || proc.discards[1][2] != 43 {
+	if len(proc.discards) != 2 || proc.discards[0] != [3]any{o.sessionID, 1, 42} || proc.discards[1] != [3]any{o.sessionID, 1, 43} {
 		t.Fatalf("discards = %v, want requests 42 and 43, once each", proc.discards)
 	}
 	if proc.calls.Load() != 0 {
