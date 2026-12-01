@@ -1109,34 +1109,44 @@ is achieved structurally instead:
   - `session.replay` is the session's own record of the replays delivered to its queue,
     which is one for every producer it receives: the snapshots of a recovery of any of
     them (`request`) and of an event recovery it awaits (`issueEvent`) are queued with
-    the live messages of all. It keeps the request ids whose replay has not reached the
-    session (`open`; `snapshotComplete`, at the stamp the session took the marker at, not when the
-    actor handles it, `endReplays` for a failed recovery and `endEvent` close one) and the
-    episode they are in: overlapping requests are one, from the first issued (`issued`) to
-    the latest end stamp of any of them (`end`, a maximum: an older marker never moves it
-    back), and whether the session took a message of it (`seen`: a snapshot message with
-    its request id or the marker). Ended episodes that were seen are kept, at most
-    `replayEpisodes` (8), the oldest forgotten: that can only make a delivery count (one
-    extra recovery), and for a delivery taken after every end the newest says what the
-    older would. An episode that ended unseen was no replay and is not kept. Times are on
+    the live messages of all. Each request is judged on its own (`replay.pending`, by id:
+    the producer it was asked of, `issued`, `end`, and `seen` once the session took a message
+    of it, a snapshot message with its request id or the marker, `replay.see`). A request
+    ends for the session at the stamp the session took its marker at (`snapshotComplete`,
+    not when the actor handles it), or when the machine gives it up (`endReplays` for a
+    failed recovery, `endEvent`). A seen request that ended is a replay that ended
+    (`replay.past`, joined with the newest one when they overlap, which judges a delivery
+    the same way; at most `replayEpisodes` (8), the oldest forgotten: that can only make a
+    delivery count, one extra recovery, and for a delivery taken after every end the newest
+    says what the older would). A request that ended unseen stays pending until
+    `session.settled` passes its end (`decideReplays`): `settled` is a take time before which
+    the machine has handled every delivery the session took, moved by a message's report
+    (the pump settles in take order) and by an alive that is not `held`. The report of a
+    snapshot message taken before the end can come after an essential fact that ended the
+    request (an API error overtakes samples already queued); it still makes the request a
+    replay. Once settled, an unseen request was no replay and is forgotten. Times are on
     the monotonic clock: a message's generation time is taken to it with its own
     producer's offset. `replay.judge(taken, generated)` classifies a delivery by the
-    episodes in effect when it was taken: behind a replay when a seen episode was open
+    requests in effect when it was taken: behind a replay when a seen request was open
     then (taken at or after its `issued`), or ended after the delivery was taken, or before
-    with the delivery generated before the end; a delivery taken before an episode was issued
-    was never behind it. A message sees an episode only when its request id is one of
-    the session's open requests and its producer is the one that request was asked of
-    (`replay.see`). Taken while the open episode is unseen, a delivery is provisional:
-    `lane.maybe` keeps the earliest start and the latest take time, a message of the
-    request taken drops it, and the episode ending unseen makes it the late start
-    (`endReplay`). Until then `lane.start()` is the earliest of the checkpoint, `lateFrom` and
-    an unresolved `maybeFrom`, so the gap of a lost or replaced queue (`loseLane` reads it
+    with the delivery generated before the end; a delivery taken before a request was
+    issued was never behind it. One that only pending unseen requests may explain is
+    provisional and waits on them: `lane.maybe` keeps, per set of requests waited on, the
+    earliest start and the latest take time; a message of one of them drops the entries
+    that wait on it (`seeReplay`), and the entries whose requests were all decided unseen
+    become the late start. Beyond `maxProvisional` (32) entries the oldest becomes the late
+    start at once. Until then `lane.start()` is the earliest of the checkpoint, `lateFrom` and
+    every provisional start, so the gap of a lost or replaced queue (`loseLane` reads it
     before it clears `maybe`), the net's preflight and window check, the earlier-than-checkpoint
     naming of a request, and the resume point all go back to it; the resume point is
     published after every fact, so the one a close leaves is already that point. A completion
-    moves the lane's checkpoint (`lane.jumpFrom`, `jumpAt`): a delivery taken before and
-    handled after starts from the checkpoint it had before.
-  - a lane that took nothing while alives flow, on a bound queue not behind a replay.
+    moves the lane's checkpoint (`lane.jumps`): a delivery taken before one or several and
+    handled after starts from the checkpoint the earliest of them moved; a jump is kept
+    until `session.settled` passes it, at most `maxJumps` (8) of them, the two oldest joined
+    beyond (an earlier start, never a later one).
+  - a lane that took nothing while alives flow, on a bound queue with no request of the
+    session pending, for longer than the limit since its last delivery and since the end
+    of the session's last replay (`replay.lastEnd`).
 
   It keeps the checkpoint the session had before that delivery, the earliest while it
   stays late (`lane.lateAt`, when it was last found late); no gap opens and nothing is

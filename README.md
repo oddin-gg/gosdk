@@ -530,7 +530,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   is late nothing is asked for: a snapshot would reach the queue behind the backlog,
   and could be cut from it with it. The SDK keeps where the subscription was first
   found late (what it had finished then), judged on messages generated after the last
-  recovery of the producer ended and, for one that takes nothing, outside a recovery:
+  recovery of the producer ended and, for one that takes nothing, outside a recovery and
+  for that long after its last replay ended:
   the live messages queued behind a replay are old by the time they are handled, and
   say nothing of the queue. The producer's status is judged on every message as before
   and does not wait for that: the producer is down for the delay while the
@@ -555,14 +556,16 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   while a replay was on its way to it, or taken after one ended and generated before it,
   was queued behind that replay and says nothing of its queue, whichever producer the
   message is of: a recovery of any producer it receives and an event recovery it awaits
-  are delivered to the queue all its producers share, and overlapping requests are one
-  replay, until the last has ended, at the latest of their ends. A message is judged
-  against the replays that applied when the subscription took it, so a replay that began
-  after it was taken, and one that ended before, do not hide it. A request that ended
-  without the subscription taking a message of it (refused, timed out, lost) was no
-  replay and hides nothing: what was late and taken while it was awaited counts once it
-  ends. A message counts as one of a replay only when it carries the id of one of the
-  subscription's open requests and is of the producer that request was asked of. What was
+  are delivered to the queue all its producers share. Each request is judged on its own. A
+  message is judged against the replays that applied when the subscription took it, so a
+  replay that began after it was taken, and one that ended before, do not hide it. A
+  request that ended without the subscription taking a message of it (refused, timed out,
+  lost) was no replay and hides nothing, also while it overlapped a real one: what was late
+  and taken while it was awaited counts once it has ended and the subscription has reported
+  everything it took before the end, since the message that proves a replay can be
+  reported after the end is known. A message counts as one of a replay only when it carries
+  the id of one of the subscription's pending requests and is of the producer that request
+  was asked of, and it drops only what was kept while that request was pending. What was
   kept that way is a possible start like any other: a lost queue, a reset or a closing
   client starts its recovery, or its resume point, before it. Lateness is judged by the message's own
   timestamp against the producer's clock, which the feed is trusted to set, as
