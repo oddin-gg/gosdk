@@ -166,3 +166,124 @@ func TestDiscardOrder_LateMessagesOfADroppedEventRecoveryThatCompletedPutOffALat
 	f.runWithAlives(time.Minute)
 	expect(t, f.inFlight(live), r.requestID, "the recovery in flight after the event recovery's late message")
 }
+
+// olderGapClosedNewerSessionAwaited is session 1 with a gap older than session 2's checkpoint,
+// the live recovery asked from it, and session 1 closed: the recovery awaits session 2 only,
+// which had no gap of its own.
+func olderGapClosedNewerSessionAwaited(t *testing.T) (*feed, snapshotRequest) {
+	t.Helper()
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	f.m.channelLost(sid(1))
+	f.runWithAlives(30 * time.Second)
+	f.m.channelReopened(sid(1))
+	r := f.lastSnapshot(live)
+	if f.inFlight(live) != r.requestID {
+		t.Fatal("no live recovery in flight")
+	}
+	f.close(1)
+	cp2, _ := f.checkpoint(2, live)
+	if !r.after.Before(cp2) || f.laneGap(2, live) {
+		t.Fatal("session 2 has a gap, or a checkpoint no later than where the recovery starts")
+	}
+	return f, r
+}
+
+// Session 2 drops the recovery while the producer is disabled; the fact that ends the recovery
+// (its channel lost, its deadline at an enabled tick, the API's refusal) is handled before or
+// after the report. Either way session 2 is left a gap from where the recovery started, the
+// producer is down for it, and the replacement asks from there.
+func TestDiscardOrder_DropHandledAfterTheRecoveryEndedIsTheSameAsBefore(t *testing.T) {
+	for _, ending := range []string{"channel lost", "timed out", "refused"} {
+		for _, dropFirst := range []bool{true, false} {
+			name := ending + ", the drop after"
+			if dropFirst {
+				name = ending + ", the drop first"
+			}
+			t.Run(name, func(t *testing.T) {
+				f, r := olderGapClosedNewerSessionAwaited(t)
+				if ending != "refused" {
+					f.accept(r)
+				}
+				f.cat.disabled[live] = true
+				drop := func() { f.m.recoveryDiscarded(sid(2), live, r.requestID) }
+				if dropFirst {
+					drop()
+				}
+				switch ending {
+				case "channel lost":
+					f.m.channelLost(sid(2))
+					f.m.channelReopened(sid(2))
+					delete(f.cat.disabled, live)
+				case "timed out":
+					delete(f.cat.disabled, live)
+					if !dropFirst {
+						f.runWithAlives(f.m.settings.snapshotCompleteTimeout + 10*time.Second)
+						if f.inFlight(live) == r.requestID {
+							t.Fatal("the recovery did not time out")
+						}
+					}
+				case "refused":
+					f.refuse(r)
+					delete(f.cat.disabled, live)
+				}
+				if !dropFirst {
+					drop()
+				}
+				expect(t, f.laneGap(2, live), true, "session 2's gap")
+				expectTime(t, f.laneGapFrom(2, live), r.after, "where session 2's gap starts")
+				f.advance(time.Second)
+				expectDown(t, f, live, true, "the live producer")
+				if f.lastSnapshot(live).requestID == r.requestID {
+					f.runWithAlives(2 * time.Minute)
+				}
+				again := f.lastSnapshot(live)
+				if again.requestID == r.requestID {
+					t.Fatal("no replacement was asked for")
+				}
+				expectTime(t, again.after, r.after, "where the replacement starts")
+			})
+		}
+	}
+}
+
+// A session whose reset is under way has the recoveries of its producers given up and asked for
+// again from the reset's gap, which starts no later than the net's recovery did: a report of what
+// it dropped, handled while the reset is under way or once it is done, leaves that gap as it is.
+func TestDiscardOrder_DropOfASessionBeingResetLeavesTheResetsGapWhenItIsHandled(t *testing.T) {
+	for _, afterTheReset := range []bool{false, true} {
+		name := "while the reset is under way"
+		if afterTheReset {
+			name = "once the reset is done"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := netWithResetPending(t)
+			r := f.lastSnapshot(live)
+			// the session's checkpoint of the live producer moves on after the net asked
+			f.clock.advance(5 * time.Second)
+			f.live(1, live, 0)
+			f.accept(r)
+			if len(f.out.resets) != 1 {
+				t.Fatal("the reset was not made")
+			}
+			resetFrom := f.laneGapFrom(1, live)
+			if resetFrom.After(r.after) {
+				t.Fatal("the reset's gap starts after the net's recovery")
+			}
+			f.cat.disabled[live] = true
+			if !afterTheReset {
+				f.m.recoveryDiscarded(sid(1), live, r.requestID)
+			}
+			f.resetDone()
+			if afterTheReset {
+				f.m.recoveryDiscarded(sid(1), live, r.requestID)
+			}
+			expectTime(t, f.laneGapFrom(1, live), resetFrom, "where session 1's gap starts")
+			expect(t, f.m.session(sid(1)).lane(live).gap.afterReset, true, "the gap's reset mark")
+		})
+	}
+}

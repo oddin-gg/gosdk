@@ -947,10 +947,15 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 // for it again at once, and the session is taken out of the recovery, which no longer
 // waits for its snapshot_complete and does not count as delivered to it.
 //
+// The report counts whatever the machine handled before it: a recovery that ended
+// meanwhile without reaching the session (its channel lost, its deadline, a refusal) is
+// still remembered, and the session gets the same gap from it as from one in flight. So
+// the outcome does not depend on whether the report or the end came first.
+//
 // A session that has supplied its marker already has what the request sent, and a
 // duplicate dropped later says nothing against it; a session that is being reset, whose
 // recoveries are given up and asked for again, is left to that, as is a request that is
-// not in flight or not awaited from the session.
+// neither in flight nor remembered, or not awaited from the session.
 func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 	t := m.byID[producerID]
 	s := m.session(id)
@@ -963,9 +968,30 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 		}
 		return
 	}
-	if e := m.eventRecoveries[requestID]; e != nil && e.producerID == producerID && e.awaited[id] && !e.seen[id] {
-		m.takeOutOfEventRecovery(e, s)
+	if e := m.eventRecoveries[requestID]; e != nil && e.producerID == producerID {
+		if e.awaited[id] && !e.seen[id] {
+			m.takeOutOfEventRecovery(e, s)
+		}
+		return
 	}
+	for _, e := range t.ended {
+		if e.requestID == requestID && e.undelivered[id] {
+			delete(e.undelivered, id)
+			m.droppedAfterTheEnd(t, e, s)
+			return
+		}
+	}
+}
+
+// droppedAfterTheEnd leaves the session the gap a drop of the recovery would have left
+// while it was in flight: the recovery ended without reaching it, and it is asked for
+// again from there.
+func (m *machine) droppedAfterTheEnd(t *track, e ended, s *session) {
+	m.retryWhatWasDropped(s.lane(t.id), e.retry)
+	m.markDownForGaps(t)
+	m.log.Infof("Recovery %d of producer %d, which has ended, did not reach session %s: the producer was disabled while it arrived; it is asked for again once the producer is enabled",
+		e.requestID, t.id, s.id)
+	m.maybeRequest(t, m.mono())
 }
 
 // takeOutOfRecovery leaves the session with a gap of its own that asks for the recovery
@@ -980,7 +1006,7 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 // failure: its gap, which no recovery in flight covers, asks again.
 func (m *machine) takeOutOfRecovery(t *track, a *active, s *session) {
 	mono := m.mono()
-	m.retryWhatWasDropped(t, a, s)
+	m.retryWhatWasDropped(s.lane(t.id), m.retryRangeOf(t, a))
 	delete(a.awaited, s.id)
 	a.dropped = true
 	if p := s.pending; p != nil && p.asked[t.id] == a {
@@ -1526,7 +1552,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		// what it sent may still be on its way to a session that dropped it, ahead of the
 		// snapshot_complete of the recovery that replaces it, whatever completed it: it is
 		// remembered as one that ended without reaching that session
-		t.remember(ended{requestID: a.requestID, seq: a.seq})
+		t.remember(m.endedOf(t, a))
 	}
 	if t.gap != nil && t.gap.seq <= a.covers {
 		t.gap = nil
@@ -1563,26 +1589,36 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	m.bringUp(t, causeRecoveryCompleted)
 }
 
-// retryWhatWasDropped leaves the session's lane with a gap that asks for the recovery
-// again: from the earliest of where the recovery started (the zero time, a full
-// snapshot, is the earliest of all), where the producer's gap started when the recovery
-// covered it, and where the lane's own gap started. The gap is merged with the lane's, so
-// the earlier start is kept, and it has a new number, later than anything the recovery
-// covers, so it stays open when the recovery ends.
+// retryRangeOf is what a session that drops the recovery asks for again: from where the
+// recovery started (the zero time, a full snapshot, is the earliest of all), and from where
+// the producer's own gap started when the recovery covered it. It is taken while the
+// recovery is in flight, or as it ends, before what it covers is closed.
+func (m *machine) retryRangeOf(t *track, a *active) retryRange {
+	r := retryRange{after: a.after}
+	if t.gap != nil && t.gap.seq <= a.covers {
+		r.outage, r.hasOutage = t.gap.from, true
+	}
+	return r
+}
+
+// retryWhatWasDropped leaves the lane with a gap that asks for the recovery again: from the
+// earliest of the range's starts and where the lane's own gap started. The gap is merged
+// with the lane's, so the earlier start is kept, and it has a new number, later than
+// anything the recovery covers, so it stays open when the recovery ends.
 //
 // What the lane's gap carries is kept: a reset's mark (the producer stays down for it
 // until a recovery has reached the session) and where a loss of the queue began (a start
 // the client sets later never replaces that). The producer's own gap, when the recovery
 // covered it, is a loss of the lane's from then on: what the producer did not send is
-// missing whatever the start, as it was while the gap was the producer's. A pending reset's mark is cleared, as the
-// gap now stands for a recovery that is missing, not for a reset not made yet.
-func (m *machine) retryWhatWasDropped(t *track, a *active, s *session) {
-	l := s.lane(t.id)
-	from := a.after
-	if t.gap != nil && t.gap.seq <= a.covers {
-		from = earlierOf(from, t.gap.from)
+// missing whatever the start, as it was while the gap was the producer's. A pending
+// reset's mark is cleared, as the gap now stands for a recovery that is missing, not for
+// a reset not made yet.
+func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
+	from := r.after
+	if r.hasOutage {
+		from = earlierOf(from, r.outage)
 		// the producer's gap, which a start the client sets never moved, is the lane's now
-		l.lose(t.gap.from)
+		l.lose(r.outage)
 	}
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
 }
@@ -1684,7 +1720,7 @@ func (m *machine) ended(t *track, a *active, mono time.Duration, how string, los
 	t.active = nil
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
-	t.remember(ended{requestID: a.requestID, seq: a.seq})
+	t.remember(m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
 }
 
@@ -2868,6 +2904,22 @@ func (t *track) rearm() {
 	t.retryAt = 0
 }
 
+// endedOf is what is remembered of a recovery as it ends: its id and number, what a
+// session that drops it later asks for again, and the sessions it still awaited that had
+// not seen its snapshot_complete, whose report of a drop still counts.
+func (m *machine) endedOf(t *track, a *active) ended {
+	e := ended{requestID: a.requestID, seq: a.seq, retry: m.retryRangeOf(t, a)}
+	for id := range a.awaited {
+		if !a.seen[id] {
+			if e.undelivered == nil {
+				e.undelivered = make(map[uuid.UUID]bool)
+			}
+			e.undelivered[id] = true
+		}
+	}
+	return e
+}
+
 // remember keeps the recovery among the last that ended without reaching every session.
 func (t *track) remember(e ended) {
 	t.ended = remembered(t.ended, e)
@@ -3036,11 +3088,24 @@ func allSeen(awaited, seen map[uuid.UUID]bool) bool {
 	return true
 }
 
-// ended is a recovery that ended without completing: its id, and its sequence
-// number.
+// ended is a recovery that ended without reaching every session: its id, and its
+// sequence number. For a recovery of the producer's, also what a session that drops it
+// asks for again, and the sessions it still awaited when it ended that had not seen its
+// snapshot_complete: a report that one of them dropped it still counts.
 type ended struct {
-	requestID int
-	seq       uint64
+	requestID   int
+	seq         uint64
+	retry       retryRange
+	undelivered map[uuid.UUID]bool
+}
+
+// retryRange is what a session that dropped a recovery asks for again: from after, where
+// the recovery started, and from outage, where the producer's own gap the recovery covered
+// started, when hasOutage.
+type retryRange struct {
+	after     time.Time
+	outage    time.Time
+	hasOutage bool
 }
 
 // eventActive is an event recovery in flight.
