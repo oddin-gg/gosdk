@@ -680,7 +680,12 @@ func TestReconnectLoopReportsARedactedDisconnect(t *testing.T) {
 
 type failingChannel struct {
 	brokerChannel
-	qosErr, declareErr error
+	qosErr, declareErr, bindErr, consumeErr error
+}
+
+func (f failingChannel) QueueBind(string, string, string, bool, amqp.Table) error { return f.bindErr }
+func (f failingChannel) Consume(string, string, bool, bool, bool, bool, amqp.Table) (<-chan amqp.Delivery, error) {
+	return nil, f.consumeErr
 }
 
 func (f failingChannel) Close() error             { return nil }
@@ -689,8 +694,8 @@ func (f failingChannel) QueueDeclare(string, bool, bool, bool, bool, amqp.Table)
 	return amqp.Queue{Name: "q"}, f.declareErr
 }
 
-// Both CreateChannel error branches (the failed open and a failed setup RPC)
-// are redacted.
+// Every CreateChannel error branch (the failed open and each failed setup RPC:
+// qos, declare, bind, consume) is redacted.
 func TestCreateChannelErrorsAreRedacted(t *testing.T) {
 	const tok = `dummy"AAAA\BBBB@secret%part+x`
 	hostile := func() error {
@@ -705,6 +710,12 @@ func TestCreateChannelErrorsAreRedacted(t *testing.T) {
 		},
 		"declare": func(c *Client) {
 			c.openChannel = func(*amqp.Connection) (brokerChannel, error) { return failingChannel{declareErr: hostile()}, nil }
+		},
+		"bind": func(c *Client) {
+			c.openChannel = func(*amqp.Connection) (brokerChannel, error) { return failingChannel{bindErr: hostile()}, nil }
+		},
+		"consume": func(c *Client) {
+			c.openChannel = func(*amqp.Connection) (brokerChannel, error) { return failingChannel{consumeErr: hostile()}, nil }
 		},
 	}
 	for name, setup := range cases {
