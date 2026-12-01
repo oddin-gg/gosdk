@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
+	"unicode/utf8"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -63,23 +67,114 @@ func newSafeError(err error, token string) error {
 			chain = append(chain, s)
 		}
 	}
+	// Network-level errors (refused, reset, timeout) carry host:port only;
+	// they stay in the chain so errors.Is(syscall.ECONNREFUSED) and
+	// errors.As(*net.OpError) keep working, but only when their own text is
+	// free of the token. Text-bearing errors (the AMQP reply, a URL error with
+	// the URI) are never kept.
+	if kept := networkErrors(err, token); len(kept) > 0 {
+		chain = append(chain, kept...)
+	}
 	msg := err.Error()
 	var ae *amqp.Error
 	if errors.As(err, &ae) && ae != amqp.ErrClosed {
-		be := &sdkerr.BrokerError{Code: ae.Code, Reason: redactText(ae.Reason, token), Server: ae.Server, Recover: ae.Recover}
-		msg = strings.ReplaceAll(msg, ae.Error(), be.Error())
+		be := &sdkerr.BrokerError{Code: ae.Code, Server: ae.Server, Recover: ae.Recover}
+		shown := ""
+		if reason, ok := redactText(ae.Reason, token); ok {
+			be.Reason = escapeReason(reason)
+			shown = be.Error()
+		} else {
+			shown = fmt.Sprintf("gosdk: broker error (code %d): reason withheld", ae.Code)
+		}
+		msg = strings.ReplaceAll(msg, ae.Error(), shown)
 		chain = append(chain, be)
 	}
-	msg = redactText(msg, token)
+	msg, ok := redactText(msg, token)
+	if !ok {
+		// A piece of the token is left in a text that is not the broker's
+		// reason: keep a fixed text, and the code when there is one.
+		msg = "feed: error (details withheld: the text matched the access token)"
+		var be *sdkerr.BrokerError
+		for _, c := range chain {
+			if b, isBroker := c.(*sdkerr.BrokerError); isBroker {
+				be = b
+			}
+		}
+		if be != nil {
+			msg = fmt.Sprintf("gosdk: broker error (code %d): details withheld", be.Code)
+		}
+	}
 	return &safeError{msg: msg, chain: chain}
 }
 
-// redactText replaces every form of the token in s. If a long piece of the
-// token is still there afterwards (a partial echo), the text cannot be made
-// safe and is dropped.
-func redactText(s, token string) string {
+// networkErrors returns the *net.OpError, *os.SyscallError and syscall.Errno
+// values found in err's graph whose text does not carry the token. It does not
+// descend into a kept error (its own chain is its own).
+func networkErrors(err error, token string) []error {
+	var out []error
+	var walk func(e error)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		switch e.(type) {
+		case *net.OpError, *os.SyscallError, syscall.Errno:
+			if _, ok := redactText(e.Error(), token); ok && !containsForm(e.Error(), token) {
+				out = append(out, e)
+				return
+			}
+		}
+		switch u := e.(type) {
+		case interface{ Unwrap() error }:
+			walk(u.Unwrap())
+		case interface{ Unwrap() []error }:
+			for _, c := range u.Unwrap() {
+				walk(c)
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+// containsForm reports whether s contains the token in any encoding.
+func containsForm(s, token string) bool {
+	if token == "" {
+		return false
+	}
+	for _, f := range tokenEncodings(token) {
+		if strings.Contains(s, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// reasonMaxLen bounds the broker reason carried in an error.
+const reasonMaxLen = 256
+
+// escapeReason makes the broker's text one bounded line: control characters,
+// newlines and quotes are escaped the way strconv.Quote does, so a reason
+// cannot forge a log line.
+func escapeReason(s string) string {
+	q := strconv.Quote(s)
+	q = q[1 : len(q)-1]
+	if len(q) > reasonMaxLen {
+		cut := reasonMaxLen
+		for cut > 0 && !utf8.RuneStart(q[cut]) {
+			cut--
+		}
+		q = q[:cut] + "…"
+	}
+	return q
+}
+
+// redactText replaces every form of the token in s. ok is false when a long
+// piece of the token is still there afterwards (a partial echo): the text
+// cannot be made safe and the caller must not use it.
+func redactText(s, token string) (string, bool) {
 	if token == "" || s == "" {
-		return s
+		return s, true
 	}
 	forms := tokenEncodings(token)
 	for _, f := range forms {
@@ -88,11 +183,11 @@ func redactText(s, token string) string {
 	for _, f := range forms {
 		for i := 0; i+leakWindow <= len(f); i++ {
 			if strings.Contains(s, f[i:i+leakWindow]) {
-				return ""
+				return "", false
 			}
 		}
 	}
-	return s
+	return s, true
 }
 
 // tokenEncodings lists the ways the token can appear in a reply or a library

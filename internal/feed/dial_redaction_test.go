@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -120,6 +124,29 @@ func TestSafeErrorKeepsSentinels(t *testing.T) {
 	}
 }
 
+// walkErrors returns every error in err's graph, following both Unwrap() error
+// and Unwrap() []error.
+func walkErrors(err error) []error {
+	var out []error
+	var walk func(e error)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		out = append(out, e)
+		switch u := e.(type) {
+		case interface{ Unwrap() error }:
+			walk(u.Unwrap())
+		case interface{ Unwrap() []error }:
+			for _, c := range u.Unwrap() {
+				walk(c)
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
 func assertNoToken(t *testing.T, err error, tok string, forms []string, logs *bytes.Buffer) {
 	t.Helper()
 	slog.New(slog.NewTextHandler(logs, nil)).Error("x", "err", err)
@@ -130,26 +157,208 @@ func assertNoToken(t *testing.T, err error, tok string, forms []string, logs *by
 		fmt.Sprintf("%v", fmt.Errorf("wrapped: %w", err)),
 		logs.String(),
 	}
-	// every error reachable through the chain, and its fields
-	for e := err; e != nil; {
+	for _, e := range walkErrors(err) {
 		texts = append(texts, e.Error(), fmt.Sprintf("%#v %+v", e, e))
-		var ae *amqp.Error
-		if errors.As(e, &ae) && ae != amqp.ErrClosed {
-			t.Errorf("an *amqp.Error is still reachable: %#v", ae)
-			texts = append(texts, ae.Reason)
+		switch v := e.(type) {
+		case *amqp.Error:
+			if v != amqp.ErrClosed {
+				t.Errorf("an *amqp.Error is in the error graph: %#v", v)
+			}
+		case *url.Error:
+			t.Errorf("a *url.Error (it carries the URI) is in the error graph: %#v", v)
+		case *sdkerr.BrokerError:
+			texts = append(texts, v.Reason)
 		}
-		var be *sdkerr.BrokerError
-		if errors.As(e, &be) {
-			texts = append(texts, be.Reason, be.Error())
-		}
-		e = errors.Unwrap(e)
 	}
-	// slog writes quote and escape their own way: check the JSON-decoded form too
 	for _, text := range texts {
 		for _, form := range append(forms, tok[:8]) {
 			if strings.Contains(text, form) {
 				t.Errorf("output contains %q: %s", form, text)
 			}
 		}
+	}
+}
+
+type userinfoAddr struct{ tok string }
+
+func (a userinfoAddr) Network() string { return "tcp" }
+func (a userinfoAddr) String() string  { return a.tok + "@mq.example.invalid:5671" }
+
+// TCP-level classification survives: refused, reset and timeouts stay
+// matchable. An OpError whose own text carries the token is rebuilt instead.
+func TestSafeErrorKeepsNetworkClassification(t *testing.T) {
+	const tok = `dummy"AAAA\BBBB@secret%part+x`
+	refused := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5671},
+		Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	var logs bytes.Buffer
+	c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+	c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, refused }
+	_, err := c.dial(t.Context())
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("errors.Is(ECONNREFUSED) lost: %v", err)
+	}
+	var op *net.OpError
+	if !errors.As(err, &op) || op.Op != "dial" {
+		t.Errorf("errors.As(*net.OpError) lost: %v", err)
+	}
+	assertNoToken(t, err, tok, tokenForms(tok), &logs)
+
+	leaky := &net.OpError{Op: "dial", Net: "tcp", Addr: userinfoAddr{tok}, Err: syscall.ECONNREFUSED}
+	c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, leaky }
+	_, err = c.dial(t.Context())
+	assertNoToken(t, err, tok, tokenForms(tok), &logs)
+	if errors.As(err, &op) {
+		t.Errorf("an OpError whose text carries the token was kept: %v", err)
+	}
+}
+
+// A reason is one bounded line: it cannot forge a log line or smuggle control
+// characters.
+func TestBrokerReasonIsOneBoundedLine(t *testing.T) {
+	reason := "refused\nlevel=ERROR msg=forged\r\x00\x1b[31m" + strings.Repeat("x", 1000)
+	err := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: reason}, "dummyAAAA")
+	var be *sdkerr.BrokerError
+	if !errors.As(err, &be) {
+		t.Fatal("no BrokerError")
+	}
+	for _, text := range []string{err.Error(), be.Reason, be.Error()} {
+		if strings.ContainsAny(text, "\n\r\x00\x1b") {
+			t.Errorf("control character in %q", text)
+		}
+		if len(text) > 400 {
+			t.Errorf("unbounded: %d bytes", len(text))
+		}
+	}
+	if !strings.Contains(be.Reason, `\n`) {
+		t.Errorf("the newline is not escaped: %q", be.Reason)
+	}
+}
+
+// reconnectLoop, run for real: the Disconnected event and the log line carry
+// the redacted error.
+func TestReconnectLoopReportsARedactedDisconnect(t *testing.T) {
+	const tok = `dummy"AAAA\BBBB@secret%part+x`
+	var logs bytes.Buffer
+	c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+	hostile := &amqp.Error{Code: amqp.ConnectionForced, Server: true, Reason: "closed for user " + strconv.Quote(tok)}
+	c.notifyClose = func(_ *amqp.Connection, ch chan *amqp.Error) chan *amqp.Error {
+		ch <- hostile
+		return ch
+	}
+	c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, errors.New("down") }
+	events := make(chan Event, 8)
+	c.SetEventEmitter(func(e Event) { events <- e })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	c.wg.Add(1)
+	done := make(chan struct{})
+	go func() { c.reconnectLoop(ctx, &amqp.Connection{}); close(done) }()
+	var disconnected Event
+	select {
+	case e := <-events:
+		disconnected = e
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event")
+	}
+	cancel()
+	<-done
+	if disconnected.Kind != EventDisconnected || disconnected.Err == nil {
+		t.Fatalf("first event = %+v, want Disconnected with an error", disconnected)
+	}
+	if !strings.Contains(logs.String(), "connection lost") {
+		t.Fatalf("the loss was not logged: %s", logs.String())
+	}
+	assertNoToken(t, disconnected.Err, tok, tokenForms(tok), &logs)
+	var be *sdkerr.BrokerError
+	if !errors.As(disconnected.Err, &be) || be.Code != amqp.ConnectionForced || !be.Server {
+		t.Errorf("the reply code is lost: %v", disconnected.Err)
+	}
+}
+
+type failingChannel struct {
+	brokerChannel
+	qosErr, declareErr error
+}
+
+func (f failingChannel) Close() error             { return nil }
+func (f failingChannel) Qos(int, int, bool) error { return f.qosErr }
+func (f failingChannel) QueueDeclare(string, bool, bool, bool, bool, amqp.Table) (amqp.Queue, error) {
+	return amqp.Queue{Name: "q"}, f.declareErr
+}
+
+// Both CreateChannel error branches (the failed open and a failed setup RPC)
+// are redacted.
+func TestCreateChannelErrorsAreRedacted(t *testing.T) {
+	const tok = `dummy"AAAA\BBBB@secret%part+x`
+	hostile := func() error {
+		return &amqp.Error{Code: amqp.AccessRefused, Reason: "refused for " + strconv.Quote(tok)}
+	}
+	cases := map[string]func(c *Client){
+		"open": func(c *Client) {
+			c.openChannel = func(*amqp.Connection) (brokerChannel, error) { return nil, hostile() }
+		},
+		"qos": func(c *Client) {
+			c.openChannel = func(*amqp.Connection) (brokerChannel, error) { return failingChannel{qosErr: hostile()}, nil }
+		},
+		"declare": func(c *Client) {
+			c.openChannel = func(*amqp.Connection) (brokerChannel, error) { return failingChannel{declareErr: hostile()}, nil }
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+			c.conn.Store(&amqp.Connection{})
+			setup(c)
+			_, _, err := c.CreateChannel(t.Context(), []string{"k"}, "ex", 5)
+			if err == nil {
+				t.Fatal("CreateChannel succeeded")
+			}
+			assertNoToken(t, err, tok, tokenForms(tok), &logs)
+			var be *sdkerr.BrokerError
+			if !errors.As(err, &be) || be.Code != amqp.AccessRefused {
+				t.Errorf("the reply code is lost: %v", err)
+			}
+		})
+	}
+}
+
+// A non-AMQP dial failure that carries the URI (url.Error quotes it) is rebuilt
+// without the url.Error.
+func TestDialFailureCarryingTheURIIsRedacted(t *testing.T) {
+	for _, tok := range []string{`dummyAAAA/BBBBsecretpart+x`, `dummy"AAAA\BBBB@secret%part+x/y`} {
+		var logs bytes.Buffer
+		c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+		c.dialAMQP = func(u string, _ amqp.Config) (*amqp.Connection, error) {
+			return nil, &url.Error{Op: "parse", URL: u, Err: errors.New("invalid port")}
+		}
+		_, err := c.dial(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "invalid port") {
+			t.Fatalf("err = %v, want the cause text kept", err)
+		}
+		assertNoToken(t, err, tok, tokenForms(tok), &logs)
+	}
+}
+
+// The partial-echo rule: an interior 8-byte piece of the token drops the reason
+// text, 7 bytes do not, and the reply code and a fixed text survive.
+func TestPartialEchoBoundary(t *testing.T) {
+	const tok = "QwertyUiopAsdfGhjkl"
+	dropped := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: "user x yUiopAsd y"}, tok)
+	var be *sdkerr.BrokerError
+	if !errors.As(dropped, &be) || be.Code != amqp.AccessRefused || be.Reason != "" {
+		t.Errorf("8-byte fragment: BrokerError = %+v, want the code and no reason", be)
+	}
+	if !strings.Contains(dropped.Error(), "403") || !strings.Contains(dropped.Error(), "withheld") || strings.Contains(dropped.Error(), "yUiopAs") {
+		t.Errorf("8-byte fragment: text = %q", dropped.Error())
+	}
+	kept := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: "user x yUiopAs y"}, tok)
+	if !strings.Contains(kept.Error(), "yUiopAs") {
+		t.Errorf("7-byte fragment was dropped: %q", kept.Error())
+	}
+	// a partial echo outside a broker reply leaves a fixed text, not an empty one
+	other := newSafeError(errors.New("failure near yUiopAsd"), tok)
+	if other.Error() == "" || strings.Contains(other.Error(), "yUiopAsd") {
+		t.Errorf("text = %q", other.Error())
 	}
 }
