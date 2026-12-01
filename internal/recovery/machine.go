@@ -980,6 +980,10 @@ func (m *machine) takeOutOfRecovery(t *track, a *active, s *session) {
 	m.log.Infof("Recovery %d of producer %d did not reach session %s: the producer was disabled while it arrived; its gap stays open and it is asked for again once the producer is enabled",
 		a.requestID, t.id, s.id)
 	if t.active == a && a.allSeen() && (a.accepted || len(a.seen) > 0) {
+		// what the recovery sent may still be on its way to the session, ahead of the
+		// snapshot_complete of the recovery that replaces it: it is remembered as one that
+		// ended without reaching it
+		t.remember(ended{requestID: a.requestID, seq: a.seq})
 		m.complete(t, a, mono)
 	}
 }

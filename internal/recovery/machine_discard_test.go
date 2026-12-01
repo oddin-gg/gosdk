@@ -730,3 +730,27 @@ func TestDiscard_MarkerOfASessionThatDroppedARecoveryIsTheApiAcceptingIt(t *test
 	expect(t, f.laneGap(1, live), false, "session 1's gap")
 	expect(t, f.laneGap(2, live), true, "session 2's gap")
 }
+
+// A recovery that ends early because its last session dropped it may still have messages on
+// their way to that session. They are queued ahead of the replacement's snapshot_complete, so
+// they put off the replacement's deadline as those of a recovery that failed do.
+func TestDiscard_MessagesOfTheDroppedRecoveryStillPutOffTheReplacementsDeadline(t *testing.T) {
+	f, r := liveRecoveryInFlight(t)
+	f.accept(r)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	f.runWithAlives(time.Second)
+	expect(t, f.inFlight(live), 0, "the dropped recovery in flight")
+	delete(f.cat.disabled, live)
+	if s := f.untilReasked(r, time.Minute); s < 0 {
+		t.Fatal("the recovery was not asked again")
+	}
+	second := f.lastSnapshot(live)
+	f.accept(second)
+	f.runWithAlives(f.m.settings.snapshotCompleteTimeout - 30*time.Second)
+	// what the dropped recovery sent arrives late, ahead of the replacement's own
+	f.processed(1, live, f.now(), r.requestID)
+	f.runWithAlives(time.Minute)
+	expect(t, f.inFlight(live), second.requestID, "the replacement in flight after the dropped recovery's message")
+	expect(t, f.m.byID[live].failures, 0, "failures in a row of the live producer")
+}
