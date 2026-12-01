@@ -1997,41 +1997,56 @@ func TestActor_CloseSignalledBetweenTheLookAndTheTakeLeavesTheClosureToTheClose(
 	}
 }
 
-// A report that a session dropped what a recovery sent is queued for a request in flight only:
-// one that ended, or was never asked for, is dropped at admission, so a feed that keeps naming
-// such a request cannot grow the queue.
-func TestActor_DiscardReportIsQueuedOnlyForARequestInFlight(t *testing.T) {
+// A report that a session dropped what a recovery sent is queued for a request the actor asked
+// for and still remembers, in flight or ended: the session may have dropped a delivery before
+// another fact ended the request, and the report still counts once the machine handles it. One
+// never asked for, or forgotten, is dropped at admission, and a session's report of a request is
+// queued once, so a feed that keeps naming a request cannot grow the queue.
+func TestActor_DiscardReportIsQueuedForARequestTheActorRemembers(t *testing.T) {
 	r := newActorRig(t)
+	r.a.issuedKept = 1
 	queued := func() int {
 		r.a.essentialMu.Lock()
 		defer r.a.essentialMu.Unlock()
 		return len(r.a.essential)
 	}
 	r.a.remember(1, liveID)
-	if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil {
-		t.Fatal(err)
-	}
-	if got := queued(); got != 1 {
-		t.Fatalf("facts queued for a request in flight = %d, want 1", got)
-	}
 	r.a.requestEnded(1)
 	for range 10_000 {
-		if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil { // ended
+		if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil { // ended, still remembered
 			t.Fatal(err)
 		}
 		if err := r.a.onDiscarded(sid(1), liveID, 2); err != nil { // never asked for
 			t.Fatal(err)
 		}
+		if err := r.a.onDiscarded(sid(1), preID, 1); err != nil { // another producer's
+			t.Fatal(err)
+		}
 	}
 	if got := queued(); got != 1 {
-		t.Fatalf("facts queued after reports of an ended and an unknown request = %d, want still 1", got)
+		t.Fatalf("facts queued for a request that ended and is remembered = %d, want 1", got)
+	}
+	r.a.remember(3, liveID)
+	r.a.requestEnded(3) // the actor forgets request 1
+	if err := r.a.onDiscarded(sid(2), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 1 {
+		t.Fatalf("a report of a forgotten request was queued (%d facts)", got)
+	}
+	r.a.issuedMu.Lock()
+	_, kept := r.a.discardQueued[1]
+	r.a.issuedMu.Unlock()
+	if kept {
+		t.Fatal("the reports of a forgotten request are still remembered")
 	}
 }
 
-// One report per session and request in flight is queued, whatever the session sends: a
-// session that cycles one request in flight through nine unknown ids, which pushes it out of
-// its own memory of what it reported, queues one report, not one per cycle. A report whose
-// producer is not the request's is not queued, and the memory of a request goes with it.
+// One report per session and request is queued, whatever the session sends: a session that
+// cycles one request in flight through nine unknown ids, which pushes it out of its own memory
+// of what it reported, queues one report, not one per cycle, and none more once the request has
+// ended. A report whose producer is not the request's is not queued. A request asked for again
+// under the same id, once the actor forgot it, is a new one: its reports are queued again.
 func TestActor_DiscardReportIsQueuedOnceForASessionAndRequestInFlight(t *testing.T) {
 	r := newActorRig(t)
 	queued := func() int {
@@ -2066,10 +2081,17 @@ func TestActor_DiscardReportIsQueuedOnceForASessionAndRequestInFlight(t *testing
 		t.Fatalf("a report of another producer's request was queued (%d)", got)
 	}
 	r.a.requestEnded(1)
-	r.a.issuedMu.Lock()
-	left := len(r.a.discardQueued)
-	r.a.issuedMu.Unlock()
-	if left != 0 {
-		t.Fatalf("the memory of the reports of an ended request is kept (%d)", left)
+	if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 2 {
+		t.Fatalf("a second report of a session for a request that ended was queued (%d)", got)
+	}
+	r.a.remember(1, liveID) // the id asked for again
+	if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 3 {
+		t.Fatalf("reports queued for the request asked for again under the same id = %d, want 3", got)
 	}
 }
