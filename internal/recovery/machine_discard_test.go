@@ -200,13 +200,16 @@ func TestDiscard_EventRecoveryNeverDiscardedCompletes(t *testing.T) {
 	f.expectEnded(id, types.RecoveryStatusCompleted)
 }
 
-// The client's pending recovery start is covered by a recovery that reached the client. One that
-// a session dropped leaves it: the next recovery still starts from it.
-func TestDiscard_ClientRecoveryStartIsKeptWhenTheRecoveryWasDropped(t *testing.T) {
+// The client's pending recovery start is consumed by the recovery that took it in, whether the
+// recovery reached the client or a session dropped it. When it was dropped, the start is not
+// lost: the session's gap, which asks for the recovery again, starts where the recovery did, and
+// the recovery started from the client's start.
+func TestDiscard_ClientRecoveryStartIsTakenIntoTheSessionsGapWhenTheRecoveryWasDropped(t *testing.T) {
 	for _, discarded := range []bool{false, true} {
 		f := upWith(t, all)
 		f.runWithAlives(30 * time.Second)
-		f.m.rewind(live, f.now().Add(-time.Hour))
+		start := f.now().Add(-time.Hour)
+		f.m.rewind(live, start)
 		if f.m.byID[live].rewind == nil {
 			t.Fatal("no recovery start of the client is pending")
 		}
@@ -224,6 +227,7 @@ func TestDiscard_ClientRecoveryStartIsKeptWhenTheRecoveryWasDropped(t *testing.T
 		if discarded {
 			// the gap starts where the recovery did, which took the client's start in
 			expectTime(t, f.laneGapFrom(1, live), r.after, "where the gap starts")
+			expect(t, !f.laneGapFrom(1, live).After(start), true, "the gap starts no later than the client's start")
 		}
 	}
 }
