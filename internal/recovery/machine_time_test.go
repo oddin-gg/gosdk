@@ -1746,3 +1746,64 @@ func TestMachineTime_GapTakenBackWhileItsRecoveryIsInFlightIsAskedForAgain(t *te
 	}
 	expect(t, again.after.After(sentAfterTheStep), false, "the recovery asked for again from "+fmtTime(again.after)+", after "+fmtTime(sentAfterTheStep))
 }
+
+// A slow session after a step back of the producer's clock: it takes what the producer sent
+// before the step, stamped later than what it sent after, only after the alive that shows the
+// step. Those take its checkpoint no further than where the step took the points back, so a
+// loss still asks for what the producer sent after the step and the queue held behind them.
+func TestMachineTime_DeliverySentBeforeAStepBackAndTakenAfterItMovesNoCheckpointPastWhatFollows(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	t0 := f.now()
+	f.processed(1, pre, t0, 0)
+	// sent before the step, one to four seconds on, and taken only after the alive that shows it
+	var sentBefore []time.Time
+	for i := 1; i <= 4; i++ {
+		sentBefore = append(sentBefore, t0.Add(time.Duration(i)*time.Second))
+	}
+	// the step, five seconds on; sent six seconds on, half a minute back, and still queued
+	sentAfterTheStep := t0.Add(6*time.Second - 30*time.Second)
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	for _, at := range sentBefore {
+		f.clock.advance(100 * time.Millisecond)
+		f.processed(1, pre, at, 0)
+	}
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(sentAfterTheStep), false, "the checkpoint "+fmtTime(cp)+" after a message sent after the step "+fmtTime(sentAfterTheStep))
+	n := len(f.snapshots(pre))
+	f.lost(1)
+	f.reopened(1)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	expect(t, len(f.snapshots(pre)), n+1, "a recovery after the loss")
+	after := f.lastSnapshot(pre).after
+	expect(t, after.After(sentAfterTheStep), false, "the recovery from "+fmtTime(after)+", after "+fmtTime(sentAfterTheStep))
+}
+
+// The same with a producer's clock ahead of the SDK's that steps back and stays ahead: no
+// point moves, as every point is placed at the SDK's clock at most, but what it sent before
+// the step is stamped after what it sent after; the step is read off the producer's clock
+// itself, and those deliveries move no checkpoint past what follows.
+func TestMachineTime_StepBackOfAClockThatStaysAheadMovesNoCheckpointPastWhatFollows(t *testing.T) {
+	f := upWith(t, all)
+	for range 3 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, 30*time.Second, true)
+	}
+	t0 := f.now()
+	var sentBefore []time.Time
+	for i := 1; i <= 4; i++ {
+		sentBefore = append(sentBefore, t0.Add(30*time.Second+time.Duration(i)*time.Second))
+	}
+	// the step, five seconds on, to five seconds ahead; sent six seconds on, and still queued
+	sentAfterTheStep := t0.Add(6*time.Second + 5*time.Second)
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, 5*time.Second, true)
+	for _, at := range sentBefore {
+		f.clock.advance(400 * time.Millisecond)
+		f.processed(1, pre, at, 0)
+	}
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(sentAfterTheStep), false, "the checkpoint "+fmtTime(cp)+" after a message sent after the step "+fmtTime(sentAfterTheStep))
+}

@@ -918,6 +918,7 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		t.aliveInterval += (measured - t.aliveInterval) / 4
 	}
 	before, hadAlive, previous := t.pointNow(received), t.hasAlive, t.lastAliveReading
+	oldClock := t.producerNow(received)
 	t.hasAlive = true
 	t.lastAliveAt = received.mono
 	t.lastAliveReading = received
@@ -928,7 +929,11 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	// after that now, or after the producer's clock at the alive before should this one
 	// show the clock fallen back since
 	point := t.pointNow(received)
-	m.holdPointsAt(t, t.heldPoint(before, point, hadAlive, previous))
+	if hadAlive {
+		m.clockRead(t, before, point, oldClock, t.producerNow(received), previous)
+	} else {
+		m.holdPointsAt(t, point)
+	}
 	markAt = earlierOf(markAt, point)
 	t.lastAliveMark = markAt
 	if t.inactive {
@@ -975,10 +980,10 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 	if t == nil || !m.catalog.enabled(t.id) || !validStamp(generatedAt) {
 		return
 	}
-	before := t.pointNow(received)
+	before, oldClock := t.pointNow(received), t.producerNow(received)
 	t.recentOffsets = recentOffsets(t.recentOffsets, measureOffset(generatedAt, received), received.mono)
 	if t.hasAlive {
-		m.holdPointsAt(t, t.heldPoint(before, t.pointNow(received), true, t.lastAliveReading))
+		m.clockRead(t, before, t.pointNow(received), oldClock, measureOffset(generatedAt, received).producerNow(received), t.lastAliveReading)
 	}
 }
 
@@ -1023,7 +1028,7 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 		if current {
 			m.observeLate(s, l, t, generatedAt, taken)
 		}
-		l.checkpoint = laterOf(l.checkpoint, markAt)
+		l.checkpoint = laterOf(l.checkpoint, t.afterFall(markAt))
 		if current {
 			m.sample(s, l, t, generatedAt, taken)
 		}
@@ -1069,7 +1074,7 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 		m.observeLate(s, l, t, generatedAt, taken)
 	}
 	if subscribed && !held {
-		l.checkpoint = laterOf(l.checkpoint, markAt)
+		l.checkpoint = laterOf(l.checkpoint, t.afterFall(markAt))
 	}
 	if current {
 		m.sample(s, l, t, generatedAt, taken)
@@ -3344,6 +3349,11 @@ type track struct {
 	recentOffsets []measuredOffset
 	// lastAliveReading is when the SDK received the last alive handled, both readings.
 	lastAliveReading Stamp
+	// fellFrom is where the producer's clock fell back from, by its offset before the alive
+	// that showed it, and heldAt where that alive held the points (clockRead): what a
+	// session takes stamped no later than fellFrom moves no checkpoint past heldAt
+	// (afterFall). Zero for no fall.
+	fellFrom, heldAt time.Time
 	// aliveInterval is how often the producer sends an alive, a moving average.
 	aliveInterval time.Duration
 	// inactive says the producer went too long without an alive, and no alive has
@@ -3471,17 +3481,42 @@ func (t *track) pointNow(at Stamp) time.Time {
 	return at.wall.Add(-offset)
 }
 
-// heldPoint is what the points of the producer are held at once an alive moved the
-// producer's now a point is placed at from before to after: after, or, when it fell back
-// by more than wallStep, the producer's clock at the alive before (previous) as the
-// offsets known now place it. The step back happened after that alive, so what the
-// producer sent since is stamped from there on, and a point held there skips none of it.
-// Less than wallStep is the jitter of the network between two alives.
-func (t *track) heldPoint(before, after time.Time, hadAlive bool, previous Stamp) time.Time {
-	if !hadAlive || before.Sub(after) <= wallStep {
-		return after
+// clockRead holds the producer's points once an alive moved the producer's now a point is
+// placed at from before to after, and its clock from oldClock, by the offset of the alive
+// before, to newClock: at after, or, when either fell back by more than wallStep, at the
+// producer's clock at the alive before (previous) as the offsets known now place it. The
+// step back happened after that alive, so what the producer sent since is stamped from
+// there on, and a point held there skips none of it. The clock itself is read, not only
+// the point: a clock ahead of the SDK's that steps back and stays ahead moves no point,
+// but stamps what it sends after the step before what it sent ahead of it. Less than
+// wallStep is the jitter of the network between two alives. A fall is kept
+// (track.fellFrom, heldAt): nothing sent before the step is stamped after oldClock
+// (afterFall).
+func (m *machine) clockRead(t *track, before, after, oldClock, newClock time.Time, previous Stamp) {
+	if before.Sub(after) <= wallStep && oldClock.Sub(newClock) <= wallStep {
+		m.holdPointsAt(t, after)
+		return
 	}
-	return earlierOf(after, t.pointNow(previous))
+	held := earlierOf(after, t.pointNow(previous))
+	if t.fellFrom.IsZero() || oldClock.After(t.fellFrom) {
+		// the clock had passed where it fell from before: this fall is one of its own
+		t.fellFrom, t.heldAt = oldClock, held
+	} else {
+		t.fellFrom, t.heldAt = laterOf(t.fellFrom, oldClock), earlierOf(t.heldAt, held)
+	}
+	m.holdPointsAt(t, held)
+}
+
+// afterFall is the mark a delivery of the producer moves a checkpoint to once its clock fell
+// back: one stamped no later than where the clock fell from (fellFrom) may have been sent
+// before the fall, and a session takes it ahead of what was sent after the fall, stamped
+// earlier, so it moves no checkpoint past where the points were held then (heldAt). One
+// stamped later was sent after the fall, and behind everything sent before it.
+func (t *track) afterFall(mark time.Time) time.Time {
+	if t.fellFrom.IsZero() || mark.After(t.fellFrom) {
+		return mark
+	}
+	return earlierOf(mark, t.heldAt)
 }
 
 // offsetWindow is how long an offset measured on an alive holds the producer's now
