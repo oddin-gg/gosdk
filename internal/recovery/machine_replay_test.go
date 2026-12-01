@@ -6,13 +6,14 @@ import (
 	"time"
 )
 
-// The session's replay record judges a delivery by the episodes in effect when the session
-// took it: a request that delivered no replay excludes nothing, a later episode does not
-// hide a delivery taken before it, and an episode ends at the latest end of its requests.
+// The session's replay record judges a delivery by the requests in effect when the session
+// took it: a request that delivered no replay excludes nothing, a later one does not hide
+// a delivery taken before it, and overlapping replays end at the latest end of them.
 
 // A request that ends without a replay was no replay: what was late and taken while it was
-// awaited is late evidence once it ends, and nothing before. A request of which a message
-// was taken was a replay, and what was taken in it says nothing.
+// awaited is late evidence once it ends and the session has taken something since, and
+// nothing before. A request of which a message was taken was a replay, and what was taken
+// in it says nothing.
 func TestReplay_RequestThatEndedWithoutAReplayExcludedNothing(t *testing.T) {
 	endings := map[string]func(f *feed, id int){
 		"refused":   func(f *feed, id int) { f.advance(30 * time.Second); f.refuseEvent(id) },
@@ -46,6 +47,8 @@ func TestReplay_RequestThatEndedWithoutAReplayExcludedNothing(t *testing.T) {
 					}
 					return
 				}
+				expect(t, l.lateSet, false, "nothing is decided before the session takes something after the end")
+				f.sessionAlive(1, live)
 				expect(t, l.lateSet, !seen, "the late start, unless the request had a replay")
 				if !seen {
 					expectTime(t, l.lateFrom, checkpoint, "its start")
@@ -77,14 +80,15 @@ func TestReplay_DeliveryTakenBeforeBothRequestsIsEvidence(t *testing.T) {
 	expectTime(t, l.lateFrom, checkpoint, "its start")
 }
 
-// The end of overlapping replays is the latest end stamp of its requests: a marker taken
-// earlier than another request's end, handled after it, does not move the end back.
+// Overlapping replays end at the latest end stamp of them: a marker taken earlier than
+// another replay's end, handled after it, does not move the end back.
 func TestReplay_OlderMarkerDoesNotMoveTheEndBack(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
 	first := f.recoverEvent(live)
 	second := f.recoverEvent(pre)
-	f.processed(1, pre, f.now(), second) // a message of the second replay
+	f.processed(1, live, f.now(), first) // a message of the first replay
+	f.processed(1, pre, f.now(), second) // and of the second
 	marker := f.stamp()                  // its marker, taken now, handled later
 	f.advance(2 * time.Second)
 	generated := f.now() // queued behind the first replay's end
@@ -94,7 +98,7 @@ func TestReplay_OlderMarkerDoesNotMoveTheEndBack(t *testing.T) {
 	taken := f.stamp()
 	f.m.snapshotComplete(sid(1), pre, second, marker)
 	f.m.processed(sid(1), f.gen(1), pre, generated, generated, taken, 0)
-	expect(t, laneOf(f, 1, pre).lateSet, false, "generated before the episode ended: behind it")
+	expect(t, laneOf(f, 1, pre).lateSet, false, "generated before the replays ended: behind them")
 }
 
 // A snapshot message taken during a quiet spell does not revive an on-time sample from
@@ -175,7 +179,7 @@ func provisionalLane(t *testing.T) (f *feed, before time.Time, id int) {
 	before = laneOf(f, 1, pre).checkpoint
 	f.live(1, pre, lateBy)
 	l := laneOf(f, 1, pre)
-	expect(t, l.maybe, true, "kept provisionally")
+	expect(t, len(l.maybe), 1, "kept provisionally")
 	expect(t, l.checkpoint.After(before), true, "the checkpoint moved on")
 	expectTime(t, l.start(), before, "the start goes back to it")
 	return f, before, id
@@ -234,12 +238,12 @@ func TestReplay_MessageOfAnotherProducerWithTheRequestIdIsNoReplay(t *testing.T)
 			}
 			s := f.m.session(sid(1))
 			f.processed(1, pre, f.now(), id)
-			expect(t, s.replay.cur.seen, false, "the other producer's message says nothing")
+			expect(t, s.replay.pending[id].seen, false, "the other producer's message says nothing")
 			f.live(1, pre, lateBy)
-			expect(t, laneOf(f, 1, pre).maybe, true, "still provisional")
+			expect(t, len(laneOf(f, 1, pre).maybe), 1, "still provisional")
 			f.processed(1, live, f.now(), id)
-			expect(t, s.replay.cur.seen, true, "the request's own producer's does")
-			expect(t, laneOf(f, 1, pre).maybe, false, "and drops what was kept")
+			expect(t, s.replay.pending[id].seen, true, "the request's own producer's does")
+			expect(t, len(laneOf(f, 1, pre).maybe), 0, "and drops what was kept")
 		})
 	}
 }
@@ -261,4 +265,75 @@ func TestReplay_RetainedLateStartTakesAnUpProducerDown(t *testing.T) {
 	f.advance(2 * time.Second) // the offset has lapsed: neither late nor held by the measurement
 	expect(t, f.m.byID[pre].delayed, false, "not late by the current measurement")
 	expectDown(t, f, pre, true, "down for the processing delay: the start is not recovered")
+}
+
+// A request that delivers nothing does not stretch a replay that overlapped it: what the
+// session takes late after the real replay ended, generated after that end, is late
+// evidence once the request that delivered nothing has ended too.
+func TestReplay_RequestWithoutAReplayDoesNotStretchAnOverlappingReplay(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	unseen := f.recoverEvent(live) // nothing of it is ever taken
+	replayed := f.recoverEvent(pre)
+	f.acceptEvent(replayed)
+	f.processed(1, pre, f.now(), replayed) // a message of its replay
+	f.advance(time.Second)
+	f.snapshotComplete(1, pre, replayed) // the real replay ended
+	quietFor(f, 29*time.Second)          // the session takes nothing; the producers' alives go on
+	checkpoint := laneOf(f, 1, pre).checkpoint
+	f.live(1, pre, lateBy) // generated after the real replay ended, taken late
+	f.advance(time.Second)
+	f.refuseEvent(unseen)
+	f.sessionAlive(1, live) // the session takes something after the end
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet, true, "a late start")
+	expectTime(t, l.lateFrom, checkpoint, "before the late delivery")
+}
+
+// A request that ended with nothing of it handled is not decided until the session has
+// taken something after the end that says every delivery taken before it was handled: a
+// snapshot message taken before the end and reported after it still proves the replay. An
+// alive held behind a message that has not settled says nothing of that message.
+func TestReplay_RequestThatEndedIsDecidedOnceTheSessionSettledPastTheEnd(t *testing.T) {
+	for _, snapshot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("snapshot message %v", snapshot), func(t *testing.T) {
+			f, before, id := provisionalLane(t)
+			taken := f.stamp() // a message of the request, reported later
+			f.advance(time.Second)
+			f.refuseEvent(id)
+			f.m.sessionAlive(sid(1), f.gen(1), live, f.now(), f.now(), f.stamp(), true, true) // held
+			l := laneOf(f, 1, pre)
+			expect(t, l.lateSet, false, "not decided while a delivery taken before the end may be unreported")
+			if snapshot {
+				f.m.processed(sid(1), f.gen(1), live, taken.Wall(), taken.Wall(), taken, id)
+			}
+			f.sessionAlive(1, live)
+			expect(t, l.lateSet, !snapshot, "a late start unless the request had a replay")
+			expect(t, len(l.maybe), 0, "nothing kept provisionally")
+			if !snapshot {
+				expectTime(t, l.lateFrom, before, "its start")
+			}
+		})
+	}
+}
+
+// What a lane keeps provisionally waits on the requests pending when it was taken: a request
+// issued after a delivery and seen to be a replay does not drop it, and it becomes the late
+// start once the request it waits on ends with nothing of it taken.
+func TestReplay_ReplayOfALaterRequestDoesNotDropWhatWasTakenBeforeIt(t *testing.T) {
+	f, before, first := provisionalLane(t)
+	f.advance(time.Second)
+	second := f.recoverEvent(pre)
+	f.advance(time.Second)
+	f.live(1, pre, lateBy) // waits on both requests
+	l := laneOf(f, 1, pre)
+	expect(t, len(l.maybe), 2, "two provisional starts")
+	f.processed(1, pre, f.now(), second) // the second request is a replay
+	expect(t, len(l.maybe), 1, "what waited on it is dropped, the earlier one is kept")
+	f.advance(time.Second)
+	f.refuseEvent(first)
+	f.sessionAlive(1, live)
+	expect(t, l.lateSet, true, "the earlier delivery is late evidence")
+	expectTime(t, l.lateFrom, before, "its start")
 }

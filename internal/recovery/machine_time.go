@@ -243,7 +243,7 @@ func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Ti
 	if age <= m.settings.maxInactivity {
 		return
 	}
-	verdict := s.replay.judge(taken.mono, taken.mono-age)
+	verdict, waits := s.replay.judge(taken.mono, taken.mono-age)
 	if verdict == behind {
 		return
 	}
@@ -251,12 +251,7 @@ func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Ti
 	// session had finished then is where the queue may have lost messages from
 	from := l.checkpointAt(taken.mono)
 	if verdict == provisional {
-		if l.maybe {
-			l.maybeFrom = earlierOf(l.maybeFrom, from)
-			l.maybeAt = max(l.maybeAt, taken.mono)
-		} else {
-			l.maybe, l.maybeFrom, l.maybeAt = true, from, taken.mono
-		}
+		m.keepProvisionally(t, l, from, taken.mono, waits)
 		return
 	}
 	m.lateFound(t, l, from, taken.mono)
