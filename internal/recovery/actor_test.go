@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2094,4 +2095,117 @@ func TestActor_DiscardReportIsQueuedOnceForASessionAndRequestInFlight(t *testing
 	if got := queued(); got != 3 {
 		t.Fatalf("reports queued for the request asked for again under the same id = %d, want 3", got)
 	}
+}
+
+// ---- a tick after the facts already queued
+
+// pastTheDeadlineWithoutATick moves the feed's clock past the snapshot-complete timeout with
+// alives of both producers on the alive channel and in session 2's queue, but no tick: the
+// deadline is due at the next one.
+func pastTheDeadlineWithoutATick(f *feed) {
+	for range 32 {
+		f.clock.advance(10 * time.Second)
+		for _, p := range []int{pre, live} {
+			f.alive(p)
+			f.sessionAlive(2, p)
+		}
+	}
+}
+
+// tickWithQueued runs the actor's loop on the feed's machine with only the ticker to wake it,
+// the report that session 2 dropped requestID already queued, until a tick has been handled.
+// It returns the kinds of the facts handled, in order.
+func tickWithQueued(t *testing.T, f *feed, requestID int) []string {
+	t.Helper()
+	r := newActorRig(t)
+	r.a.machine = f.m
+	r.a.remember(requestID, live)
+	if err := r.a.onDiscarded(sid(2), live, requestID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.a.wake: // the nudge of the report: only the ticker wakes the loop now
+	default:
+	}
+	r.a.tickEvery = 5 * time.Millisecond
+	h := r.record()
+	r.run()
+	eventually(t, "a tick", func() bool { return slices.Contains(kinds(h.all()), "factTick") })
+	if !r.stop() {
+		t.Fatal("the actor did not stop")
+	}
+	return kinds(h.all())
+}
+
+// A report of dropped messages that is already queued when the deadline of its recovery is
+// due at a tick is handled before the tick: the recovery ends for the drop, so the producer is
+// not told up, no failure is counted and no failed recovery is published, and it is asked for
+// again from where it started.
+func TestActor_TickHandlesTheDropReportAlreadyQueuedBeforeTheRecoveryDeadline(t *testing.T) {
+	f, rq := olderGapClosedNewerSessionAwaited(t)
+	f.complete(f.lastSnapshot(pre), 2)
+	f.accept(rq)
+	pastTheDeadlineWithoutATick(f)
+	told, infos, failed := len(f.statusesOf(live)), len(f.out.infos), f.m.counters.failed
+	handled := tickWithQueued(t, f, rq.requestID)
+	if handled[0] != "factDiscarded" {
+		t.Fatalf("handled %v: the tick came before the report queued ahead of it", handled)
+	}
+	for _, c := range f.statusesOf(live)[told:] {
+		if !c.down {
+			t.Fatalf("the live producer was told up (%s)", c.cause)
+		}
+	}
+	expect(t, f.m.counters.failed, failed, "recoveries counted as failed")
+	for _, i := range f.out.infos[infos:] {
+		if i.producerID == live && !i.info.Successful() {
+			t.Fatalf("a failed recovery of the live producer was published (request %d)", i.info.RequestID())
+		}
+	}
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != rq.requestID, true, "the recovery asked for again")
+	expectTime(t, again.after, rq.after, "where it starts")
+}
+
+// The same for an event recovery whose only session left awaited dropped it: it ends as failed
+// for the drop, not as timed out.
+func TestActor_TickHandlesTheDropReportAlreadyQueuedBeforeTheEventRecoveryDeadline(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	id := f.recoverEvent(live)
+	f.acceptEvent(id)
+	f.close(1)
+	pastTheDeadlineWithoutATick(f)
+	handled := tickWithQueued(t, f, id)
+	if handled[0] != "factDiscarded" {
+		t.Fatalf("handled %v: the tick came before the report queued ahead of it", handled)
+	}
+	ends := f.endsOf(id)
+	if len(ends) == 0 {
+		t.Fatal("the event recovery did not end")
+	}
+	expect(t, ends[0].status, types.RecoveryStatusFailed, "how it ended")
+	expect(t, errors.Is(ends[0].err, errDiscarded), true, "it ended for the drop")
+}
+
+// The tick waits for the essential facts queued when it fired, and for no more: one posted
+// while those are handled is handled after the tick, so a stream of facts cannot hold it back.
+func TestActor_TickWaitsOnlyForTheFactsQueuedWhenItFired(t *testing.T) {
+	r := newActorRig(t)
+	r.a.postEssential(factChannelReopened{session: sid(1)})
+	posted := false
+	var order []string
+	r.a.setBeforeHandle(func(f fact) {
+		order = append(order, kinds([]fact{f})[0])
+		if !posted {
+			posted = true
+			r.a.postEssential(factChannelLost{session: sid(1)})
+		}
+	})
+	r.a.tickTurn()
+	expect(t, strings.Join(order, " "), "factChannelReopened factTick", "the facts handled in the tick's turn")
+	expect(t, r.a.essentialQueued(), 1, "facts left queued for the drain after the tick")
 }

@@ -530,10 +530,29 @@ func (a *recoveryActor) run() {
 			return
 		case <-a.wake:
 		case <-ticker.C:
-			a.handle(factTick{})
+			a.tickTurn()
 		}
 		a.drain()
 	}
+}
+
+// tickTurn is the actor's turn at a tick of its clock. The essential facts already queued
+// when the tick fired are handled first: they happened before it, and a deadline must not be
+// judged without them (a recovery timed out whose report of dropped messages was waiting,
+// say, would tell the producer up and count a failure). Only those: a fact posted while they
+// are handled waits for the drain after the tick, so a stream of them cannot hold the tick
+// back. The tick waits for at most the facts queued when it fired, which the drain after it
+// would have handled at once anyway.
+func (a *recoveryActor) tickTurn() {
+	a.drainEssentialUpTo(a.essentialQueued())
+	a.handle(factTick{})
+}
+
+// essentialQueued is how many essential facts are queued now.
+func (a *recoveryActor) essentialQueued() int {
+	a.essentialMu.Lock()
+	defer a.essentialMu.Unlock()
+	return len(a.essential)
 }
 
 // drain takes what is queued, the essential facts first, then the commands, then
@@ -603,7 +622,13 @@ func (a *recoveryActor) stopping() bool {
 // slowest session out and move a resume point forward, which the close cannot
 // take back.
 func (a *recoveryActor) drainEssential() {
-	for {
+	a.drainEssentialUpTo(-1)
+}
+
+// drainEssentialUpTo is drainEssential for at most limit facts, every one for a limit
+// below zero.
+func (a *recoveryActor) drainEssentialUpTo(limit int) {
+	for n := 0; limit < 0 || n < limit; n++ {
 		if a.beforeEssential != nil {
 			a.beforeEssential()
 		}
