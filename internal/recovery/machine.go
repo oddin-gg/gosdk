@@ -3492,10 +3492,16 @@ type measuredOffset struct {
 }
 
 // recentOffsets is list with the offset measured at at, and without those measured
-// more than offsetWindow before it or beyond maxRecentOffsets.
+// more than offsetWindow before it or beyond maxRecentOffsets. An alive is in it once: the
+// actor records the clock of every alive it joined (clockSeen) before it hands over those
+// the machine needs (alive), and one handed over is the same reading, not a second one.
 func recentOffsets(list []measuredOffset, offset clockOffset, at time.Duration) []measuredOffset {
 	list = slices.DeleteFunc(list, func(o measuredOffset) bool { return at-o.at > offsetWindow })
-	list = append(list, measuredOffset{at: at, offset: offset})
+	m := measuredOffset{at: at, offset: offset}
+	if slices.Contains(list, m) {
+		return list
+	}
+	list = append(list, m)
 	if len(list) > maxRecentOffsets {
 		list = slices.Delete(list, 0, len(list)-maxRecentOffsets)
 	}

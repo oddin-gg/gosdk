@@ -412,6 +412,31 @@ func TestActor_StepBackShownByAlivesJoinedInASlotTakesThePointsBackToTheAliveBef
 	}
 }
 
+// Each alive counts once among the offsets of the last minute, whether the actor hands it
+// over alone or joined with others: forty alives in forty seconds, the first of a producer's
+// clock ten seconds behind, keep that one among them, so the producer's now a point is
+// placed at stays ten seconds behind the SDK's clock.
+func TestActor_EachAliveCountsOnceAmongTheOffsetsOfTheLastMinute(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-10*time.Second), now, true)
+	r.a.drain()
+	for range 39 {
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+		r.a.drain()
+	}
+	tr := r.a.machine.byID[liveID]
+	if got := len(tr.recentOffsets); got != 40 {
+		t.Fatalf("offsets kept = %d, want one for each of the 40 alives", got)
+	}
+	now = r.stamp()
+	if got, want := tr.pointNow(now), now.Wall().Add(-10*time.Second); got.After(want) {
+		t.Fatalf("producer's now for the points %v, after %v", got, want)
+	}
+}
+
 // An alive is never dropped for want of room: the sample queue full changes
 // nothing for it.
 func TestActor_AliveIsNeverDroppedForWantOfRoom(t *testing.T) {
