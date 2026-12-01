@@ -1047,7 +1047,9 @@ func (w *world) handleSample(pf postedFact) {
 			m.sessionAlive(sid(s.n), pf.gen, it.producer, it.gen, m.markOf(it.producer, it.gen, pf.taken), pf.taken, true, pf.held)
 		})
 	case kindLive:
-		w.call(func() { m.processed(sid(s.n), pf.gen, it.producer, it.gen, m.markOf(it.producer, it.gen, pf.taken), pf.taken, 0) })
+		w.call(func() {
+			m.processed(sid(s.n), pf.gen, it.producer, it.gen, m.markOf(it.producer, it.gen, pf.taken), pf.taken, 0)
+		})
 	case kindReplay:
 		w.call(func() {
 			m.processed(sid(s.n), pf.gen, it.producer, it.gen, m.markOf(it.producer, it.gen, pf.taken), pf.taken, it.request)
