@@ -509,6 +509,10 @@ func validateConfig(cfg *Config) error {
 	if cfg.accessToken == "" {
 		return fmt.Errorf("%w: access token is required", ErrInvalidConfig)
 	}
+	if !isVisibleASCII(cfg.accessToken) {
+		// Fixed text: the token itself must never appear in an error.
+		return fmt.Errorf("%w: access token must consist of visible ASCII characters only (no spaces, control or non-ASCII characters)", ErrInvalidConfig)
+	}
 	if err := validateRegion(cfg.selectedRegion); err != nil {
 		return err
 	}
@@ -530,6 +534,19 @@ func validateConfig(cfg *Config) error {
 		return err
 	}
 	return validateConfigBounds(cfg)
+}
+
+// isVisibleASCII reports whether s is non-empty and made only of the visible
+// ASCII characters (0x21..0x7E). The token travels as an HTTP header value
+// (and as AMQP credentials); anything else cannot be sent. Surrounding
+// whitespace is refused rather than trimmed.
+func isVisibleASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // validateRegion structurally validates the WithRegion value BEFORE it is
