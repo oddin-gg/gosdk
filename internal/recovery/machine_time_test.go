@@ -1716,3 +1716,33 @@ func TestMachineTime_StepBackBetweenTwoAlivesTakesThePointsBackToTheAliveBefore(
 	after := f.lastSnapshot(pre).after
 	expect(t, after.After(sentAfterTheStep), false, "the recovery from "+fmtTime(after)+", after a message sent after the step "+fmtTime(sentAfterTheStep))
 }
+
+// The producer's clock steps back, its queue is lost before the alive that shows the step,
+// and the recovery goes out from the checkpoint the session had: the messages the producer
+// sent between the step and the loss, stamped before that checkpoint, went with the queue.
+// The alive that shows the step takes the gap back to the producer's clock at the alive
+// before it, and a recovery asked for before that does not cover what lies between: one more
+// is asked for, from there.
+func TestMachineTime_GapTakenBackWhileItsRecoveryIsInFlightIsAskedForAgain(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	before := f.now()
+	f.processed(1, pre, before, 0)
+	// the step, five seconds on; the queue is lost two seconds later, with what it sent
+	sentAfterTheStep := before.Add(5*time.Second - 30*time.Second)
+	f.clock.advance(7 * time.Second)
+	f.lost(1)
+	f.reopened(1)
+	f.m.maybeRequest(f.m.byID[pre], f.m.mono())
+	first := f.lastSnapshot(pre)
+	expect(t, first.after.After(sentAfterTheStep), true, "the first recovery starts after what the step sent (the machine cannot know yet)")
+	f.clock.advance(3 * time.Second)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	f.complete(first, 1)
+	again := f.lastSnapshot(pre)
+	if again.requestID == first.requestID {
+		t.Fatal("no recovery asked for after the one in flight completed")
+	}
+	expect(t, again.after.After(sentAfterTheStep), false, "the recovery asked for again from "+fmtTime(again.after)+", after "+fmtTime(sentAfterTheStep))
+}

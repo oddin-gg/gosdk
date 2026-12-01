@@ -1582,29 +1582,36 @@ const whyFirstFoundLate = "where the session was first found late"
 // taken before that clock was known or one the clock has fallen behind since, by a step
 // back: the producer then stamps what it sends before it, and a recovery from there, or
 // a resume point there, would skip it. Lowered, a point repeats what was had, never
-// skips what was not.
+// skips what was not. A gap whose start goes back takes a new number, so a recovery in
+// flight, asked for from where it started before, does not close it, and one more is
+// asked for from its new start.
 func (m *machine) holdPointsAt(t *track, point time.Time) {
 	lower := func(at *time.Time) {
 		if at.After(point) {
 			*at = point
 		}
 	}
+	// a gap whose start goes back takes a new number: a recovery asked for before did not
+	// ask for what lies between, and does not close it
+	lowerGap := func(g *gap) {
+		if g != nil && g.from.After(point) {
+			g.from = point
+			m.gapSeq++
+			g.seq = m.gapSeq
+		}
+	}
 	lower(&t.safePoint)
 	lower(&t.lastAliveMark)
-	if t.gap != nil {
-		lower(&t.gap.from)
-	}
-	if t.rewind != nil {
-		lower(&t.rewind.from)
-	}
+	lowerGap(t.gap)
+	lowerGap(t.rewind)
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
 			continue
 		}
 		lower(&l.checkpoint)
+		lowerGap(l.gap)
 		if l.gap != nil {
-			lower(&l.gap.from)
 			if l.gap.fromLate {
 				lower(&l.gap.lateFrom)
 			}
