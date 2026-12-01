@@ -1836,3 +1836,26 @@ func TestDelay_LateDeliveryHandledAfterSeveralCompletionsStartsBeforeThem(t *tes
 		})
 	}
 }
+
+// A late start kept provisionally (taken while a request that has delivered nothing yet is
+// awaited) within the margin of the window's edge stops the net as a confirmed one does,
+// though the checkpoint has moved well inside the window since.
+func TestNet_ProvisionalLateStartInsideTheMarginOfTheWindowEdgeIsNotReset(t *testing.T) {
+	f := upNetWithWindow(t, 60)
+	f.runFor(40 * time.Minute)
+	l := f.m.session(sid(1)).lane(pre)
+	pn := f.m.byID[pre].producerNow(f.clock.Now())
+	edge, _ := f.m.windowStart(f.m.byID[pre])
+	l.checkpoint = pn.Add(-55 * time.Minute)
+	f.recoverEvent(live) // awaited, nothing of it is taken
+	before := f.calls()
+	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
+	if !l.start().Before(edge.Add(resetWindowMargin)) || !l.checkpoint.After(edge.Add(resetWindowMargin+5*time.Minute)) {
+		t.Fatalf("the provisional start %v must lie inside the margin of the window's edge %v and the checkpoint %v well outside it",
+			l.start(), edge, l.checkpoint)
+	}
+	expect(t, f.calls(), before, "requests")
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.lagging(1), true, "the session lags")
+	expect(t, f.logCount(notResetOutsideWindow), 1, "warnings of the net not resetting it")
+}
