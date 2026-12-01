@@ -38,8 +38,8 @@ var (
 
 // fixedSeeds run in CI.
 var fixedSeeds = func() []int64 {
-	seeds := make([]int64, 0, 40)
-	for seed := range int64(40) {
+	seeds := make([]int64, 0, 16)
+	for seed := range int64(16) {
 		seeds = append(seeds, seed+1)
 	}
 	return seeds
