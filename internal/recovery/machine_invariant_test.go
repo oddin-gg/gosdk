@@ -486,6 +486,14 @@ func (w *world) call(fn func()) {
 		if point, ok := w.f.out.lastPoint(p); ok && !w.f.m.closing {
 			w.checkPoints(p, "the resume point", point)
 		}
+		if !w.f.m.byID[p].hasAlive {
+			continue
+		}
+		for _, s := range w.f.m.sessions {
+			if l := s.lane(p); l != nil {
+				w.checkPoints(p, "the checkpoint of session "+s.id.String(), l.checkpoint)
+			}
+		}
 	}
 	w.seeCompletions()
 	if d := w.f.m.counters.failed - before; d > (w.refusals-refusals)+(w.f.m.counters.timedOut-timedOut) {
@@ -771,14 +779,15 @@ func (w *world) aliveOf(p int, subscribed bool) {
 	w.f.m.alive(p, at, aliveMark(at, w.f.stamp()), w.f.stamp(), subscribed)
 }
 
-// checkPoints: no resume point published, and no recovery asked for, lies after the
-// producer's clock.
+// checkPoints: no resume point published, no recovery asked for and, once the machine knows
+// the producer's clock, no checkpoint lies after the producer's clock, nor after the SDK's
+// for a producer whose clock is ahead of it.
 func (w *world) checkPoints(p int, what string, point time.Time) {
 	if point.IsZero() {
 		return
 	}
-	if clock := w.producerClock(p); point.After(clock) {
-		w.fail("12 no point ahead", "%s of %d, %s, is after the producer's clock %s", what, p, fmtTime(point), fmtTime(clock))
+	if bound := earlierOf(w.producerClock(p), w.f.now()); point.After(bound) {
+		w.fail("12 no point ahead", "%s of %d, %s, is after the producer's clock or the SDK's, %s", what, p, fmtTime(point), fmtTime(bound))
 	}
 }
 
@@ -1034,11 +1043,15 @@ func (w *world) handleSample(pf postedFact) {
 	fresh := m.offsetFresh(tr, m.mono())
 	switch it.kind {
 	case kindAlive:
-		w.call(func() { m.sessionAlive(sid(s.n), pf.gen, it.producer, it.gen, it.gen, pf.taken, true, pf.held) })
+		w.call(func() {
+			m.sessionAlive(sid(s.n), pf.gen, it.producer, it.gen, m.markOf(it.producer, it.gen, pf.taken), pf.taken, true, pf.held)
+		})
 	case kindLive:
-		w.call(func() { m.processed(sid(s.n), pf.gen, it.producer, it.gen, it.gen, pf.taken, 0) })
+		w.call(func() { m.processed(sid(s.n), pf.gen, it.producer, it.gen, m.markOf(it.producer, it.gen, pf.taken), pf.taken, 0) })
 	case kindReplay:
-		w.call(func() { m.processed(sid(s.n), pf.gen, it.producer, it.gen, it.gen, pf.taken, it.request) })
+		w.call(func() {
+			m.processed(sid(s.n), pf.gen, it.producer, it.gen, m.markOf(it.producer, it.gen, pf.taken), pf.taken, it.request)
+		})
 	case kindMarker:
 		// another client's: only its take
 		w.call(func() { foreignMarker(m, sid(s.n), pf.taken) })
