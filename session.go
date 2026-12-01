@@ -319,10 +319,12 @@ func (o *oddsFeedSessionImpl) loop(loopCtx context.Context, ch <-chan feed.Queue
 	// msgCh is closed exactly once after the last send completes.
 	defer func() {
 		close(o.msgCh)
-		close(o.done)
 		// after everything the consumer handed over: a snapshot_complete taken
-		// above is posted before the session's end
+		// above is posted before the session's end; and before done, so a close
+		// that waited for the loop returns with the end told, once the consumer
+		// has exited too
 		o.gone.loopExited()
+		close(o.done)
 	}()
 	for {
 		// Non-blocking cancellation pre-check: the select below picks
@@ -937,6 +939,24 @@ func newSession(
 		sportIDPrefix,
 		amqpPrefetch,
 	)
+	return newSessionOver(consumer, producerManager, cacheManager, feedMessageFactory, recoverMessageProcessor,
+		exchangeName, sportIDPrefix, isReplay, logger, exceptionStrategy)
+}
+
+// newSessionOver is a session over the channel consumer, wired to the recovery as
+// newSession wires it.
+func newSessionOver(
+	consumer *feed.ChannelConsumer,
+	producerManager *producer.Manager,
+	cacheManager cacheNotifier,
+	feedMessageFactory *factory.FeedMessageFactory,
+	recoverMessageProcessor recoveryMessageProcessor,
+	exchangeName string,
+	sportIDPrefix string,
+	isReplay bool,
+	logger *log.Logger,
+	exceptionStrategy ExceptionStrategy,
+) sdkOddsFeedSession {
 	sessionID := uuid.New()
 	var gone *sessionGone
 	if !isReplay {
