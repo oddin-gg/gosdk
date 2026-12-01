@@ -314,7 +314,7 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) {
 		return
 	}
 	if !t.everRecovered {
-		l.gap = m.openGap(nil, m.seed(t), false, causeSessionOpened)
+		l.gap = m.openGap(nil, m.seedAt(t, openedAt), false, causeSessionOpened)
 		l.checkpoint = l.gap.from
 		// a producer that is up with a recovery to make is down until it is made
 		m.markDown(t, causeSessionOpened)
@@ -2533,6 +2533,24 @@ func (m *machine) publishResumePoints() {
 // holds a point in the producer's future, however far ahead the client set it.
 func (m *machine) seed(t *track) time.Time {
 	return m.capped(t, m.clientStart(t))
+}
+
+// seedAt is the start a lane opened at the reading at takes of a producer that has not
+// recovered: the client's start capped at the producer's now then (pointNow), the reading
+// the session took before its queue was bound, however late the open is handled; with
+// none, and an initial snapshot interval, that interval counted back from the producer's
+// now then, not from the SDK's clock, which a producer behind by more than the interval
+// would leave in its future. The zero time, a full snapshot, stays as it is.
+func (m *machine) seedAt(t *track, at Stamp) time.Time {
+	from := m.clientStart(t)
+	switch {
+	case !from.IsZero():
+		return earlierOf(from, t.pointNow(at))
+	case m.settings.initialSnapshot > 0:
+		return t.pointNow(at).Add(-m.settings.initialSnapshot)
+	default:
+		return from
+	}
 }
 
 // clientStart is the start the client set: before the feed opened, or since while

@@ -285,6 +285,35 @@ func TestMachine_FirstAliveLowersALossStartAndALateStartAheadOfTheProducersNow(t
 	expectTime(t, l.lateFrom, now, "where the lane was late from")
 }
 
+// A session's open is handled after a backlog of the actor: it takes the client's start
+// capped at the producer's now when it was opened, before its queue was bound, not when
+// the open was handled, by when its queue may have held and lost deliveries.
+func TestMachine_SessionOpenedLaterTakesTheStartCappedAtWhenItWasOpened(t *testing.T) {
+	f := newFeed(t)
+	f.cat.from[pre] = f.now().Add(time.Hour)
+	f.startFeed()
+	f.clock.advance(time.Second)
+	f.alive(pre)
+	openedAt := f.stamp()
+	f.clock.advance(30 * time.Second)
+	f.openAt(1, all, openedAt)
+	cp, _ := f.checkpoint(1, pre)
+	expectTime(t, cp, openedAt.Wall(), "the checkpoint of the session, by when it was opened")
+}
+
+// A session opened once the producer's clock is known, with no start the client set and an
+// initial snapshot interval: its start counts the interval back from the producer's clock,
+// not the SDK's, which a producer behind by more than the interval would leave ahead of it.
+func TestMachine_SessionOpenedLaterCountsTheInitialIntervalBackFromTheProducersClock(t *testing.T) {
+	f := withSettings(t, func(s *recoverySettings) { s.initialSnapshot = 30 * time.Second })
+	f.startFeed()
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -time.Hour, true)
+	f.open(1, all)
+	cp, _ := f.checkpoint(1, pre)
+	expectTime(t, cp, f.now().Add(-time.Hour-30*time.Second), "the checkpoint of the session")
+}
+
 // RecoveryMachineTest: theWindowIsCountedBackByTheProducersClockWhicheverWayItIsOff
 func TestMachine_WindowIsCountedBackByTheProducersClockWhicheverWayItIsOff(t *testing.T) {
 	for _, offset := range []time.Duration{10 * time.Minute, -10 * time.Minute} {
