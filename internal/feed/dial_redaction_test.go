@@ -310,6 +310,154 @@ func TestSafeErrorKeepsNetworkClassification(t *testing.T) {
 	if errors.As(err, &op) {
 		t.Errorf("an OpError whose text carries the token was kept: %v", err)
 	}
+
+	// known types only, but the token is in the text of a cause
+	dns := &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: tok + "@mq.example.invalid"}}
+	c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, dns }
+	_, err = c.dial(t.Context())
+	assertNoToken(t, err, tok, tokenForms(tok), &logs)
+	var dnsErr *net.DNSError
+	if errors.As(err, &op) || errors.As(err, &dnsErr) {
+		t.Errorf("a network error whose cause names the token was kept: %v", err)
+	}
+}
+
+// benignCause has harmless text of its own but wraps another error.
+type benignCause struct{ err error }
+
+func (b benignCause) Error() string { return "connection refused" }
+func (b benignCause) Unwrap() error { return b.err }
+
+// benignCauses is the same with several wrapped errors.
+type benignCauses struct{ errs []error }
+
+func (b benignCauses) Error() string   { return "connection refused" }
+func (b benignCauses) Unwrap() []error { return b.errs }
+
+// hiddenURIAddr prints a plain address but holds the URI in a field.
+type hiddenURIAddr struct{ uri string }
+
+func (hiddenURIAddr) Network() string { return "tcp" }
+func (hiddenURIAddr) String() string  { return "127.0.0.1:5671" }
+
+// A network error whose own text is clean is kept only if nothing under it can
+// carry the URI: an OpError over a benign-looking error that wraps the
+// *url.Error is rebuilt, not kept.
+func TestNetworkErrorWithAHiddenCredentialCauseIsRebuilt(t *testing.T) {
+	const tok = `dummy"AAAA\BBBB@secret%part+x`
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5671}
+	cases := map[string]func(uri string) error{
+		"op over benign over url.Error": func(uri string) error {
+			return &net.OpError{Op: "dial", Net: "tcp", Addr: addr,
+				Err: benignCause{&url.Error{Op: "dial", URL: uri, Err: syscall.ECONNREFUSED}}}
+		},
+		"op over multi-error with url.Error": func(uri string) error {
+			return &net.OpError{Op: "dial", Net: "tcp", Addr: addr,
+				Err: benignCauses{[]error{syscall.ECONNREFUSED, &url.Error{Op: "dial", URL: uri, Err: io.EOF}}}}
+		},
+		"syscall error over benign over url.Error": func(uri string) error {
+			return &os.SyscallError{Syscall: "connect", Err: benignCause{&url.Error{Op: "dial", URL: uri, Err: io.EOF}}}
+		},
+		"op over an unknown cause": func(string) error {
+			return &net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: benignCause{}}
+		},
+		"op with an unknown address type": func(uri string) error {
+			return &net.OpError{Op: "dial", Net: "tcp", Addr: hiddenURIAddr{uri}, Err: syscall.ECONNREFUSED}
+		},
+	}
+	for name, build := range cases {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
+			c.dialAMQP = func(uri string, _ amqp.Config) (*amqp.Connection, error) { return nil, build(uri) }
+			_, err := c.dial(t.Context())
+			if err == nil {
+				t.Fatal("dial succeeded")
+			}
+			assertNoToken(t, err, tok, tokenForms(tok), &logs)
+			var op *net.OpError
+			var sc *os.SyscallError
+			if errors.As(err, &op) || errors.As(err, &sc) {
+				t.Errorf("a network error with an unknown cause was kept: %v", err)
+			}
+			if !strings.Contains(err.Error(), "connection refused") {
+				t.Errorf("the text is lost: %v", err)
+			}
+		})
+	}
+}
+
+// openTestConn returns a client connection to a local listener.
+func openTestConn(t *testing.T) net.Conn {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// Errors the standard library returns on the dial and handshake path keep
+// their classification: a refused, cancelled or timed-out dial, a read that
+// timed out or hit a closed connection, a cancelled lookup.
+func TestRealDialErrorsKeepTheirClassification(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancel2 := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel2()
+
+	var d net.Dialer
+	cases := map[string]struct {
+		dial func() error
+		is   error
+	}{
+		"refused":   {func() error { _, e := d.DialContext(t.Context(), "tcp", closedAddr); return e }, syscall.ECONNREFUSED},
+		"cancelled": {func() error { _, e := d.DialContext(cancelled, "tcp", closedAddr); return e }, context.Canceled},
+		"timed out": {func() error { _, e := d.DialContext(expired, "tcp", closedAddr); return e }, context.DeadlineExceeded},
+		"read timed out": {func() error {
+			conn := openTestConn(t)
+			_ = conn.SetReadDeadline(time.Now().Add(-time.Second))
+			_, e := conn.Read(make([]byte, 1))
+			return e
+		}, os.ErrDeadlineExceeded},
+		"read on a closed connection": {func() error {
+			conn := openTestConn(t)
+			_ = conn.Close()
+			_, e := conn.Read(make([]byte, 1))
+			return e
+		}, net.ErrClosed},
+		"lookup cancelled": {func() error {
+			return &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "operation was canceled", Name: "mq.example.invalid", UnwrapErr: context.Canceled}}
+		}, context.Canceled},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := tc.dial()
+			if raw == nil {
+				t.Fatal("dial succeeded")
+			}
+			err := newSafeError(raw, "dummyAAAABBBB")
+			var op *net.OpError
+			if !errors.As(err, &op) {
+				t.Errorf("errors.As(*net.OpError) lost for %#v: %v", raw, err)
+			}
+			if !errors.Is(err, tc.is) {
+				t.Errorf("errors.Is(%v) lost for %#v: %v", tc.is, raw, err)
+			}
+		})
+	}
 }
 
 // A reason is one bounded line: it cannot forge a log line or smuggle control

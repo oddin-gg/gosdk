@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,7 +71,7 @@ func newSafeError(err error, token string) error {
 	}
 	var chain []error
 	for _, s := range keptSentinels {
-		if errors.Is(err, s) && !containsForm(s.Error(), token) {
+		if errors.Is(err, s) && cleanText(s.Error(), token) {
 			chain = append(chain, s)
 		}
 	}
@@ -115,8 +116,8 @@ func newSafeError(err error, token string) error {
 }
 
 // networkErrors returns the *net.OpError, *os.SyscallError and syscall.Errno
-// values found in err's graph whose text does not carry the token. It does not
-// descend into a kept error (its own chain is its own).
+// values found in err's graph that are safe to keep: nothing in their own graph
+// can carry the URI or the token. It does not descend into a kept error.
 func networkErrors(err error, token string) []error {
 	var out []error
 	var walk func(e error)
@@ -126,35 +127,96 @@ func networkErrors(err error, token string) []error {
 		}
 		switch e.(type) { //nolint:errorlint // walking the graph node by node; errors.As would skip the nodes under a kept one
 		case *net.OpError, *os.SyscallError, syscall.Errno:
-			if _, ok := redactText(e.Error(), token); ok && !containsForm(e.Error(), token) {
+			if safeNetworkGraph(e, token) {
 				out = append(out, e)
 				return
 			}
 		}
-		switch u := e.(type) { //nolint:errorlint // walking the graph node by node
-		case interface{ Unwrap() error }:
-			walk(u.Unwrap())
-		case interface{ Unwrap() []error }:
-			for _, c := range u.Unwrap() {
-				walk(c)
-			}
+		for _, c := range unwrapAll(e) {
+			walk(c)
 		}
 	}
 	walk(err)
 	return out
 }
 
-// containsForm reports whether s contains the token in any encoding.
-func containsForm(s, token string) bool {
-	if token == "" {
+// safeNetworkGraph reports whether every error in e's graph is a known network
+// error (see knownNetworkError) whose text is free of the token. A cause of
+// any other type, even with harmless text of its own, could wrap or hold the
+// URI (a *url.Error does), so it makes the whole graph unsafe to keep.
+func safeNetworkGraph(e error, token string) bool {
+	if e == nil {
+		return true
+	}
+	if !knownNetworkError(e) {
 		return false
 	}
-	for _, f := range tokenEncodings(token) {
-		if strings.Contains(s, f) {
-			return true
+	if !cleanText(e.Error(), token) {
+		return false
+	}
+	for _, c := range unwrapAll(e) {
+		if !safeNetworkGraph(c, token) {
+			return false
 		}
 	}
+	return true
+}
+
+// knownNetworkError reports whether e is one of the errors the standard
+// library's dial path returns, each holding nothing but its text and the
+// causes it unwraps to.
+func knownNetworkError(e error) bool {
+	switch v := e.(type) { //nolint:errorlint // classifying one node; its causes are checked by the caller
+	case *net.OpError:
+		return knownAddr(v.Source) && knownAddr(v.Addr)
+	case *os.SyscallError, syscall.Errno, *net.DNSError, *net.AddrError:
+		return true
+	}
+	switch e {
+	case context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded, net.ErrClosed: //nolint:errorlint // identity of fixed values
+		return true
+	}
+	// net's own fixed-text values that wrap nothing (the cancelled and the
+	// timed-out dial come back as unexported types of package net).
+	if len(unwrapAll(e)) > 0 {
+		return false
+	}
+	t := reflect.TypeOf(e)
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.PkgPath() == "net"
+}
+
+// knownAddr reports whether a is an address type of package net: its text is
+// the address and nothing else.
+func knownAddr(a net.Addr) bool {
+	switch a.(type) {
+	case nil, *net.TCPAddr, *net.UDPAddr, *net.IPAddr, *net.UnixAddr:
+		return true
+	}
 	return false
+}
+
+// unwrapAll returns the errors e wraps, through Unwrap() error or
+// Unwrap() []error.
+func unwrapAll(e error) []error {
+	switch u := e.(type) { //nolint:errorlint // walking the graph node by node
+	case interface{ Unwrap() error }:
+		if c := u.Unwrap(); c != nil {
+			return []error{c}
+		}
+	case interface{ Unwrap() []error }:
+		return u.Unwrap()
+	}
+	return nil
+}
+
+// cleanText reports whether s holds neither a form of the token nor a long
+// piece of one: there is nothing to redact.
+func cleanText(s, token string) bool {
+	r, ok := redactText(s, token)
+	return ok && r == s
 }
 
 // safeReason is the broker's reason as BrokerError carries it: redacted,
