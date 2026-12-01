@@ -560,10 +560,14 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   snapshot_complete and its end play no part, so a request that delivered nothing
   excuses nothing, and a silence is genuine whether or not a request is awaited. An
   alive the subscription took while a message it handed to the client had not settled is
-  judged once that message is reported. Every possible start, genuine or not, and such an
-  alive not judged yet lower the resume point, and a lost queue, a reset or a closing
-  client starts its recovery, or its resume point, before them; the samples still queued
-  as the SDK closes are read for a late one that does. Lateness is judged by the message's own
+  judged once that message is reported, and keeps the producer down for the delay until
+  then. Every possible start, genuine or not, and such an alive not judged yet lower the
+  resume point, and a lost queue, a reset or a closing client starts its recovery, or its
+  resume point, before them; a lost queue also before what its deliveries not reported yet
+  could still prove; the samples still queued as the SDK closes, and one taken off the queue
+  just as it closes, are read for a late one that does. A genuine late start that the safety
+  net's gap took in, when the net asks before a reset, keeps the producer down, and stays a
+  delay gap of the subscription if the reset is not made. Lateness is judged by the message's own
   timestamp against the producer's clock, which the feed is trusted to set, as
   everywhere else here: a message stamped long before it is published looks late and
   costs one recovery of the producer when the subscription is next on time, at most

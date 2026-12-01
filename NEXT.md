@@ -1134,24 +1134,30 @@ is achieved structurally instead:
     `settled` is a take time before which the machine has handled every delivery the
     session took, moved by a message's report (the pump settles in take order) and by an
     alive that is not held. Until then `lane.start()` includes the checkpoint it was taken
-    at.
+    at, and it keeps the producer down for the processing delay (`lane.keepsLateStart`, read
+    by `anyLateStart`).
   - `lane.start()` is the earliest of the checkpoint, `lateFrom` (genuine or not) and the
     held alives not judged, so the gap of a lost or replaced queue (`loseLane` reads it
     before it clears the start), the net's preflight and window check, the
     earlier-than-checkpoint naming of a request, and the resume point all go back to it;
-    the resume point is published after every fact, and the samples still queued as the
-    actor closes are read for a late live delivery or alive (`sampleAtClose`, judged with
-    no replay excused) before the last publish, so a completion handled ahead of them
+    `loseLane` goes back further, to `checkpointAt(session.settled)`: a delivery of the lost
+    queue taken before a completion and not reported yet judges nothing once its queue is
+    gone. The resume point is published after every fact, and the samples still queued as
+    the actor closes, and one it took off the queue as the close was signalled
+    (`takenAtClose`), are read for a late live delivery or alive (`sampleAtClose`, judged
+    with no replay excused) before the last publish, so a completion handled ahead of them
     cannot carry the point past what they show. A completion
     moves the lane's checkpoint (`lane.jumps`): a delivery taken before one or several and
     handled after starts from the checkpoint the earliest of them moved; a jump is kept
-    until `session.settled` passes it, at most `maxJumps` (8) of them, the two oldest joined
+    until `session.settled` passes it and the lane has taken something after it (`lastAt`,
+    for the quiet lane's start), at most `maxJumps` (8) of them, the two oldest joined
     beyond (an earlier start, never a later one).
   - a lane that took nothing while alives flow, on a bound queue, for longer than the limit
     since its last delivery, a request awaited or not: a possible start at the checkpoint
     it had at that last take (`checkpointAt(lastAt)`), genuine when the silence less the
     replay time in it (`replayed.until`, which counts the replayed message the session is
-    on now) is still over the limit.
+    on now, up to a mark already heard of after it, as a closed span ends) is still over the
+    limit.
 
   It keeps the earliest start while the lane stays late (`lane.lateAt`, when it was last
   found late); no gap opens and nothing is asked. When the lane is judged on time again
@@ -1198,7 +1204,9 @@ is achieved structurally instead:
   not sent into the renewed backlog; a gap another reason joined stays, and so does one a
   recovery in flight covers. A late start folded into a gap the safety net opened for its
   reset (from the lane's start, so from the late start too) keeps that gap the net's, so
-  the net's own request does not cancel its reset. `lateAgain` records the start it
+  the net's own request does not cancel its reset; the gap, `fromLate`, keeps the producer
+  down meanwhile, and a reset not made (`dropPending`) leaves it a delay gap of the lane,
+  not deleted with the net's part. `lateAgain` records the start it
   uses as the lane's `lossFrom`, as a lost queue does, so a seed the client sets before
   the first recovery completed does not move it.
   The lateness of a delivery is the message's own timestamp against the producer's clock:
