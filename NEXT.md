@@ -1069,14 +1069,20 @@ Every point (a checkpoint, a message's or an alive's mark, the time a completed
 recovery moves a checkpoint to, a recovery's start, the resume point) is placed no
 later than `track.pointNow`: the earliest of the producer's clock as each alive of the
 last minute (`offsetWindow`) shows it, each with a clock ahead of the SDK's taken as the
-SDK's (`clockOffset.notAhead`). One alive stamped ahead moves no point forward, and a
+SDK's (`clockOffset.notAhead`); the alives the actor joins in one slot keep the clock
+each of them shows (`aliveSlot.clocks`, `machine.clockSeen`). One alive stamped ahead
+moves no point forward, and a
 producer's clock that runs ahead and then steps back leaves nothing uncovered; the cost
 is a recovery that repeats up to the lead of a producer whose clock really is ahead.
 Ages, lateness, the safety net and the order of messages against a request read
 `producerNow`, the last alive's offset, as before. A lane takes the client's start
-capped at `pointNow` (`seed`), and `request` lowers whatever a lane holds after it
-(`holdLanesAt`), so a start in the producer's future is never kept once its clock is
-known. An event recovery no session awaits and none saw ends failed with
+capped at `pointNow` (`seed`), and `request` lowers whatever a lane holds after it, and
+the start of the producer's own gap (`holdLanesAt`), so a start in the producer's future
+is never kept once its clock is known and a retry starts where the refused request did;
+a completion moves a checkpoint no further than `pointNow` as it completes. A session's
+end (`OnFeedSessionGone`) is told once both its channel consumer and its loop have
+exited (`sessionGone`): a graceful close stops the consumer first, and a
+snapshot_complete the loop still drains reaches the recovery before the end. An event recovery no session awaits and none saw ends failed with
 `errNotAwaited`, on the API's acceptance or when its last awaited session closes, never
 completed: nothing says its snapshot reached the client.
 
