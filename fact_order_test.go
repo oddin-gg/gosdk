@@ -66,7 +66,7 @@ func TestFactOrder_MessagesAreReportedInTakeOrderAndAlivesWhenTaken(t *testing.T
 			o.processFeedMessage(t.Context(), &types.FeedMessage{
 				BasicFeedMessage: types.BasicFeedMessage{Timestamp: types.MessageTimestamp{Created: at(n)}},
 				Message:          &feedXML.Alive{ProductID: 3, Subscribed: &subscribed},
-			}, types.AllMessageInterest, nil, false, nil, 1)
+			}, types.AllMessageInterest, nil, false, nil, 0, 1)
 			takenAlives = append(takenAlives, at(n))
 			// reported as it was taken, before the session takes anything else
 			if got := l.of("session-alive"); len(got) != len(takenAlives) || !got[len(got)-1].generatedAt.Equal(at(n)) {
@@ -82,7 +82,7 @@ func TestFactOrder_MessagesAreReportedInTakeOrderAndAlivesWhenTaken(t *testing.T
 		// an ack that runs on its own goroutine and takes its time
 		cost := time.Duration(rnd.Intn(200)) * time.Microsecond
 		o.processFeedMessage(t.Context(), oddsChangeFM(at(n), requestID), types.AllMessageInterest,
-			func() { time.Sleep(cost) }, false, nil, 1)
+			func() { time.Sleep(cost) }, false, nil, 0, 1)
 		takenMessages = append(takenMessages, at(n))
 	}
 	waitFor(t, func() bool { return len(l.of("processed")) == len(takenMessages) }, "every message reported")

@@ -2336,7 +2336,7 @@ func TestActor_RefusalThatOvertakesQueuedSamplesChangesNothingOfTheirOrder(t *te
 					}
 				}
 				r.drainAll()
-				r.a.tick()
+				r.a.tickTurn()
 			}
 			for _, p := range producers {
 				r.postAlive(p, true)
@@ -2464,7 +2464,7 @@ func TestActor_LateSampleQueuedAtTheCloseTakesTheResumePointBack(t *testing.T) {
 			}
 		}
 		r.drainAll()
-		r.a.tick()
+		r.a.tickTurn()
 	}
 	complete := func(tr *track, taken Stamp, sessions ...int) {
 		a := tr.active

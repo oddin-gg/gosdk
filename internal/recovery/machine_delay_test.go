@@ -1806,3 +1806,34 @@ func TestDelay_RecoveryOfADelayGapNamesWhereTheSessionWasFirstFoundLate(t *testi
 		})
 	}
 }
+
+// A lane on time again with a genuine late start, waiting for the interval, when the net
+// asks for its producer before a reset: the net's gap already starts at the late start, and
+// the late start folded into it at the request leaves it the net's, so the reset is made.
+func TestNet_LateStartFoldedIntoTheNetsGapLeavesTheResetToBeMade(t *testing.T) {
+	f := upNet(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	l := laneOf(f.feed, 1, pre)
+	tr := f.m.byID[pre]
+	// found late there before, genuine, on time since, and the last delay recovery went out
+	// less than the interval ago
+	l.lateSet, l.lateFrom, l.genuine, l.lateAt = true, l.checkpoint.Add(-time.Minute), true, f.m.mono()
+	tr.delayNotBefore = f.m.mono() + time.Hour
+	before := f.calls()
+	for second := 1; second <= 300 && f.calls() == before; second++ {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.aliveBoth()
+		}
+		at := f.now().Add(-oldAge)
+		f.m.processed(sid(1), f.gen(1), live, at, at, f.stamp(), 0) // stale
+		f.live(1, pre, time.Second)                                 // on time
+		f.m.tick()
+	}
+	expect(t, f.m.session(sid(1)).pending != nil, true, "a reset waiting for the API")
+	expect(t, l.gap != nil && l.gap.pendingReset, true, "the prematch lane's gap is the net's")
+	f.accept(f.lastSnapshot(pre))
+	f.accept(f.lastSnapshot(live))
+	expectSessions(t, f.resetSessions(), []int{1}, "resets")
+}

@@ -439,7 +439,15 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 	if l.gap != nil && l.gap.fromLate {
 		lateFrom = earlierOf(lateFrom, l.gap.lateFrom)
 	}
-	l.gap = m.openGap(l.gap, l.lateFrom, false, causeProcessingDelay)
+	// a gap the net opened for its reset starts at the lane's start already, the late start
+	// with it: joined, it stays the net's, with the net's cause, or the net's own request
+	// would cancel the reset
+	netsOwn := l.gap != nil && l.gap.pendingReset && !l.gap.from.After(l.lateFrom)
+	cause := causeProcessingDelay
+	if netsOwn {
+		cause = l.gap.cause
+	}
+	l.gap = m.openGap(l.gap, l.lateFrom, netsOwn, cause)
 	l.gap.fromLate, l.gap.lateFrom = true, lateFrom
 	l.gap.onlyLate = alone
 	// where the lateness may have dropped messages from, as for a lost queue: a seed the
