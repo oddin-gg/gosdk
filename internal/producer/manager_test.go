@@ -1232,3 +1232,50 @@ func TestManager_AvailableProducersCached(t *testing.T) {
 		}
 	}
 }
+
+// The enable epoch counts the changes of a producer's enabled state, read with the state in
+// one reading; a setter that changes nothing does not count, and a reopen keeps the count.
+func TestManager_EnableEpochCountsTheChangesOfTheEnabledState(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, producersBody)
+	}))
+	defer srv.Close()
+	mgr := NewManager(&minimalCfg{}, newAPIClient(t, srv), log.New(nil))
+	if err := mgr.Open(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantEnabled bool, wantEpoch uint64, what string) {
+		t.Helper()
+		enabled, epoch, err := mgr.ProducerEnableEpoch(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if enabled != wantEnabled || epoch != wantEpoch {
+			t.Fatalf("%s: enabled %v, epoch %d; want %v, %d", what, enabled, epoch, wantEnabled, wantEpoch)
+		}
+	}
+	check(true, 0, "as opened")
+	for _, step := range []struct {
+		enabled bool
+		epoch   uint64
+		what    string
+	}{
+		{true, 0, "enabled again while enabled"},
+		{false, 1, "disabled"},
+		{false, 1, "disabled again"},
+		{true, 2, "enabled"},
+	} {
+		if err := mgr.SetProducerState(t.Context(), 1, step.enabled); err != nil {
+			t.Fatal(err)
+		}
+		check(step.enabled, step.epoch, step.what)
+	}
+	if err := mgr.Open(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(true, 2, "after a reopen")
+	if _, _, err := mgr.ProducerEnableEpoch(t.Context(), 999); err == nil {
+		t.Fatal("no error for a producer the catalog does not have")
+	}
+}

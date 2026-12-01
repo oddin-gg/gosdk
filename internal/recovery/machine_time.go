@@ -52,8 +52,6 @@ func (m *machine) tick() {
 		if !m.catalog.enabled(t.id) {
 			// its messages reach no sample: what the net had of its stale window goes
 			m.clearStaleWindows(t)
-			// nor are its alives read: its subscription is not known until one is again
-			t.subscribed = false
 			if !t.disabledSeen {
 				t.disabledSeen = true
 				m.producerDisabled(t)

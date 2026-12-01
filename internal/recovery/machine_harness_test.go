@@ -56,6 +56,25 @@ type fakeCatalog struct {
 	// flipAfterRead toggles a producer after the next read of it, which still gets the
 	// old answer: armed by flipAfterNextRead.
 	flipAfterRead map[int]bool
+	// epochs are the producers' enable epochs; seen is the state each was last read
+	// in. A change made with setDisabled counts at once; one written to disabled counts
+	// when a read finds it, as a test that writes the map has the machine read it.
+	epochs map[int]uint64
+	seen   map[int]bool
+}
+
+// observe counts a change of the producer's state that a read finds.
+func (c *fakeCatalog) observe(id int) {
+	now := !c.disabled[id]
+	if was, ok := c.seen[id]; ok && was != now {
+		c.epochs[id]++
+	}
+	c.seen[id] = now
+}
+
+func (c *fakeCatalog) enableEpoch(id int) uint64 {
+	c.observe(id)
+	return c.epochs[id]
 }
 
 // flipAfterNextRead arms the toggle of the producer's enabled state after the next read
@@ -75,6 +94,8 @@ func newFakeCatalog(window int) *fakeCatalog {
 		},
 		disabled: map[int]bool{},
 		from:     map[int]time.Time{},
+		epochs:   map[int]uint64{},
+		seen:     map[int]bool{},
 	}
 }
 
@@ -90,6 +111,7 @@ func (c *fakeCatalog) producer(id int) (types.Producer, bool) {
 	return nil, false
 }
 func (c *fakeCatalog) enabled(id int) bool {
+	c.observe(id)
 	answer := !c.disabled[id]
 	if c.flipAfterRead[id] {
 		// a client toggles the producer right after the machine's first look at it
@@ -103,6 +125,22 @@ func (c *fakeCatalog) enabled(id int) bool {
 	return answer
 }
 func (c *fakeCatalog) recoveryFrom(id int) time.Time { return c.from[id] }
+
+// setDisabled is the client disabling or enabling the producer: a change counts in its
+// enable epoch at once, whether or not the machine reads the producer before the next one.
+func (c *fakeCatalog) setDisabled(id int, disabled bool) {
+	c.observe(id)
+	if disabled == c.disabled[id] {
+		return
+	}
+	if disabled {
+		c.disabled[id] = true
+	} else {
+		delete(c.disabled, id)
+	}
+	c.epochs[id]++
+	c.seen[id] = !disabled
+}
 
 // fakeOutbox captures what the machine does.
 type fakeOutbox struct {

@@ -774,13 +774,15 @@ func (m *machine) notSeen(s *session, mono time.Duration) {
 // published, the monotonic one measures the alive interval and orders it against
 // the recovery's acceptance.
 func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received Stamp, subscribed bool) {
+	m.aliveOfEpoch(producerID, generatedAt, markAt, received, subscribed, m.catalog.enableEpoch(producerID))
+}
+
+// aliveOfEpoch is alive for an alive received in the producer's enable epoch epoch:
+// what it says of the producer's subscription holds only while the epoch is the
+// producer's.
+func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, received Stamp, subscribed bool, epoch uint64) {
 	t := m.known(producerID)
-	if t == nil {
-		return
-	}
-	if !m.catalog.enabled(t.id) {
-		// not read: what it says of the producer's subscription is not known either
-		t.subscribed = false
+	if t == nil || !m.catalog.enabled(t.id) {
 		return
 	}
 	if !validStamp(generatedAt) {
@@ -810,7 +812,7 @@ func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received 
 		t.inactive = false
 		t.rearm()
 	}
-	t.subscribed = subscribed
+	t.subscribed, t.subscribedEpoch = subscribed, epoch
 	if subscribed {
 		t.safePoint = laterOf(t.safePoint, markAt)
 	} else {
@@ -2575,24 +2577,35 @@ func (m *machine) underwayFor(t *track) bool {
 // Enabling is no event of the machine's, so the tick, which walks the enabled
 // producers, is where it is seen.
 //
-// Not before an alive read since the producer was last disabled says it is
+// Not before an alive received since the producer was last disabled says it is
 // subscribed: nothing missing says nothing of whether it sends, and the alives of a
-// disabled producer are not read. A recovery that completes is what brings it up
+// disabled producer are dropped before they reach the machine. An alive counts only
+// in the enable epoch it was received in, so no disabling, whoever saw it or not,
+// lets one from before it count. A recovery that completes is what brings it up
 // otherwise, whatever the alive that asked for it said.
 func (m *machine) upIfNothingMissing(t *track) {
 	if t.down &&
 		m.connected &&
 		!m.closing &&
 		t.everRecovered &&
-		t.subscribed &&
 		t.active == nil &&
 		t.cause != causeProcessingDelay &&
-		!m.hasDownGaps(t) {
+		!m.hasDownGaps(t) &&
+		m.subscribedNow(t) {
 		// nothing is missing: what failed before does not count against what comes next
 		t.rearm()
 		m.bringUp(t, causeRecoveryCompleted)
 	}
 }
+
+// subscribedNow reports whether the last alive read of the producer says it is
+// subscribed and was received in the producer's enable epoch as it is now.
+func (m *machine) subscribedNow(t *track) bool {
+	return t.subscribed && t.subscribedEpoch != unknownEpoch && t.subscribedEpoch == m.catalog.enableEpoch(t.id)
+}
+
+// unknownEpoch is an enable epoch that could not be read: it is no producer's.
+const unknownEpoch = ^uint64(0)
 
 // bringUp says nothing is missing any more: the producer is up, unless a session
 // processes it late, which keeps it down for that until the session catches up.
@@ -2850,10 +2863,10 @@ type track struct {
 	// safePoint is the last subscribed alive's mark: the producer has sent
 	// everything before it.
 	safePoint time.Time
-	// subscribed says the last alive read said the producer is subscribed, and the
-	// machine has not seen the producer disabled since: the tick may bring it up with
-	// nothing missing.
-	subscribed bool
+	// subscribed says the last alive read said the producer is subscribed;
+	// subscribedEpoch is the producer's enable epoch when that alive was received.
+	subscribed      bool
+	subscribedEpoch uint64
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset
 	// aliveInterval is how often the producer sends an alive, a moving average.

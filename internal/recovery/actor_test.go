@@ -156,10 +156,11 @@ func (r *actorRig) startWith(interest types.MessageInterest, sessions ...int) {
 	r.a.handle(factStart{})
 }
 
-// postAlive posts an alive of the producer generated now.
+// postAlive posts an alive of the producer generated now, in the enable epoch the
+// producers have until a test changes their state: 0.
 func (r *actorRig) postAlive(producerID int, subscribed bool) {
 	now := r.stamp()
-	r.a.onAlive(producerID, now.Wall(), now, subscribed)
+	r.a.onAlive(producerID, now.Wall(), now, subscribed, 0)
 }
 
 func kinds(facts []fact) []string {
@@ -552,7 +553,7 @@ func TestActor_AliveIsHandledWithTheStampItWasReceivedWith(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	received := r.stamp()
-	r.a.onAlive(liveID, received.Wall(), received, true)
+	r.a.onAlive(liveID, received.Wall(), received, true, 0)
 	r.clock.advance(time.Hour)
 	r.a.drain()
 	if got := r.a.machine.byID[liveID].lastAliveAt; got != received.Mono() {
@@ -582,7 +583,7 @@ func TestActor_AliveFromTheFutureMovesTheSafePointToTheSDKsNow(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	now := r.stamp()
-	r.a.onAlive(liveID, now.Wall().Add(time.Hour), now, true)
+	r.a.onAlive(liveID, now.Wall().Add(time.Hour), now, true, 0)
 	r.a.drain()
 	if got := r.a.machine.byID[liveID].safePoint; !got.Equal(now.Wall()) {
 		t.Fatalf("safe point %v, want the SDK's now %v", got, now.Wall())
@@ -1659,7 +1660,7 @@ func TestActor_AlivesKeepTheirOrderAgainstEssentialFactsAndPerProducer(t *testin
 			continue
 		}
 		at := base.Add(time.Duration(i) * time.Millisecond)
-		r.a.onAlive(producers[rng.Intn(3)], at, Stamp{wall: at, mono: time.Duration(i) * time.Millisecond}, rng.Intn(5) != 0)
+		r.a.onAlive(producers[rng.Intn(3)], at, Stamp{wall: at, mono: time.Duration(i) * time.Millisecond}, rng.Intn(5) != 0, 0)
 		postedAfter[i] = lastEssential
 	}
 	handledEssential := map[uint64]bool{}
@@ -1827,7 +1828,7 @@ func TestActor_EarliestOfTheStartsAndAlivesLeftUnhandledTakesThePointBack(t *tes
 	// an alive left unhandled: the point goes back to its mark
 	point, base = run(func(r *actorRig, base time.Time) {
 		at := base.Add(-5 * time.Minute)
-		r.a.onAlive(liveID, at, Stamp{wall: at, mono: r.stamp().mono}, true)
+		r.a.onAlive(liveID, at, Stamp{wall: at, mono: r.stamp().mono}, true, 0)
 	})
 	if want := base.Add(-5 * time.Minute); !point.Equal(want) {
 		t.Fatalf("an alive left: the point = %v, want its mark, %v", point, want)
@@ -1897,7 +1898,7 @@ func TestActor_UnsubscribedAliveReceivedBeforeTheAnswerArrivedDoesNotGiveTheReco
 	receivedBefore := r.stamp()
 	r.clock.advance(time.Second)
 	r.a.postAnswer(id, nil) // arrives a second later, and is posted first
-	r.a.onAlive(liveID, receivedBefore.Wall(), receivedBefore, false)
+	r.a.onAlive(liveID, receivedBefore.Wall(), receivedBefore, false, 0)
 	r.a.drain()
 	if got := r.a.machine.counters.abandoned; got != 0 {
 		t.Fatalf("the recovery was given up by an alive received before the answer arrived (%d)", got)

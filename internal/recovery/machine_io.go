@@ -83,6 +83,9 @@ type producerCatalog interface {
 	producer(id int) (producer types.Producer, ok bool)
 	// enabled reports whether the producer is enabled.
 	enabled(id int) bool
+	// enableEpoch is the producer's enable epoch: how many times its enabled state
+	// has changed, unknownEpoch when that cannot be read.
+	enableEpoch(id int) uint64
 	// recoveryFrom is the recovery start the client set, the zero time for none.
 	recoveryFrom(id int) time.Time
 }

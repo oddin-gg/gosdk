@@ -47,6 +47,9 @@ type data struct {
 	resumePoint      time.Time
 	resumePublished  bool
 	lastRecoveryInfo types.RecoveryInfo
+	// enableEpoch counts the changes of enabled: what was read of the producer in one
+	// epoch says nothing of it in a later one.
+	enableEpoch uint64
 }
 
 // refreshCatalog updates the catalog fields from a fresh API payload

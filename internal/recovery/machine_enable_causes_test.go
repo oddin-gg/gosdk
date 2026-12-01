@@ -207,3 +207,62 @@ func TestUpAfterDisabled_SubscribedProducerIsUpAtTheTickAfterTheFirstAliveSinceT
 	f.advance(time.Second)
 	expectDown(t, f, live, false, "the live producer at the tick after its alive")
 }
+
+// The only thing that sees the producer disabled is its recovery completing (the completion
+// cannot bring a disabled producer up), and the client enables it again before the next tick:
+// the alive from before the disabling is not the first alive since, so no tick brings the
+// producer up before an alive is read; the tick after that alive does, once.
+func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaitsForAnAlive(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.m.channelLost(sid(1))
+	f.m.channelReopened(sid(1))
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.cat.setDisabled(live, true)
+	f.complete(r, 1)
+	f.cat.setDisabled(live, false)
+	told := len(f.statusesOf(live))
+	ups := func() int {
+		n := 0
+		for _, c := range f.statusesOf(live)[told:] {
+			if !c.down {
+				n++
+			}
+		}
+		return n
+	}
+	for tick := 1; tick <= 5; tick++ {
+		f.advance(time.Second)
+		if n := ups(); n != 0 {
+			t.Fatalf("told up at tick %d after the enabling, before an alive was read since", tick)
+		}
+	}
+	f.alive(live)
+	f.advance(time.Second)
+	expect(t, ups(), 1, "times told up after the first alive since the enabling")
+}
+
+// An alive received before the client disabled and enabled the producer again, and handled
+// after (the actor was behind), is of an earlier enable epoch: it does not let the tick bring
+// the producer up; an alive received since does.
+func TestUpAfterDisabled_AliveReceivedBeforeADisablingAndHandledAfterItDoesNotCount(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.m.channelLost(sid(1))
+	f.m.channelReopened(sid(1))
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.cat.setDisabled(live, true)
+	f.complete(r, 1)
+	f.cat.setDisabled(live, false)
+	received := f.cat.enableEpoch(live)
+	f.cat.setDisabled(live, true)
+	f.cat.setDisabled(live, false)
+	f.m.aliveOfEpoch(live, f.now(), f.now(), f.stamp(), true, received)
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer after an alive of an earlier epoch")
+	f.alive(live)
+	f.advance(time.Second)
+	expectDown(t, f, live, false, "the live producer after an alive of its epoch")
+}

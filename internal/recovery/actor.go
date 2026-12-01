@@ -380,8 +380,8 @@ func (a *recoveryActor) start() { a.postEssential(factStart{}) }
 // ever handled before such a fact posted before it. The alives of one producer keep
 // their order; the alives of different producers, which touch no common state, may
 // be handled in another order than they were posted.
-func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received Stamp, subscribed bool) {
-	alive := aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed}
+func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received Stamp, subscribed bool, epoch uint64) {
+	alive := aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed, epoch: epoch}
 	a.essentialMu.Lock()
 	if a.closed {
 		a.essentialMu.Unlock()
@@ -781,7 +781,7 @@ func (a *recoveryActor) handle(f fact) {
 // takeAlives hands the machine the alives of the fact.
 func (a *recoveryActor) takeAlives(f *factAlives) {
 	for _, alive := range f.slot.inOrder() {
-		a.machine.alive(f.producer, alive.generatedAt, aliveMark(alive.generatedAt, alive.received), alive.received, alive.subscribed)
+		a.machine.aliveOfEpoch(f.producer, alive.generatedAt, aliveMark(alive.generatedAt, alive.received), alive.received, alive.subscribed, alive.epoch)
 	}
 }
 

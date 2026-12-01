@@ -161,6 +161,8 @@ type aliveSeen struct {
 	generatedAt time.Time
 	received    Stamp
 	subscribed  bool
+	// epoch is the producer's enable epoch when the alive was received.
+	epoch uint64
 }
 
 // aliveSlot is the alives of a fact not taken yet: the alives of a producer come

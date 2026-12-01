@@ -1112,3 +1112,20 @@ func TestManager_RecoveryDroppedWhileTheProducerWasDisabledIsAskedForAgain(t *te
 	r.snapshotComplete(s1, liveID, again[1].requestID)
 	eventually(t, "the live producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
 }
+
+// An alive of the alive channel carries the producer's enable epoch as the manager reads it
+// when the alive is received: every change of the producer's enabled state counts.
+func TestManager_AliveCarriesTheEnableEpochItWasReceivedIn(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	for _, enabled := range []bool{false, true} {
+		if err := r.pm.SetProducerState(t.Context(), liveID, enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.alive(liveID)
+	r.sync()
+	if got := r.mgr.actor().machine.byID[liveID].subscribedEpoch; got != 2 {
+		t.Fatalf("the alive's enable epoch = %d, want 2 (disabled once, enabled once)", got)
+	}
+}
