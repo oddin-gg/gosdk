@@ -1311,25 +1311,28 @@ func (m *machine) maybeRequest(t *track, mono time.Duration) {
 }
 
 // delayHeld reports whether the only gaps the producer has are those that lateness alone
-// opened and the last recovery of such a gap was sent less than delayRecoveryEvery ago
-// (track.delayNotBefore): at most one recovery of what lateness may have dropped goes out
-// in that time, whatever became of the last, so a retry after a refusal waits for it. A
+// opened, and either the last recovery of such a gap was sent less than delayRecoveryEvery
+// ago (track.delayNotBefore) or the lane of one is quiet now: at most one recovery of what
+// lateness may have dropped goes out in that time, whatever became of the last, so a retry
+// after a refusal waits for it; and none goes into a lane that has taken nothing for longer
+// than the limit since the last look at the clock, which takes the gap back at the next. A
 // gap of any other cause is asked for as soon as the ordinary rules allow, and takes the
 // delay gap with it.
 func (m *machine) delayHeld(t *track, mono time.Duration) bool {
-	if mono >= t.delayNotBefore || t.gap != nil {
+	if t.gap != nil {
 		return false
 	}
-	held := false
+	delayOnly, quiet := false, false
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && l.gap != nil {
 			if !l.gap.onlyLate {
 				return false
 			}
-			held = true
+			delayOnly = true
+			quiet = quiet || m.quiet(t, l, mono)
 		}
 	}
-	return held
+	return delayOnly && (mono < t.delayNotBefore || quiet)
 }
 
 // canRequest reports whether a recovery may go out now: none in flight, a

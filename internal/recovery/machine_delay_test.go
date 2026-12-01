@@ -1837,3 +1837,28 @@ func TestNet_LateStartFoldedIntoTheNetsGapLeavesTheResetToBeMade(t *testing.T) {
 	f.accept(f.lastSnapshot(live))
 	expectSessions(t, f.resetSessions(), []int{1}, "resets")
 }
+
+// A delay gap that waits for the interval does not go out between two looks at the clock
+// once its lane has taken nothing for longer than the limit: the lane is late again, and
+// the next look takes the gap back into the start.
+func TestDelay_WaitingDelayGapIsNotAskedForOnceItsLaneTurnedQuietBetweenTwoTicks(t *testing.T) {
+	f, from := lateLane(t)
+	tr := f.m.byID[pre]
+	tr.retryAt = f.m.mono() + 10*time.Minute // the request waits for its backoff
+	f.advance(time.Second)
+	f.live(1, pre, time.Second) // on time
+	f.advance(10 * time.Millisecond)
+	l := laneOf(f, 1, pre)
+	expect(t, l.gap != nil && l.gap.onlyLate, true, "a delay gap waits")
+	tr.retryAt = 0 // nothing holds it back by time any more
+	before := len(f.snapshots(pre))
+	// the session takes nothing; just past the limit, before the tick, an alive asks
+	f.clock.advance(maxInactivityOf(f) - (f.m.mono() - l.lastAt) + time.Millisecond)
+	f.alive(pre)
+	expectCalls(t, f, pre, before, "no recovery into a lane that turned quiet")
+	f.m.tick()
+	expect(t, l.gap == nil && l.lateSet, true, "the tick takes the gap back into the start")
+	expectTime(t, l.lateFrom, from, "the earliest start")
+}
+
+func maxInactivityOf(f *feed) time.Duration { return f.m.settings.maxInactivity }

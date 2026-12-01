@@ -375,7 +375,7 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 			continue
 		}
 		fresh := m.offsetFresh(t, mono)
-		quiet := l.taken && mono-l.lastAt > limit && m.aliveRecent(t, mono)
+		quiet := m.quiet(t, l, mono)
 		l.late = (l.hasAge && l.age > limit && fresh) || quiet
 		if l.late {
 			m.seenLate(t, l, mono)
@@ -423,7 +423,7 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 // producer's clock offset fresh, and the lane not quiet.
 func (m *machine) onTimeAgain(t *track, l *lane, mono time.Duration) bool {
 	limit := m.settings.maxInactivity
-	quiet := l.taken && mono-l.lastAt > limit && m.aliveRecent(t, mono)
+	quiet := m.quiet(t, l, mono)
 	return l.lateSet && l.hasAge && l.age <= limit && !quiet && l.sampledAt >= l.lateAt &&
 		m.offsetFresh(t, mono) && !m.closing && !m.closed
 }
@@ -468,6 +468,12 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 // what its spell waited behind was replay traffic.
 func (m *machine) dropLateStart(l *lane) {
 	l.lateSet, l.lateFrom = false, time.Time{}
+}
+
+// quiet reports whether the lane has taken nothing of the producer for longer than the
+// limit while the producer's alives say it sends.
+func (m *machine) quiet(t *track, l *lane, mono time.Duration) bool {
+	return l.taken && mono-l.lastAt > m.settings.maxInactivity && m.aliveRecent(t, mono)
 }
 
 // anyLateStart reports whether a lane of the producer keeps where it was late from.
