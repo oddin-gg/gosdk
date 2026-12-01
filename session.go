@@ -503,6 +503,12 @@ func (o *oddsFeedSessionImpl) processMessage(ctx context.Context, env feed.Queue
 // It reports whether the delivery may be acked.
 func (o *oddsFeedSessionImpl) reportDiscard(ctx context.Context, producerID int, feedMessage *types.FeedMessage) bool {
 	if complete, ok := feedMessage.Message.(*feedXML.SnapshotComplete); ok {
+		// Every snapshot_complete of a disabled producer is forwarded, a repeat of a request
+		// id seen before included: the machine ignores one it has not in flight or has seen,
+		// but each forwarded marker takes a place in the recovery actor's queue. Anyone able to
+		// publish to the feed exchange could fill it with them, as it could with any other
+		// message. That is accepted: the feed is trusted, and the same is true of the markers
+		// of an enabled producer.
 		if err := o.recoveryMessageProcessor.OnRecoveryDiscarded(ctx, o.sessionID, producerID, complete.RequestID); err != nil {
 			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
 			return false
