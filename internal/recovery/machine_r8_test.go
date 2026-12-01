@@ -114,3 +114,32 @@ func TestDelay_HeldLateAliveKeepsTheProducerDown(t *testing.T) {
 	f.advance(10 * time.Millisecond)
 	expectDown(t, f, pre, true, "down for the late alive not judged")
 }
+
+// A channel loss handled before a late delivery of the lost queue, and after a completion
+// the session took after that delivery: the loss's gap starts at the checkpoint the
+// delivery was taken at, before the completion moved it, since the delivery, of a queue
+// that is gone when it is handled, can no longer say so.
+func TestDelay_LossHandledBeforeALateDeliveryOfItsQueueStartsBeforeTheCompletion(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	finished := laneOf(f, 1, pre).checkpoint
+	quietFor(f, 15*time.Second, 2) // session 1 takes nothing
+	f.lost(2)
+	f.reopened(2)
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	expect(t, r.after.After(finished), true, "a recovery from after session 1's checkpoint")
+	taken := f.stamp() // session 1 takes a late message, handled later
+	at := taken.Wall().Add(-lateBy)
+	f.clock.advance(10 * time.Millisecond)
+	f.complete(r, 1, 2) // and the marker after it, handled first
+	l := laneOf(f, 1, pre)
+	expect(t, l.checkpoint.After(finished), true, "the completion moved the checkpoint")
+	f.lost(1)
+	f.m.processed(sid(1), 1, pre, at, at, taken, 0) // of the lost queue
+	expect(t, l.gap != nil && !l.gap.from.After(finished), true, "the loss's gap starts before the completion")
+}

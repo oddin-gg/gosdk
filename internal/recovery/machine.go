@@ -581,7 +581,7 @@ func (m *machine) connectionDown() {
 		// is the last of them
 		s.deadGen = max(s.deadGen, s.gen)
 		for _, l := range s.lanes {
-			m.loseLane(l, causeConnectionLost, s.gen)
+			m.loseLane(s, l, causeConnectionLost, s.gen)
 		}
 	}
 	m.giveUpEvents(nil)
@@ -727,12 +727,14 @@ func (m *machine) pruneResets(s *session, mono time.Duration) {
 // began: a start the client sets later replaces the seed, never this. gen is the
 // generation of the queue that ended: what the lane took of a later one, handled before
 // the end was, is evidence of the queue that took its place, and stays.
-func (m *machine) loseLane(l *lane, cause statusCause, gen uint64) {
+func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	l.above = false
 	// the queue that held the backlog of a late lane is gone, and the gap starts
 	// where that backlog may have lost messages; what the new queue holds says
-	// nothing of the lane yet
-	start := l.start()
+	// nothing of the lane yet. A delivery of that queue taken after what the session has
+	// reported, before a completion handled since, is of a queue that is gone when it is
+	// handled and judges nothing: the gap starts at the checkpoint it was taken at.
+	start := earlierOf(l.start(), l.checkpointAt(s.settled))
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.lose(start)
 	if l.evGen > gen {
@@ -767,7 +769,7 @@ func (m *machine) queueLost(s *session, cause statusCause, mono time.Duration, g
 // gen is the generation of the queue that ended.
 func (m *machine) loseQueue(s *session, cause statusCause, gen uint64) {
 	for _, l := range s.lanes {
-		m.loseLane(l, cause, gen)
+		m.loseLane(s, l, cause, gen)
 		if cause == causeSafetyNetReset {
 			l.gap.afterReset = true
 		}
@@ -2723,7 +2725,7 @@ func (m *machine) reset(s *session, p *pendingReset) {
 		// so a recovery asked before the reset (one of a producer the net did not ask
 		// for, say) does not cover it and cannot bring the producer up while the
 		// queue is replaced
-		m.loseLane(l, causeSafetyNetReset, s.gen)
+		m.loseLane(s, l, causeSafetyNetReset, s.gen)
 		l.gap.afterReset = true
 	}
 	m.log.Warnf("The safety net resets session %s, %s behind producer %d", s.id, p.age, p.producerID)
@@ -2757,7 +2759,7 @@ func (m *machine) dropPending(s *session) {
 		if g.fromLate {
 			// a genuine late start the lane folded into the net's gap (lateAgain) is evidence
 			// of its own, which a reset not made does not take back: it stays a delay gap
-			l.gap = m.openGap(nil, g.lateFrom, false)
+			l.gap = m.openGap(nil, g.lateFrom, false, causeProcessingDelay)
 			l.gap.fromLate, l.gap.lateFrom, l.gap.onlyLate = true, g.lateFrom, true
 		}
 	}
