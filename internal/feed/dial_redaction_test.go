@@ -3,6 +3,7 @@ package feed
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -80,7 +81,7 @@ func TestDialErrorNeverCarriesTheToken(t *testing.T) {
 		for name, reason := range reasons {
 			t.Run(fmt.Sprintf("%.6s/%s", tok, name), func(t *testing.T) {
 				var logs bytes.Buffer
-				c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+				c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
 				c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) {
 					return nil, &amqp.Error{Code: amqp.AccessRefused, Reason: reason}
 				}
@@ -106,7 +107,7 @@ func TestDialErrorNeverCarriesTheToken(t *testing.T) {
 func TestSafeErrorCoversConnectionCloseNotifications(t *testing.T) {
 	const tok = `dummy"AAAA\BBBB@secret%part+x`
 	var logs bytes.Buffer
-	c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+	c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
 	err := c.safeError(&amqp.Error{Code: amqp.ConnectionForced, Reason: "closed for user " + strconv.Quote(tok), Server: true})
 	assertNoToken(t, err, tok, tokenForms(tok), &logs)
 	var be *sdkerr.BrokerError
@@ -117,7 +118,7 @@ func TestSafeErrorCoversConnectionCloseNotifications(t *testing.T) {
 
 // The sentinels callers branch on survive; a cancelled dial stays cancelled.
 func TestSafeErrorKeepsSentinels(t *testing.T) {
-	c := NewClient(dialTestConfig{token: "dummyAAAA"}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	c := NewClient(dialTestConfig{token: "dummyAAAA"}, dialTestProbe{}, newJSONLogger(io.Discard))
 	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, amqp.ErrClosed, ErrAlreadyClosed} {
 		if got := c.safeError(fmt.Errorf("wrapped: %w", sentinel)); !errors.Is(got, sentinel) {
 			t.Errorf("errors.Is(%v) lost: %v", sentinel, got)
@@ -141,7 +142,7 @@ func TestSafeErrorKeepsTheLibrarySentinels(t *testing.T) {
 		for name, in := range map[string]error{"bare": sentinel, "wrapped": fmt.Errorf("dial: %w", sentinel)} {
 			t.Run(sentinel.Reason+"/"+name, func(t *testing.T) {
 				var logs bytes.Buffer
-				c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewJSONHandler(&logs, nil))))
+				c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
 				c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, in }
 				_, err := c.dial(t.Context())
 				if !errors.Is(err, sentinel) {
@@ -187,16 +188,74 @@ func walkErrors(err error) []error {
 	return out
 }
 
+// newJSONLogger is the SDK logger the tests give a client: JSON records, so a
+// test can decode them and compare the values rather than escaped text.
+func newJSONLogger(w io.Writer) *log.Logger {
+	return log.New(slog.New(slog.NewJSONHandler(w, nil)))
+}
+
+// decodedLogValues decodes every JSON record in buf and returns every key and
+// string value in them, unescaped.
+func decodedLogValues(t *testing.T, buf []byte) []string {
+	t.Helper()
+	var out []string
+	var collect func(v any)
+	collect = func(v any) {
+		switch x := v.(type) {
+		case string:
+			out = append(out, x)
+		case map[string]any:
+			for k, e := range x {
+				out = append(out, k)
+				collect(e)
+			}
+		case []any:
+			for _, e := range x {
+				collect(e)
+			}
+		}
+	}
+	for line := range bytes.Lines(buf) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var rec any
+		if err := json.Unmarshal(line, &rec); err != nil {
+			t.Fatalf("a log line is not a JSON record: %v: %s", err, line)
+		}
+		collect(rec)
+	}
+	return out
+}
+
+// leakPieces is what may not appear in any output: every form of the token
+// and every 8-byte piece of each form.
+func leakPieces(forms []string) []string {
+	var out []string
+	for _, f := range forms {
+		out = append(out, f)
+		for i := 0; i+leakWindow <= len(f); i++ {
+			out = append(out, f[i:i+leakWindow])
+		}
+	}
+	return out
+}
+
+// assertNoToken checks err, its whole graph, its formatting and the decoded
+// records in logs (the client's JSON log output, plus a record of err).
 func assertNoToken(t *testing.T, err error, tok string, forms []string, logs *bytes.Buffer) {
 	t.Helper()
-	slog.New(slog.NewTextHandler(logs, nil)).Error("x", "err", err)
+	var text bytes.Buffer
+	slog.New(slog.NewTextHandler(&text, nil)).Error("x", "err", err)
 	slog.New(slog.NewJSONHandler(logs, nil)).Error("x", "err", err)
 	texts := []string{
 		err.Error(),
 		fmt.Sprintf("%v|%+v|%#v|%s|%q", err, err, err, err, err),
 		fmt.Sprintf("%v", fmt.Errorf("wrapped: %w", err)),
+		text.String(),
 		logs.String(),
 	}
+	texts = append(texts, decodedLogValues(t, logs.Bytes())...)
 	for _, e := range walkErrors(err) {
 		texts = append(texts, e.Error(), fmt.Sprintf("%#v %+v", e, e))
 		switch v := e.(type) { //nolint:errorlint // inspecting each node of the graph, not searching it
@@ -210,8 +269,9 @@ func assertNoToken(t *testing.T, err error, tok string, forms []string, logs *by
 			texts = append(texts, v.Reason)
 		}
 	}
+	pieces := leakPieces(append(slices.Clone(forms), tok))
 	for _, text := range texts {
-		for _, form := range append(forms, tok[:8]) {
+		for _, form := range pieces {
 			if strings.Contains(text, form) {
 				t.Errorf("output contains %q: %s", form, text)
 			}
@@ -231,7 +291,7 @@ func TestSafeErrorKeepsNetworkClassification(t *testing.T) {
 	refused := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5671},
 		Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
 	var logs bytes.Buffer
-	c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+	c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
 	c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, refused }
 	_, err := c.dial(t.Context())
 	if !errors.Is(err, syscall.ECONNREFUSED) {
@@ -322,43 +382,63 @@ func TestRedactionDoesNotFormTheTokenAgain(t *testing.T) {
 }
 
 // reconnectLoop, run for real: the Disconnected event and the log line carry
-// the redacted error.
+// the redacted error. The log is checked on its decoded records, so neither
+// the fixture's own quoting nor the handler's escaping can hide the token; one
+// fixture carries the token unquoted.
 func TestReconnectLoopReportsARedactedDisconnect(t *testing.T) {
 	const tok = `dummy"AAAA\BBBB@secret%part+x`
-	var logs bytes.Buffer
-	c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
-	hostile := &amqp.Error{Code: amqp.ConnectionForced, Server: true, Reason: "closed for user " + strconv.Quote(tok)}
-	c.notifyClose = func(_ *amqp.Connection, ch chan *amqp.Error) chan *amqp.Error {
-		ch <- hostile
-		return ch
+	reasons := map[string]string{
+		"raw":    "closed for user " + tok,
+		"quoted": "closed for user " + strconv.Quote(tok),
 	}
-	c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, errors.New("down") }
-	events := make(chan Event, 8)
-	c.SetEventEmitter(func(e Event) { events <- e })
+	for name, reason := range reasons {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
+			hostile := &amqp.Error{Code: amqp.ConnectionForced, Server: true, Reason: reason}
+			c.notifyClose = func(_ *amqp.Connection, ch chan *amqp.Error) chan *amqp.Error {
+				ch <- hostile
+				return ch
+			}
+			c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, errors.New("down") }
+			events := make(chan Event, 8)
+			c.SetEventEmitter(func(e Event) { events <- e })
 
-	ctx, cancel := context.WithCancel(t.Context())
-	c.wg.Add(1)
-	done := make(chan struct{})
-	go func() { c.reconnectLoop(ctx, &amqp.Connection{}); close(done) }()
-	var disconnected Event
-	select {
-	case e := <-events:
-		disconnected = e
-	case <-time.After(5 * time.Second):
-		t.Fatal("no event")
-	}
-	cancel()
-	<-done
-	if disconnected.Kind != EventDisconnected || disconnected.Err == nil {
-		t.Fatalf("first event = %+v, want Disconnected with an error", disconnected)
-	}
-	if !strings.Contains(logs.String(), "connection lost") {
-		t.Fatalf("the loss was not logged: %s", logs.String())
-	}
-	assertNoToken(t, disconnected.Err, tok, tokenForms(tok), &logs)
-	var be *sdkerr.BrokerError
-	if !errors.As(disconnected.Err, &be) || be.Code != amqp.ConnectionForced || !be.Server {
-		t.Errorf("the reply code is lost: %v", disconnected.Err)
+			ctx, cancel := context.WithCancel(t.Context())
+			c.wg.Add(1)
+			done := make(chan struct{})
+			go func() { c.reconnectLoop(ctx, &amqp.Connection{}); close(done) }()
+			var disconnected Event
+			select {
+			case e := <-events:
+				disconnected = e
+			case <-time.After(5 * time.Second):
+				t.Fatal("no event")
+			}
+			cancel()
+			<-done
+			if disconnected.Kind != EventDisconnected || disconnected.Err == nil {
+				t.Fatalf("first event = %+v, want Disconnected with an error", disconnected)
+			}
+			var lost map[string]any
+			for line := range bytes.Lines(logs.Bytes()) {
+				var rec map[string]any
+				if err := json.Unmarshal(line, &rec); err == nil && strings.Contains(fmt.Sprint(rec["msg"]), "connection lost") {
+					lost = rec
+				}
+			}
+			if lost == nil {
+				t.Fatalf("the loss was not logged: %s", logs.String())
+			}
+			if v, _ := lost["error"].(string); !strings.Contains(v, "closed for user") || !strings.Contains(v, "[REDACTED]") {
+				t.Errorf("the logged error is not the redacted reason: %q", v)
+			}
+			assertNoToken(t, disconnected.Err, tok, tokenForms(tok), &logs)
+			var be *sdkerr.BrokerError
+			if !errors.As(disconnected.Err, &be) || be.Code != amqp.ConnectionForced || !be.Server {
+				t.Errorf("the reply code is lost: %v", disconnected.Err)
+			}
+		})
 	}
 }
 
@@ -394,7 +474,7 @@ func TestCreateChannelErrorsAreRedacted(t *testing.T) {
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
 			var logs bytes.Buffer
-			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
 			c.conn.Store(&amqp.Connection{})
 			setup(c)
 			_, _, err := c.CreateChannel(t.Context(), []string{"k"}, "ex", 5)
@@ -415,7 +495,7 @@ func TestCreateChannelErrorsAreRedacted(t *testing.T) {
 func TestDialFailureCarryingTheURIIsRedacted(t *testing.T) {
 	for _, tok := range []string{`dummyAAAA/BBBBsecretpart+x`, `dummy"AAAA\BBBB@secret%part+x/y`} {
 		var logs bytes.Buffer
-		c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewTextHandler(&logs, nil))))
+		c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
 		c.dialAMQP = func(u string, _ amqp.Config) (*amqp.Connection, error) {
 			return nil, &url.Error{Op: "parse", URL: u, Err: errors.New("invalid port")}
 		}
