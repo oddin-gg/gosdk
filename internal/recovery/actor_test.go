@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2789,5 +2790,49 @@ func TestActorCatalog_EnableEpochThatCannotBeReadIsUnknown(t *testing.T) {
 	}
 	if got := r.a.catalog.enableEpoch(missing); got != unknownEpoch {
 		t.Fatalf("the enable epoch of a producer the manager cannot read = %d, want unknownEpoch", got)
+	}
+}
+
+// A snapshot request that the machine gives up (the channel was lost, the
+// recovery expired) while its REST call waits for a Retry-After is ended with
+// it: the waiting retry never goes out, so the API does not start a snapshot
+// that nothing tracks any more.
+func TestActor_ASnapshotRequestGivenUpDuringARetryAfterNeverSendsAgain(t *testing.T) {
+	r := newActorRig(t)
+	var served atomic.Int32
+	rateLimited := make(chan struct{}, 1)
+	serve := func(w http.ResponseWriter, req *http.Request) bool {
+		if !strings.Contains(req.URL.Path, "/recovery/initiate_request") {
+			return false
+		}
+		served.Add(1)
+		select {
+		case rateLimited <- struct{}{}:
+		default:
+		}
+		// the API's form: the Unix time, here two minutes ahead
+		w.Header().Set("Retry-After", strconv.FormatInt(time.Now().Unix()+120, 10))
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	r.hits.override.Store(&serve)
+
+	r.a.request(snapshotRequest{producerID: liveID, producer: "live", requestID: 77})
+	select {
+	case <-rateLimited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached the API")
+	}
+	r.a.requestEnded(77) // the machine gives the request up
+
+	done := make(chan struct{})
+	go func() { r.a.detached.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker kept waiting for the Retry-After after its request was given up")
+	}
+	if got := served.Load(); got != 1 {
+		t.Fatalf("%d POSTs reached the API, want the one that was rate limited", got)
 	}
 }

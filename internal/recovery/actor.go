@@ -126,6 +126,11 @@ type recoveryActor struct {
 	// ended. The actor's goroutine only.
 	snapshotCancels map[int]context.CancelFunc
 	eventCancels    map[int]context.CancelFunc
+	// snapshotByRequest holds the cancel of each snapshot request in flight, by
+	// request id, under issuedMu: the machine giving a request up (requestEnded)
+	// ends its REST call, which may be waiting to retry after a Retry-After and
+	// must not send again for a request nothing tracks.
+	snapshotByRequest map[int]*snapshotCall
 
 	statusMu sync.RWMutex
 	statuses map[int]*producerStatusImpl
@@ -266,8 +271,10 @@ func newRecoveryActor(
 		tickEvery:       tickPeriod,
 		snapshotCancels: make(map[int]context.CancelFunc),
 		eventCancels:    make(map[int]context.CancelFunc),
-		statuses:        make(map[int]*producerStatusImpl),
-		failures:        log.NewThrottle(time.Minute, nil),
+
+		snapshotByRequest: make(map[int]*snapshotCall),
+		statuses:          make(map[int]*producerStatusImpl),
+		failures:          log.NewThrottle(time.Minute, nil),
 	}
 	a.catalog = newActorCatalog(a, producers)
 	a.machine = newMachine(a.catalog, settingsOf(cfg, initialSnapshotTime), a, clock, logger, mgr.nextRequestID)
@@ -469,6 +476,15 @@ func (a *recoveryActor) remember(requestID, producerID int) {
 // bounded memory of ended ones, and the oldest of those is forgotten past
 // issuedKept. An id that was never remembered is ignored.
 func (a *recoveryActor) requestEnded(requestID int) {
+	a.issuedMu.Lock()
+	call := a.snapshotByRequest[requestID]
+	delete(a.snapshotByRequest, requestID)
+	a.issuedMu.Unlock()
+	if call != nil {
+		// a request given up does not go on: a retry waiting for the API's
+		// Retry-After ends, and never sends the old request
+		call.cancel()
+	}
 	a.issuedMu.Lock()
 	defer a.issuedMu.Unlock()
 	if _, ok := a.inFlight[requestID]; !ok {
@@ -1046,3 +1062,7 @@ func (a *recoveryActor) stopBounded(ctx context.Context) bool {
 		}
 	}
 }
+
+// snapshotCall is one snapshot request's REST call: a pointer, so that the
+// worker removes its own entry and never one of a later request with the id.
+type snapshotCall struct{ cancel context.CancelFunc }
