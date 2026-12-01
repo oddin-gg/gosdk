@@ -91,12 +91,16 @@ type recoveryActor struct {
 	// kept, so a snapshot_complete that comes hours after its request is not
 	// taken for a stray; the ids of the requests that ended are a bounded
 	// memory, endedOrder the oldest first, issuedKept of them at most.
-	issuedMu   sync.Mutex
-	issued     map[int]struct{}
-	inFlight   map[int]struct{}
-	endedOrder []int
-	issuedKept int
-	strayTold  atomic.Bool
+	issuedMu sync.Mutex
+	issued   map[int]struct{}
+	// inFlight is, by request id, the producer of each request in flight; discardQueued
+	// is, by request id, the sessions whose report of dropped messages is queued: one
+	// per session and request, cleared when the request ends.
+	inFlight      map[int]int
+	discardQueued map[int]map[uuid.UUID]struct{}
+	endedOrder    []int
+	issuedKept    int
+	strayTold     atomic.Bool
 
 	shutdown     chan struct{}
 	shutdownOnce sync.Once
@@ -247,7 +251,8 @@ func newRecoveryActor(
 		samples:         make(chan fact, sampleCapacity),
 		openAlives:      make(map[int]*factAlives),
 		issued:          make(map[int]struct{}),
-		inFlight:        make(map[int]struct{}),
+		inFlight:        make(map[int]int),
+		discardQueued:   make(map[int]map[uuid.UUID]struct{}),
 		issuedKept:      issuedKept,
 		shutdown:        make(chan struct{}),
 		done:            make(chan struct{}),
@@ -396,15 +401,16 @@ func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received 
 
 // onDiscarded posts that a session dropped, for a producer the client has disabled, a
 // message of a recovery or its snapshot_complete. A request that is not in flight, one
-// this feed never asked for or one that has ended, is of no concern: what it sent counts
-// for nothing any more, so the report is dropped here and never queued. The actor keeps
-// the ids in flight under its own lock, so the machine is not touched from this
-// goroutine. ErrManagerClosed says it was not taken in.
+// this feed never asked for or one that has ended, or one of another producer, is of no
+// concern: the report is dropped here and never queued, and so is a second one of the same
+// session for the same request. The actor keeps the requests in flight under its own lock,
+// so the machine is not touched from this goroutine. ErrManagerClosed says it was not
+// taken in.
 func (a *recoveryActor) onDiscarded(session uuid.UUID, producerID, requestID int) error {
 	if a.isClosed() {
 		return ErrManagerClosed
 	}
-	if !a.isInFlight(requestID) {
+	if !a.admitDiscard(session, producerID, requestID) {
 		return nil
 	}
 	if !a.postEssential(factDiscarded{session: session, producer: producerID, requestID: requestID}) {
@@ -439,11 +445,11 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 
 // remember notes a request id the actor asked for. It is kept until the request
 // ends, and then as long as it is among the last issuedKept that ended.
-func (a *recoveryActor) remember(requestID int) {
+func (a *recoveryActor) remember(requestID, producerID int) {
 	a.issuedMu.Lock()
 	defer a.issuedMu.Unlock()
 	a.issued[requestID] = struct{}{}
-	a.inFlight[requestID] = struct{}{}
+	a.inFlight[requestID] = producerID
 }
 
 // requestEnded says the request is no longer in flight: its id moves to the
@@ -456,6 +462,7 @@ func (a *recoveryActor) requestEnded(requestID int) {
 		return
 	}
 	delete(a.inFlight, requestID)
+	delete(a.discardQueued, requestID)
 	a.endedOrder = append(a.endedOrder, requestID)
 	for len(a.endedOrder) > a.issuedKept {
 		oldest := a.endedOrder[0]
@@ -468,12 +475,25 @@ func (a *recoveryActor) requestEnded(requestID int) {
 	}
 }
 
-// isInFlight reports whether the request is one the actor asked for that has not ended.
-func (a *recoveryActor) isInFlight(requestID int) bool {
+// admitDiscard reports whether a report that the session dropped messages of the request
+// for the producer is to be queued: the request must be in flight and of that producer, and
+// the session's report of it not queued already. What the report says is said once.
+func (a *recoveryActor) admitDiscard(session uuid.UUID, producerID, requestID int) bool {
 	a.issuedMu.Lock()
 	defer a.issuedMu.Unlock()
-	_, ok := a.inFlight[requestID]
-	return ok
+	if p, ok := a.inFlight[requestID]; !ok || p != producerID {
+		return false
+	}
+	told := a.discardQueued[requestID]
+	if _, dup := told[session]; dup {
+		return false
+	}
+	if told == nil {
+		told = make(map[uuid.UUID]struct{})
+		a.discardQueued[requestID] = told
+	}
+	told[session] = struct{}{}
+	return true
 }
 
 func (a *recoveryActor) wasIssued(requestID int) bool {

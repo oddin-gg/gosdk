@@ -451,11 +451,11 @@ func TestActor_AskedForRequestsAreRememberedUpToTheCap(t *testing.T) {
 	r := newActorRig(t)
 	r.a.issuedKept = 3
 	for id := 1; id <= 5; id++ {
-		r.a.remember(id)
+		r.a.remember(id, liveID)
 		r.a.requestEnded(id)
 	}
-	r.a.remember(6)     // still in flight
-	r.a.requestEnded(5) // twice changes nothing
+	r.a.remember(6, liveID) // still in flight
+	r.a.requestEnded(5)     // twice changes nothing
 	for id, want := range map[int]bool{1: false, 2: false, 3: true, 4: true, 5: true, 6: true, 7: false} {
 		if got := r.a.wasIssued(id); got != want {
 			t.Errorf("wasIssued(%d) = %v, want %v", id, got, want)
@@ -478,9 +478,9 @@ func TestActor_AskedForRequestsAreRememberedUpToTheCap(t *testing.T) {
 func TestActor_RequestInFlightIsRememberedWhileLaterOnesEnd(t *testing.T) {
 	r := newActorRig(t)
 	const inFlight = 1_000_000
-	r.a.remember(inFlight)
+	r.a.remember(inFlight, liveID)
 	for id := 1; id <= issuedKept+500; id++ {
-		r.a.remember(id)
+		r.a.remember(id, liveID)
 		r.a.eventEnded(eventOutcome{producerID: liveID, requestID: id, status: types.RecoveryStatusFailed})
 	}
 	if err := r.a.onSnapshotComplete(sid(1), liveID, inFlight); err != nil {
@@ -513,9 +513,9 @@ func TestActor_RequestInFlightIsRememberedWhileLaterOnesEnd(t *testing.T) {
 func TestActor_EveryEndOfARequestLeavesNoIdInFlight(t *testing.T) {
 	r := newActorRig(t)
 	r.a.requestEnded(1) // never asked for: ignored
-	r.a.remember(1)
+	r.a.remember(1, liveID)
 	r.a.requestEnded(1)
-	r.a.remember(2)
+	r.a.remember(2, liveID)
 	r.a.eventEnded(eventOutcome{producerID: liveID, requestID: 2, status: types.RecoveryStatusTimedOut})
 	r.a.issuedMu.Lock()
 	defer r.a.issuedMu.Unlock()
@@ -2007,7 +2007,7 @@ func TestActor_DiscardReportIsQueuedOnlyForARequestInFlight(t *testing.T) {
 		defer r.a.essentialMu.Unlock()
 		return len(r.a.essential)
 	}
-	r.a.remember(1)
+	r.a.remember(1, liveID)
 	if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -2025,5 +2025,51 @@ func TestActor_DiscardReportIsQueuedOnlyForARequestInFlight(t *testing.T) {
 	}
 	if got := queued(); got != 1 {
 		t.Fatalf("facts queued after reports of an ended and an unknown request = %d, want still 1", got)
+	}
+}
+
+// One report per session and request in flight is queued, whatever the session sends: a
+// session that cycles one request in flight through nine unknown ids, which pushes it out of
+// its own memory of what it reported, queues one report, not one per cycle. A report whose
+// producer is not the request's is not queued, and the memory of a request goes with it.
+func TestActor_DiscardReportIsQueuedOnceForASessionAndRequestInFlight(t *testing.T) {
+	r := newActorRig(t)
+	queued := func() int {
+		r.a.essentialMu.Lock()
+		defer r.a.essentialMu.Unlock()
+		return len(r.a.essential)
+	}
+	r.a.remember(1, liveID)
+	for i := range 10_000 {
+		id := 1
+		if i%10 != 0 {
+			id = 1000 + i%10 // nine unknown ids
+		}
+		if err := r.a.onDiscarded(sid(1), liveID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := queued(); got != 1 {
+		t.Fatalf("reports queued for one session and one request in flight = %d, want 1", got)
+	}
+	if err := r.a.onDiscarded(sid(2), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 2 {
+		t.Fatalf("reports queued with a second session = %d, want 2", got)
+	}
+	r.a.remember(2, liveID)
+	if err := r.a.onDiscarded(sid(1), preID, 2); err != nil { // another producer's
+		t.Fatal(err)
+	}
+	if got := queued(); got != 2 {
+		t.Fatalf("a report of another producer's request was queued (%d)", got)
+	}
+	r.a.requestEnded(1)
+	r.a.issuedMu.Lock()
+	left := len(r.a.discardQueued)
+	r.a.issuedMu.Unlock()
+	if left != 0 {
+		t.Fatalf("the memory of the reports of an ended request is kept (%d)", left)
 	}
 }

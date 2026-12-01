@@ -98,7 +98,7 @@ func answerOf(success bool, err error) error {
 // handles.
 
 func (a *recoveryActor) request(r snapshotRequest) {
-	a.remember(r.requestID)
+	a.remember(r.requestID, r.producerID)
 	if a.isClosed() {
 		return
 	}
@@ -119,7 +119,7 @@ func (a *recoveryActor) request(r snapshotRequest) {
 }
 
 func (a *recoveryActor) eventRequest(r eventRequest) {
-	a.remember(r.requestID)
+	a.remember(r.requestID, r.producerID)
 	if a.isClosed() {
 		return
 	}
