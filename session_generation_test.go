@@ -60,7 +60,7 @@ func TestSession_SnapshotCompleteCarriesTheStampItWasTakenAt(t *testing.T) {
 	clk := &stepClock{}
 	o := factSession(l, clk)
 	o.sessionID = uuid.New()
-	o.processFeedMessage(t.Context(), &types.FeedMessage{Message: &feedXML.SnapshotComplete{ProductID: 3, RequestID: 5}}, types.AllMessageInterest, nil, false, nil, 1)
+	o.processFeedMessage(t.Context(), &types.FeedMessage{Message: &feedXML.SnapshotComplete{ProductID: 3, RequestID: 5}}, types.AllMessageInterest, nil, false, nil, 0, 1)
 	got := l.of("snapshot-complete")
 	if len(got) != 1 {
 		t.Fatalf("snapshot-complete facts = %d, want 1", len(got))

@@ -358,9 +358,9 @@ func TestDelay_OnTimeAgainTakesAnUpProducerDown(t *testing.T) {
 	expect(t, tr.down, false, "up once it completes")
 }
 
-// A recovery that ends without completing may have replayed part of what it was asked
-// for: what was generated before it ended is queued behind that, as behind a completed
-// one, and sets no start either.
+// A recovery that ends without completing after part of its snapshot was delivered: what
+// was generated before it ended is queued behind that, as behind a completed one, and sets
+// no start either.
 func TestDelay_MessagesQueuedBehindARecoveryThatFailedSetNoStart(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
@@ -368,6 +368,7 @@ func TestDelay_MessagesQueuedBehindARecoveryThatFailedSetNoStart(t *testing.T) {
 	r := f.lastSnapshot(pre)
 	queued := f.now()
 	f.runWithAlives(time.Minute)
+	f.processed(1, pre, queued, r.requestID) // part of its snapshot was delivered
 	f.refuse(r)
 	for range 5 {
 		f.advance(time.Second)

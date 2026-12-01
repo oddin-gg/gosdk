@@ -230,24 +230,39 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 }
 
 // observeLate records a delivery that proves the lane late: older than the maximum
-// inactivity when the session took it, by the producer's clock, and counted by the
-// session's replay boundaries (replay.counts), whichever producer's replay they are. It runs before the delivery moves the lane's
-// checkpoint, and whatever newer sample has been judged, so that the start is what the
+// inactivity when the session took it, by the producer's clock, and not behind a replay
+// of the session's (replay.judge), whichever producer's it is; one taken while a request
+// awaits a replay nothing of which has been seen is kept provisionally. It runs before
+// the delivery moves the lane's checkpoint, and whatever newer sample has been judged, so that the start is what the
 // session had finished before it, and no on-time alive taken meanwhile hides it.
 func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp) {
 	if !m.offsetFresh(t, m.mono()) {
 		return
 	}
 	age := t.producerNow(taken).Sub(generatedAt)
-	if age > m.settings.maxInactivity && s.replay.counts(taken.mono, taken.mono-age) {
-		from := l.checkpoint
-		if l.jumpAt != 0 && taken.mono < l.jumpAt {
-			// a completion moved the checkpoint after this delivery was taken: what the
-			// session had finished then is where the queue may have lost messages from
-			from = earlierOf(from, l.jumpFrom)
-		}
-		m.lateFound(t, l, from, taken.mono)
+	if age <= m.settings.maxInactivity {
+		return
 	}
+	verdict := s.replay.judge(taken.mono, taken.mono-age)
+	if verdict == behind {
+		return
+	}
+	from := l.checkpoint
+	if l.jumpAt != 0 && taken.mono < l.jumpAt {
+		// a completion moved the checkpoint after this delivery was taken: what the
+		// session had finished then is where the queue may have lost messages from
+		from = earlierOf(from, l.jumpFrom)
+	}
+	if verdict == provisional {
+		if l.maybe {
+			l.maybeFrom = earlierOf(l.maybeFrom, from)
+			l.maybeAt = max(l.maybeAt, taken.mono)
+		} else {
+			l.maybe, l.maybeFrom, l.maybeAt = true, from, taken.mono
+		}
+		return
+	}
+	m.lateFound(t, l, from, taken.mono)
 }
 
 // lateFound says the lane is late where its queue may have lost messages to a queue
@@ -273,6 +288,11 @@ func (m *machine) lateFound(t *track, l *lane, from time.Time, at time.Duration)
 // a replay): a gap that only its lateness opened and nothing has asked for goes back into
 // the late start, as a request for it would reach the backlog the lane has just seen.
 func (m *machine) seenLate(t *track, l *lane, at time.Duration) {
+	if l.lateSet {
+		// a late start kept is released only by a sample taken after the lane was last
+		// found late, whether or not that finding may set a start
+		l.lateAt = max(l.lateAt, at)
+	}
 	if g := l.gap; g != nil && g.onlyLate && !(t.active != nil && g.seq <= t.active.covers) {
 		m.lateFound(t, l, g.from, at)
 	}
