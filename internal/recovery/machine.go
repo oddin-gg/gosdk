@@ -1316,27 +1316,30 @@ func (m *machine) maybeRequest(t *track, mono time.Duration) {
 
 // delayHeld reports whether the only gaps the producer has are those that lateness alone
 // opened, and either the last recovery of such a gap was sent less than delayRecoveryEvery
-// ago (track.delayNotBefore) or the lane of one is quiet now: at most one recovery of what
+// ago (track.delayNotBefore) or the lane of one is late now: at most one recovery of what
 // lateness may have dropped goes out in that time, whatever became of the last, so a retry
 // after a refusal waits for it; and none goes into a lane that has taken nothing for longer
-// than the limit since the last look at the clock, which takes the gap back at the next. A
+// than the limit since the last look at the clock, or keeps a late start beside the gap,
+// which the next look takes the gap back into. A
 // gap of any other cause is asked for as soon as the ordinary rules allow, and takes the
 // delay gap with it.
 func (m *machine) delayHeld(t *track, mono time.Duration) bool {
 	if t.gap != nil {
 		return false
 	}
-	delayOnly, quiet := false, false
+	delayOnly, late := false, false
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && l.gap != nil {
 			if !l.gap.onlyLate {
 				return false
 			}
 			delayOnly = true
-			quiet = quiet || m.quiet(t, l, mono)
+			// quiet now, or late again since the gap opened (a recovery that claimed it
+			// ended meanwhile): the next tick takes the gap back
+			late = late || m.quiet(t, l, mono) || l.lateSet || len(l.held) > 0
 		}
 	}
-	return delayOnly && (mono < t.delayNotBefore || quiet)
+	return delayOnly && (mono < t.delayNotBefore || late)
 }
 
 // canRequest reports whether a recovery may go out now: none in flight, a
@@ -2756,16 +2759,22 @@ func (m *machine) dropPending(s *session) {
 			continue
 		}
 		l.gap = nil
-		if g.fromLate {
-			// a genuine late start the lane folded into the net's gap (lateAgain) is evidence
-			// of its own, which a reset not made does not take back: it goes back into the
-			// lane's late start, the earliest kept, and is asked for as any once the lane is
-			// on time (the lane may be late again meanwhile, and a gap would go out into
-			// its backlog)
-			if t := m.byID[l.producer]; t != nil {
-				m.lateFound(t, l, g.lateFrom, l.lateAt, true)
-			}
+		t := m.byID[l.producer]
+		if !g.fromLate || t == nil {
+			continue
 		}
+		// a genuine late start the lane folded into the net's gap (lateAgain) is evidence of
+		// its own, which a reset not made does not take back. While the net's preflight that
+		// covers it is in flight (a marker of it cancelled the reset, say), it stays that
+		// recovery's gap, which its completion closes; else it goes back into the lane's late
+		// start, the earliest kept, asked for as any once the lane is on time (the lane may be
+		// late again meanwhile, and a gap would go out into its backlog)
+		if a := t.active; a != nil && g.seq <= a.covers {
+			g.pendingReset, g.onlyLate = false, true
+			l.gap = g
+			continue
+		}
+		m.lateFound(t, l, g.lateFrom, l.lateAt, true)
 	}
 }
 

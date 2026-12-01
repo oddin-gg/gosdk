@@ -57,7 +57,8 @@ func TestNet_ResetNotMadeLeavesTheGenuineLateStartItTookIn(t *testing.T) {
 				f.refuse(preflight)
 			}
 			expect(t, f.m.session(sid(1)).pending == nil, true, "no reset pending")
-			expect(t, l.lateSet && l.genuine && !l.lateFrom.After(from), true, "the genuine late start is the lane's again")
+			kept := (l.lateSet && l.genuine && !l.lateFrom.After(from)) || (l.gap != nil && l.gap.fromLate && !l.gap.from.After(from))
+			expect(t, kept, true, "the genuine late start is the lane's again, as its late start or its delay gap")
 			expectDown(t, f.feed, pre, true, "down")
 			if how != "refused" {
 				f.reopened(2)
@@ -182,4 +183,52 @@ func TestNet_ResetNotMadeWhileTheLaneIsLateAgainAsksNothing(t *testing.T) {
 	expectCalls(t, f.feed, pre, before, "nothing asked into the backlog")
 	expect(t, l.lateSet && l.genuine, true, "a genuine late start")
 	expect(t, !l.lateFrom.After(from), true, "from the start the net's gap took in")
+}
+
+// A preflight of the net that took in a genuine late start, whose marker the session takes
+// before the reset is made: the marker cancels the reset, the preflight completes, and it
+// covered the start. Nothing more is asked for it.
+func TestNet_PreflightCompletedAfterItsMarkerCancelledTheResetCoversTheLateStart(t *testing.T) {
+	f, from := netAbsorbsLateStart(t)
+	l := laneOf(f.feed, 1, pre)
+	preflight := f.lastSnapshot(pre)
+	expect(t, !preflight.after.After(from), true, "the preflight starts at the late start")
+	f.accept(preflight)
+	f.snapshotComplete(1, pre, preflight.requestID) // before the live producer's preflight is accepted
+	expect(t, f.m.session(sid(1)).pending == nil, true, "the reset is cancelled")
+	expect(t, f.m.byID[pre].active == nil, true, "the preflight completed")
+	expect(t, l.lateSet || l.gap != nil, false, "the late start is covered")
+	for range 120 {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.aliveBoth()
+		}
+		f.live(1, pre, time.Second)
+		f.live(1, live, time.Second)
+		f.m.tick()
+	}
+	for _, c := range f.snapshots(pre) {
+		if c.requestID > preflight.requestID {
+			t.Fatalf("recovery %d of the prematch producer from %s asked after the preflight covered the start", c.requestID, fmtTime(c.after))
+		}
+	}
+}
+
+// A delay gap that no recovery claims any more (the net's preflight that kept it was refused,
+// say) beside a late start the lane took since: no request before the next tick sends it
+// into the backlog, and the tick takes it back into the late start.
+func TestDelay_DelayGapBesideALateStartIsNotAskedForBetweenTicks(t *testing.T) {
+	f, from := lateLane(t) // a genuine late start, at from
+	l := laneOf(f, 1, pre)
+	tr := f.m.byID[pre]
+	earlier := from.Add(-time.Minute)
+	l.gap = f.m.openGap(nil, earlier, false) // the gap of an earlier spell, left unclaimed
+	l.gap.fromLate, l.gap.lateFrom, l.gap.onlyLate = true, earlier, true
+	tr.retryAt, tr.delayNotBefore = 0, 0 // nothing holds a request back by time
+	before := len(f.snapshots(pre))
+	f.alive(pre) // a request may go out now, before the next tick
+	expectCalls(t, f, pre, before, "nothing asked into the backlog")
+	f.m.tick()
+	expect(t, l.gap == nil && l.lateSet && l.genuine, true, "the tick takes the gap back into the late start")
+	expectTime(t, l.lateFrom, earlier, "the earliest start")
 }
