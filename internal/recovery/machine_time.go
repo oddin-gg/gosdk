@@ -347,7 +347,9 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 	}
 	t.delayed = delayed
 	switch {
-	case (delayed || held) && !t.down:
+	case (delayed || held || m.anyLateStart(t)) && !t.down:
+		// a late start kept needs on-time evidence and its own recovery whatever the
+		// current measurement says (the offset may have lapsed): the producer is down for it
 		m.markDown(t, causeProcessingDelay)
 	case !delayed && t.down && t.cause == causeProcessingDelay && !(opened || m.hasDownGaps(t) || m.anyLateStart(t)):
 		m.markUp(t, causeDelayStabilized)

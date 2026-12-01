@@ -892,7 +892,7 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 		l.evGen = max(l.evGen, gen)
 	}
 	if requestID != 0 {
-		m.seeReplay(s, requestID)
+		m.seeReplay(s, requestID, producerID)
 	}
 	if !validStamp(generatedAt) {
 		// not a time: as the sample it would read as an age from the epoch. A
@@ -1162,14 +1162,10 @@ func (m *machine) gapCause(t *track) statusCause {
 	return causeRecoveryDiscarded
 }
 
-// endReplay says the replay of the request ended for the session at mono; marker says its
-// snapshot_complete did, taken at mono, which is a message of the replay. An episode that
-// ends with none seen was no replay: what the session's lanes took in it provisionally is
-// late evidence after all.
-func (m *machine) endReplay(s *session, requestID int, mono time.Duration, marker bool) {
-	if marker {
-		m.seeReplay(s, requestID)
-	}
+// endReplay says the replay of the request ended for the session at mono. An episode that
+// ends with no message of it seen was no replay: what the session's lanes took in it
+// provisionally is late evidence after all.
+func (m *machine) endReplay(s *session, requestID int, mono time.Duration) {
 	if over, seen := s.replay.finish(requestID, mono); over && !seen {
 		for _, l := range s.lanes {
 			if t := m.byID[l.producer]; t != nil && l.maybe {
@@ -1180,10 +1176,11 @@ func (m *machine) endReplay(s *session, requestID int, mono time.Duration, marke
 	}
 }
 
-// seeReplay says the session took a message of the request: its replay is real, and what
-// was taken provisionally while it was on its way was queued behind it.
-func (m *machine) seeReplay(s *session, requestID int) {
-	if s.replay.see(requestID) {
+// seeReplay says the session took a message of the producer carrying the request id: its
+// replay is real, and what was taken provisionally while it was on its way was queued
+// behind it.
+func (m *machine) seeReplay(s *session, requestID, producerID int) {
+	if s.replay.see(requestID, producerID) {
 		for _, l := range s.lanes {
 			l.maybe = false
 		}
@@ -1207,7 +1204,8 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 		if a.awaited[id] {
 			a.seen[id] = true
 			if s != nil {
-				m.endReplay(s, requestID, taken.mono, true)
+				m.seeReplay(s, requestID, producerID)
+				m.endReplay(s, requestID, taken.mono)
 			}
 			if s != nil && s.pending != nil && s.pending.asked[producerID] == a {
 				// the session has what the recovery sent: a reset now would drop it; no
@@ -1235,7 +1233,8 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 			first := !e.seen[id]
 			e.seen[id] = true
 			if s != nil {
-				m.endReplay(s, requestID, taken.mono, true)
+				m.seeReplay(s, requestID, producerID)
+				m.endReplay(s, requestID, taken.mono)
 			}
 			// a snapshot_complete says the API took the request, whatever it answers later
 			e.accepted = true
@@ -1301,9 +1300,31 @@ func (m *machine) answeredAt(requestID int, err error, arrived time.Duration) {
 // maybeRequest asks for a recovery when the producer misses something and
 // nothing holds the request back.
 func (m *machine) maybeRequest(t *track, mono time.Duration) {
-	if m.hasGaps(t) && m.canRequest(t, mono) {
+	if m.hasGaps(t) && m.canRequest(t, mono) && !m.delayHeld(t, mono) {
 		m.request(t, mono)
 	}
+}
+
+// delayHeld reports whether the only gaps the producer has are those that lateness alone
+// opened and the last recovery of such a gap was sent less than delayRecoveryEvery ago
+// (track.delayNotBefore): at most one recovery of what lateness may have dropped goes out
+// in that time, whatever became of the last, so a retry after a refusal waits for it. A
+// gap of any other cause is asked for as soon as the ordinary rules allow, and takes the
+// delay gap with it.
+func (m *machine) delayHeld(t *track, mono time.Duration) bool {
+	if mono >= t.delayNotBefore || t.gap != nil {
+		return false
+	}
+	held := false
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.gap != nil {
+			if !l.gap.onlyLate {
+				return false
+			}
+			held = true
+		}
+	}
+	return held
 }
 
 // canRequest reports whether a recovery may go out now: none in flight, a
@@ -1362,7 +1383,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 	}
 	for id := range a.awaited {
 		if s := m.session(id); s != nil {
-			s.replay.start(requestID, mono)
+			s.replay.start(requestID, t.id, mono)
 		}
 	}
 	a.causes = append(a.causes, t.cause)
@@ -1398,7 +1419,7 @@ func (m *machine) earlierThanCheckpoints(t *track, a *active) map[uuid.UUID]stri
 		// the start is the oldest gap of the producer, whichever lane or alive opened it:
 		// this session's own late start is named only when it accounts for it
 		why := "an earlier gap of the producer"
-		if l.lateSet && !l.lateFrom.After(a.after) {
+		if (l.lateSet && !l.lateFrom.After(a.after)) || (l.maybe && !l.maybeFrom.After(a.after)) {
 			why = "where the session was first found late"
 		}
 		if t.rewind != nil && !t.rewind.from.After(a.after) {
@@ -1883,6 +1904,18 @@ const (
 	endedLost     = "lost with a queue or the connection"
 )
 
+// endReplays says the replay of a recovery that ended without completing has ended for the
+// sessions it was sent to: they have seen all of it that will come. A completed one has
+// ended for each as it saw its snapshot_complete. The same for an event recovery (endEvent).
+func (m *machine) endReplays(a *active) {
+	mono := m.mono()
+	for id := range a.awaited {
+		if s := m.session(id); s != nil {
+			m.endReplay(s, a.requestID, mono)
+		}
+	}
+}
+
 // ended says the recovery is no longer waited for, without completing: what it
 // sent may still be on its way, ahead of the snapshot of the next one asked for.
 // Whichever way a recovery ends, a reset that asked for it is cancelled: the
@@ -1891,18 +1924,6 @@ const (
 //
 // how is one of the fixed classifications below, never text that came from the API:
 // it is what the net's warning says.
-// endReplays says the replay of a recovery that ended without completing has ended for the
-// sessions it was sent to: they have seen all of it that will come. A completed one has
-// ended for each as it saw its snapshot_complete. The same for an event recovery (endEvent).
-func (m *machine) endReplays(a *active) {
-	mono := m.mono()
-	for id := range a.awaited {
-		if s := m.session(id); s != nil {
-			m.endReplay(s, a.requestID, mono, false)
-		}
-	}
-}
-
 func (m *machine) ended(t *track, a *active, mono time.Duration, how string, lost bool) {
 	t.active = nil
 	t.pausedUntil = mono
@@ -2048,7 +2069,7 @@ func (m *machine) issueEvent(t *track, requestID int, eventID types.URN, statefu
 	m.counters.eventRequested++
 	for id := range m.eventRecoveries[requestID].awaited {
 		if s := m.session(id); s != nil {
-			s.replay.start(requestID, now.mono)
+			s.replay.start(requestID, t.id, now.mono)
 		}
 	}
 	m.out.eventRequest(eventRequest{
@@ -2169,7 +2190,7 @@ func (m *machine) endEvent(e *eventActive, status types.RecoveryRequestStatus, e
 	mono := m.mono()
 	for id := range e.awaited {
 		if s := m.session(id); s != nil {
-			m.endReplay(s, e.requestID, mono, false)
+			m.endReplay(s, e.requestID, mono)
 		}
 	}
 	m.out.eventEnded(eventOutcome{
@@ -3215,12 +3236,18 @@ type session struct {
 
 // start is where a recovery of the lane's producer would have to start for the
 // lane to miss nothing: its checkpoint, or the earlier point where it was first
-// found late and has not been on time since.
+// found late and has not been on time since, or that a delivery kept provisionally
+// (maybe) would make it.
 func (l *lane) start() time.Time {
+	start := l.checkpoint
 	if l.lateSet {
-		return earlierOf(l.checkpoint, l.lateFrom)
+		start = earlierOf(start, l.lateFrom)
 	}
-	return l.checkpoint
+	if l.maybe {
+		// not decided yet whether it was behind a replay: as far back as it may be
+		start = earlierOf(start, l.maybeFrom)
+	}
+	return start
 }
 
 func (s *session) lane(producerID int) *lane {
@@ -3336,9 +3363,9 @@ type gap struct {
 // been seen by none, what is taken in it is neither evidence nor behind a replay yet: the
 // lane keeps it provisionally (lane.maybe) until the episode says which.
 type replay struct {
-	// open are the request ids whose replay has not ended for the session; cur is the
-	// episode they are in.
-	open map[int]struct{}
+	// open are the request ids whose replay has not ended for the session, with the
+	// producer each was asked of; cur is the episode they are in.
+	open map[int]int
 	cur  episode
 	// past are the episodes that ended after a message of them was taken, oldest first, at
 	// most replayEpisodes: an older one is forgotten, which can only make a delivery count
@@ -3357,21 +3384,23 @@ type episode struct {
 	seen        bool
 }
 
-// start says a recovery or event recovery the session awaits was asked for at mono.
-func (r *replay) start(requestID int, mono time.Duration) {
+// start says a recovery or event recovery of the producer, which the session awaits, was
+// asked for at mono.
+func (r *replay) start(requestID, producerID int, mono time.Duration) {
 	if len(r.open) == 0 {
 		r.cur = episode{issued: mono}
 	}
 	if r.open == nil {
-		r.open = make(map[int]struct{})
+		r.open = make(map[int]int)
 	}
-	r.open[requestID] = struct{}{}
+	r.open[requestID] = producerID
 }
 
-// see says a message of the request, or its marker, was taken; it reports whether the
-// request is open for the session.
-func (r *replay) see(requestID int) bool {
-	if _, ok := r.open[requestID]; !ok {
+// see says a message of the producer carrying the request id, or its marker, was taken;
+// it reports whether that is one of the session's open requests, asked of that producer:
+// a message of another producer with the same id is no sign of the replay.
+func (r *replay) see(requestID, producerID int) bool {
+	if p, ok := r.open[requestID]; !ok || p != producerID {
 		return false
 	}
 	r.cur.seen = true

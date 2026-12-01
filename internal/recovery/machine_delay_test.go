@@ -1667,6 +1667,7 @@ func TestDelay_FlappingConsumerGetsOneDelayRecoveryAMinute(t *testing.T) {
 	f, _ := lateLane(t)
 	tr := f.m.byID[pre]
 	started := f.m.mono()
+	var sentAt []time.Duration
 	for step := range 600 {
 		f.clock.advance(time.Second)
 		if step%10 == 9 {
@@ -1680,11 +1681,16 @@ func TestDelay_FlappingConsumerGetsOneDelayRecoveryAMinute(t *testing.T) {
 		}
 		f.m.tick()
 		if tr.active != nil {
+			sentAt = append(sentAt, tr.active.issuedMono)
 			f.complete(f.lastSnapshot(pre), 1)
 		}
 		if f.m.anyLateStart(tr) {
 			expect(t, tr.down, true, "down while a lane keeps a late start")
 		}
+	}
+	for i := 1; i < len(sentAt); i++ {
+		expect(t, sentAt[i]-sentAt[i-1] >= delayRecoveryEvery*f.m.settings.maxInactivity, true,
+			fmt.Sprintf("no two delay recoveries closer than the interval: %s apart", sentAt[i]-sentAt[i-1]))
 	}
 	n := len(f.snapshots(pre))
 	elapsed := f.m.mono() - started
@@ -1744,4 +1750,64 @@ func TestDelay_LateSampleHandledBeforeTheTickSendsNoRecovery(t *testing.T) {
 	expect(t, len(f.snapshots(pre)), before, "recoveries asked for")
 	expect(t, laneOf(f, 1, pre).lateSet, true, "the late start is kept")
 	expect(t, tr.down, true, "down")
+}
+
+// A delay recovery the API refuses is not asked for again before the interval is over: at
+// most one recovery of what lateness may have dropped goes out in it, whatever became of
+// the last. The refusal counts as any failed recovery, and the late start and the gap are
+// kept.
+func TestDelay_RefusedDelayRecoveryIsNotAskedForAgainBeforeTheInterval(t *testing.T) {
+	f, from := lateLane(t)
+	tr := f.m.byID[pre]
+	f.advance(time.Second)
+	f.live(1, pre, time.Second) // on time again: the delay recovery goes out
+	f.advance(10 * time.Millisecond)
+	r := f.lastSnapshot(pre)
+	expect(t, f.inFlight(pre), r.requestID, "the delay recovery is in flight")
+	sentAt := tr.active.issuedMono
+	expect(t, tr.delayNotBefore, sentAt+delayRecoveryEvery*f.m.settings.maxInactivity, "the next one not before")
+	f.refuse(r)
+	expect(t, tr.failures, 1, "counted as any failed recovery")
+	l := laneOf(f, 1, pre)
+	expect(t, l.gap != nil && l.gap.onlyLate, true, "the gap is kept")
+	expectTime(t, l.gap.from, from, "from where the lane was late")
+	before := len(f.snapshots(pre))
+	for f.m.mono() < tr.delayNotBefore-time.Second {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.alive(pre)
+			f.alive(live)
+			f.sessionAlive(1, pre)
+			f.sessionAlive(1, live)
+		}
+		f.live(1, pre, time.Second)
+		f.m.tick()
+		expect(t, len(f.snapshots(pre)), before, "no request inside the interval")
+	}
+	expectDown(t, f, pre, true, "down meanwhile")
+	for range 3 {
+		f.clock.advance(time.Second)
+		f.alive(pre)
+		f.live(1, pre, time.Second)
+		f.m.tick()
+	}
+	expect(t, len(f.snapshots(pre)), before+1, "asked again once the interval is over")
+	expect(t, f.m.byID[pre].active.issuedMono >= sentAt+delayRecoveryEvery*f.m.settings.maxInactivity, true, "not sooner")
+}
+
+// A gap of another cause is not held back by the interval, and takes the delay gap with it.
+func TestDelay_GapOfAnotherCauseIsAskedForInsideTheInterval(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	f.refuse(f.lastSnapshot(pre))
+	before := len(f.snapshots(pre))
+	f.m.session(sid(1)).lane(pre).gap.onlyLate = false // joined by another cause
+	f.advance(6 * time.Second)
+	f.alive(pre)
+	f.advance(time.Second)
+	expect(t, len(f.snapshots(pre)), before+1, "asked after the ordinary backoff")
+	expect(t, f.m.mono() < tr.delayNotBefore, true, "inside the interval")
 }

@@ -27,16 +27,23 @@ func TestReplay_RequestThatEndedWithoutAReplayExcludedNothing(t *testing.T) {
 				f.live(1, pre, 0)
 				checkpoint := laneOf(f, 1, pre).checkpoint
 				id := f.recoverEvent(live)
-				f.runWithAlives(2 * time.Second)
+				quietFor(f, 29*time.Second) // nothing for the session: the late delivery is after its checkpoint
 				if seen {
 					f.processed(1, live, f.now(), id) // a message of its snapshot
 				}
 				f.live(1, pre, lateBy) // another producer's, late
 				l := laneOf(f, 1, pre)
 				expect(t, l.lateSet, false, "nothing is decided while the request is awaited")
+				expect(t, l.checkpoint.After(checkpoint), true, "the late delivery moved the checkpoint")
 				end(f, id)
 				if name == "lost" {
-					// the lane's evidence went with the queue it was taken from
+					// the lane's evidence went with the queue it was taken from, and the
+					// recovery that replaces it starts where the lane may have lost messages
+					// from: the checkpoint before the late delivery, unless it was behind a replay
+					f.runWithAlives(12 * time.Second)
+					if !seen {
+						expectTime(t, f.lastSnapshot(pre).after, checkpoint, "the replacement recovery starts before the late delivery")
+					}
 					return
 				}
 				expect(t, l.lateSet, !seen, "the late start, unless the request had a replay")
@@ -153,4 +160,105 @@ func drain(f *feed) {
 			}
 		}
 	}
+}
+
+// provisionalLane is a feed whose session took a late delivery of the prematch producer
+// while an event recovery of the live producer was awaited with nothing of it seen: the
+// checkpoint moved on, and the start before it is kept provisionally. It returns the
+// checkpoint from before the delivery and the event recovery's id.
+func provisionalLane(t *testing.T) (f *feed, before time.Time, id int) {
+	t.Helper()
+	f = upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	id = f.recoverEvent(live)
+	quietFor(f, 29*time.Second) // the session takes nothing; the producers' alives go on
+	before = laneOf(f, 1, pre).checkpoint
+	f.live(1, pre, lateBy)
+	l := laneOf(f, 1, pre)
+	expect(t, l.maybe, true, "kept provisionally")
+	expect(t, l.checkpoint.After(before), true, "the checkpoint moved on")
+	expectTime(t, l.start(), before, "the start goes back to it")
+	return f, before, id
+}
+
+// A queue lost, a connection lost or a reset with the replay undecided: the recovery that
+// replaces what the queue held starts before the late delivery.
+func TestReplay_QueueLostWithAnUndecidedReplayRecoversFromBeforeTheLateDelivery(t *testing.T) {
+	losses := map[string]func(f *feed){
+		"channel lost": func(f *feed) { f.lost(1); f.reopened(1); f.alive(pre) },
+		"connection lost": func(f *feed) {
+			f.connectionDown()
+			f.m.connectionUp()
+			f.alive(pre)
+		},
+		"reset": func(f *feed) {
+			f.m.session(sid(1)).underway = 1
+			f.resetDoneOf(sid(1), 1, true)
+			f.alive(pre)
+		},
+	}
+	for name, lose := range losses {
+		t.Run(name, func(t *testing.T) {
+			f, before, _ := provisionalLane(t)
+			lose(f)
+			f.advance(time.Second)
+			expectTime(t, f.lastSnapshot(pre).after, before, "the recovery starts before the late delivery")
+		})
+	}
+}
+
+// Closing with the replay undecided: the resume point the client saves is before the late
+// delivery, and the close that ends the event recovery does not move it.
+func TestReplay_ResumePointAtCloseIsBeforeTheUndecidedLateDelivery(t *testing.T) {
+	f, before, _ := provisionalLane(t)
+	point, _ := f.resume(pre)
+	expectTime(t, point, before, "the point already accounts for it")
+	f.m.beginClosing()
+	f.m.close()
+	point, _ = f.resume(pre)
+	expectTime(t, point, before, "and the close keeps it")
+}
+
+// A message of another producer carrying the id of a request is no sign of its replay.
+func TestReplay_MessageOfAnotherProducerWithTheRequestIdIsNoReplay(t *testing.T) {
+	for _, kind := range []string{"event recovery", "recovery"} {
+		t.Run(kind, func(t *testing.T) {
+			f := upWith(t, all)
+			f.runWithAlives(30 * time.Second)
+			var id int
+			if kind == "event recovery" {
+				id = f.recoverEvent(live)
+			} else {
+				f.unsubscribed(live)
+				id = f.lastSnapshot(live).requestID
+			}
+			s := f.m.session(sid(1))
+			f.processed(1, pre, f.now(), id)
+			expect(t, s.replay.cur.seen, false, "the other producer's message says nothing")
+			f.live(1, pre, lateBy)
+			expect(t, laneOf(f, 1, pre).maybe, true, "still provisional")
+			f.processed(1, live, f.now(), id)
+			expect(t, s.replay.cur.seen, true, "the request's own producer's does")
+			expect(t, laneOf(f, 1, pre).maybe, false, "and drops what was kept")
+		})
+	}
+}
+
+// A retained late start takes an up producer down for the processing delay, also when the
+// clock offset lapses before the next look and the lane is neither late nor held.
+func TestReplay_RetainedLateStartTakesAnUpProducerDown(t *testing.T) {
+	settings := defaultSettings()
+	settings.maxInactivity = 35 * time.Second
+	f := newFeedWith(t, settings, statefulWindow)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.runWithAlives(30 * time.Second)
+	expectDown(t, f, pre, false, "up")
+	f.clock.advance(19 * time.Second) // no tick; the offset is fresh for 20 s after an alive
+	f.live(1, pre, 40*time.Second)
+	expect(t, laneOf(f, 1, pre).lateSet, true, "a late start")
+	f.advance(2 * time.Second) // the offset has lapsed: neither late nor held by the measurement
+	expect(t, f.m.byID[pre].delayed, false, "not late by the current measurement")
+	expectDown(t, f, pre, true, "down for the processing delay: the start is not recovered")
 }
