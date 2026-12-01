@@ -1090,7 +1090,11 @@ from and where it held them (`lane.fellFrom`, `heldAt`; a later fall is joined w
 the later from and the earlier held): a delivery stamped no later than where the clock
 fell from, possibly sent before the fall and taken ahead of what was sent after it, moves
 no checkpoint past where they were held (`afterFall`), until the lane takes one stamped
-after it, which its queue sent behind everything from before the fall. A step back before
+after it, which its queue sent behind everything from before the fall. A lane whose queue
+was lost after the alive before the step gets its gap again from where the points were
+held, as a recovery of that loss asked for before may have completed from a later start.
+A fall is read off the producer's clock alone (`clockRead`): the point is capped by the
+SDK's wall clock and falls with it while the producer's clock runs on. A step back before
 the first alive the machine handles of a producer cannot be seen. A completion moves a
 checkpoint to the request's time as the offsets known then place it. Between a step back
 and the alive that shows it the machine cannot know of it: a request or a resume point
