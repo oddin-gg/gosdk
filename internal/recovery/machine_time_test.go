@@ -1807,3 +1807,61 @@ func TestMachineTime_StepBackOfAClockThatStaysAheadMovesNoCheckpointPastWhatFoll
 	cp, _ := f.checkpoint(1, pre)
 	expect(t, cp.After(sentAfterTheStep), false, "the checkpoint "+fmtTime(cp)+" after a message sent after the step "+fmtTime(sentAfterTheStep))
 }
+
+// Two step backs of the producer's clock, the second after the clock had passed where the
+// first fell from, while a slow session still holds what was sent before the first: those
+// deliveries, taken after the second, move no checkpoint past what was sent after the first.
+func TestMachineTime_SecondStepBackKeepsTheFirstOnesHoldOnASessionThatHasNotPassedIt(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	t0 := f.now()
+	f.processed(1, pre, t0, 0)
+	var sentBefore []time.Time
+	for i := 1; i <= 4; i++ {
+		sentBefore = append(sentBefore, t0.Add(time.Duration(i)*time.Second))
+	}
+	// the first step, five seconds on, half a minute back; sent six seconds on, still queued
+	sentAfterTheFirst := t0.Add(6*time.Second - 30*time.Second)
+	for range 5 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, -30*time.Second, true)
+	}
+	// the producer's clock has passed where it first fell from; the second step, ten back
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, -40*time.Second, true)
+	for _, at := range sentBefore {
+		f.clock.advance(100 * time.Millisecond)
+		f.processed(1, pre, at, 0)
+	}
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(sentAfterTheFirst), false, "the checkpoint "+fmtTime(cp)+" after a message sent after the first step "+fmtTime(sentAfterTheFirst))
+}
+
+// A session that has taken what was sent after the clock passed where it fell from holds
+// nothing from before the fall: a later fall holds it from its own point only, not from the
+// first one's, joined.
+func TestMachineTime_SessionPastAFallIsHeldByTheNextOneAlone(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	t0 := f.now()
+	// the first fall, half a minute back, shown ten seconds on: from t0+10, held at t0-30
+	for range 4 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, -30*time.Second, true)
+	}
+	// sent at t0+42, stamped t0+12, after where the clock fell from, and taken
+	f.clock.advance(2 * time.Second)
+	f.processed(1, pre, t0.Add(12*time.Second), 0)
+	f.clock.advance(8 * time.Second)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	// sent at t0+55, stamped t0+25; the second step, five back; shown at t0+60
+	sentBeforeTheSecond := t0.Add(25 * time.Second)
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, -35*time.Second, true)
+	heldBySecond := t0.Add(50*time.Second - 35*time.Second)
+	f.processed(1, pre, sentBeforeTheSecond, 0)
+	cp, _ := f.checkpoint(1, pre)
+	expectTime(t, cp, heldBySecond, "the checkpoint, held where the second fall held the points")
+}

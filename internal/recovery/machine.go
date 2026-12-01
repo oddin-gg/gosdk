@@ -1028,7 +1028,7 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 		if current {
 			m.observeLate(s, l, t, generatedAt, taken)
 		}
-		l.checkpoint = laterOf(l.checkpoint, t.afterFall(markAt))
+		l.checkpoint = laterOf(l.checkpoint, l.afterFall(markAt))
 		if current {
 			m.sample(s, l, t, generatedAt, taken)
 		}
@@ -1074,7 +1074,7 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 		m.observeLate(s, l, t, generatedAt, taken)
 	}
 	if subscribed && !held {
-		l.checkpoint = laterOf(l.checkpoint, t.afterFall(markAt))
+		l.checkpoint = laterOf(l.checkpoint, l.afterFall(markAt))
 	}
 	if current {
 		m.sample(s, l, t, generatedAt, taken)
@@ -3349,11 +3349,6 @@ type track struct {
 	recentOffsets []measuredOffset
 	// lastAliveReading is when the SDK received the last alive handled, both readings.
 	lastAliveReading Stamp
-	// fellFrom is where the producer's clock fell back from, by its offset before the alive
-	// that showed it, and heldAt where that alive held the points (clockRead): what a
-	// session takes stamped no later than fellFrom moves no checkpoint past heldAt
-	// (afterFall). Zero for no fall.
-	fellFrom, heldAt time.Time
 	// aliveInterval is how often the producer sends an alive, a moving average.
 	aliveInterval time.Duration
 	// inactive says the producer went too long without an alive, and no alive has
@@ -3489,34 +3484,51 @@ func (t *track) pointNow(at Stamp) time.Time {
 // there on, and a point held there skips none of it. The clock itself is read, not only
 // the point: a clock ahead of the SDK's that steps back and stays ahead moves no point,
 // but stamps what it sends after the step before what it sent ahead of it. Less than
-// wallStep is the jitter of the network between two alives. A fall is kept
-// (track.fellFrom, heldAt): nothing sent before the step is stamped after oldClock
-// (afterFall).
+// wallStep is the jitter of the network between two alives. Each lane of the producer keeps
+// the fall (lane.fellFrom, heldAt), joined with one it keeps still: nothing sent before the
+// step is stamped after oldClock (afterFall).
 func (m *machine) clockRead(t *track, before, after, oldClock, newClock time.Time, previous Stamp) {
 	if before.Sub(after) <= wallStep && oldClock.Sub(newClock) <= wallStep {
 		m.holdPointsAt(t, after)
 		return
 	}
 	held := earlierOf(after, t.pointNow(previous))
-	if t.fellFrom.IsZero() || oldClock.After(t.fellFrom) {
-		// the clock had passed where it fell from before: this fall is one of its own
-		t.fellFrom, t.heldAt = oldClock, held
-	} else {
-		t.fellFrom, t.heldAt = laterOf(t.fellFrom, oldClock), earlierOf(t.heldAt, held)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			l.fall(oldClock, held)
+		}
 	}
 	m.holdPointsAt(t, held)
 }
 
-// afterFall is the mark a delivery of the producer moves a checkpoint to once its clock fell
-// back: one stamped no later than where the clock fell from (fellFrom) may have been sent
-// before the fall, and a session takes it ahead of what was sent after the fall, stamped
-// earlier, so it moves no checkpoint past where the points were held then (heldAt). One
-// stamped later was sent after the fall, and behind everything sent before it.
-func (t *track) afterFall(mark time.Time) time.Time {
-	if t.fellFrom.IsZero() || mark.After(t.fellFrom) {
-		return mark
+// fall keeps a fall of the producer's clock from fellFrom, which held the points at heldAt,
+// joined with the one the lane keeps still: the later from, the earlier held. The lane keeps
+// one until it takes what was sent after it (afterFall): the clock passing where it fell
+// from says nothing of what the lane's queue still holds of before the fall.
+func (l *lane) fall(fellFrom, heldAt time.Time) {
+	if l.fellFrom.IsZero() {
+		l.fellFrom, l.heldAt = fellFrom, heldAt
+		return
 	}
-	return earlierOf(mark, t.heldAt)
+	l.fellFrom, l.heldAt = laterOf(l.fellFrom, fellFrom), earlierOf(l.heldAt, heldAt)
+}
+
+// afterFall is the mark a delivery the lane took moves its checkpoint to while it keeps a fall
+// of the producer's clock: one stamped no later than where the clock fell from (fellFrom) may
+// have been sent before the fall, and the lane takes it ahead of what was sent after the
+// fall, stamped earlier, so it moves no checkpoint past where the points were held then
+// (heldAt). One stamped later was sent after the fall, behind everything sent before it in
+// the lane's queue: the lane has taken all of that, and keeps the fall no more.
+func (l *lane) afterFall(mark time.Time) time.Time {
+	switch {
+	case l.fellFrom.IsZero():
+		return mark
+	case mark.After(l.fellFrom):
+		l.fellFrom, l.heldAt = time.Time{}, time.Time{}
+		return mark
+	default:
+		return earlierOf(mark, l.heldAt)
+	}
 }
 
 // offsetWindow is how long an offset measured on an alive holds the producer's now
@@ -3685,6 +3697,12 @@ type lane struct {
 	// evGen is the newest generation of a queue the lane took a delivery from as
 	// evidence: what a queue that ends later than that says nothing of it.
 	evGen uint64
+	// fellFrom is where the producer's clock fell back from, by its offset before the alive
+	// that showed it, and heldAt where that alive held the points (clockRead), as long as the
+	// lane may still hold what was sent before the fall: what it takes stamped no later than
+	// fellFrom moves no checkpoint past heldAt (afterFall). Zero for none. A lost queue
+	// does not end it: what the session took of it may still be handled after the loss.
+	fellFrom, heldAt time.Time
 	// jumps are the checkpoints the completions of the lane's recoveries moved, oldest
 	// first, each with when it moved, on the monotonic clock: a delivery taken before a
 	// completion and handled after it, after several perhaps, started from the checkpoint
