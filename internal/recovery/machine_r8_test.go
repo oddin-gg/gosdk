@@ -48,15 +48,20 @@ func TestNet_ResetNotMadeLeavesTheGenuineLateStartItTookIn(t *testing.T) {
 		t.Run(how, func(t *testing.T) {
 			f, from := netAbsorbsLateStart(t)
 			l := laneOf(f.feed, 1, pre)
+			preflight := f.lastSnapshot(pre)
 			if how == "refused" {
-				f.refuse(f.lastSnapshot(pre))
+				f.refuse(preflight)
 			} else {
 				f.open(2, all)
 				f.lost(2) // another session's channel: the reset waiting for the API is dropped
+				f.refuse(preflight)
 			}
 			expect(t, f.m.session(sid(1)).pending == nil, true, "no reset pending")
 			expect(t, l.lateSet && l.genuine && !l.lateFrom.After(from), true, "the genuine late start is the lane's again")
 			expectDown(t, f.feed, pre, true, "down")
+			if how != "refused" {
+				f.reopened(2)
+			}
 			for range 120 {
 				f.clock.advance(time.Second)
 				if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
@@ -68,9 +73,9 @@ func TestNet_ResetNotMadeLeavesTheGenuineLateStartItTookIn(t *testing.T) {
 			}
 			asked := false
 			for _, c := range f.snapshots(pre) {
-				asked = asked || (!c.after.IsZero() && !c.after.After(from))
+				asked = asked || (c.requestID > preflight.requestID && !c.after.IsZero() && !c.after.After(from))
 			}
-			expect(t, asked, true, "a recovery from the late start")
+			expect(t, asked, true, "a fresh recovery from the late start, after the preflight")
 		})
 	}
 }
