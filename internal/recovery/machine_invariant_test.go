@@ -303,6 +303,10 @@ type world struct {
 	clockRnd    *rand.Rand
 	skew        map[int]time.Duration
 	steppedBack map[int]bool
+	// stepped says, by producer, that its clock stepped since the machine last handled an
+	// alive of it: it steps once at most between two, as two steps there, back and forward,
+	// would leave a low point no alive shows, which the machine cannot know of.
+	stepped map[int]bool
 }
 
 type resetTodo struct {
@@ -329,7 +333,7 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 		lastDelayOnly: map[int]time.Duration{}, lastGenuine: map[laneKey]time.Duration{},
 		calmDelay: map[laneKey][]time.Duration{}, prevLanes: map[laneKey]laneSnap{}, broken: map[string]string{},
 		statusCount: map[int]int{}, statusAt: map[int]time.Duration{},
-		skew: map[int]time.Duration{}, steppedBack: map[int]bool{},
+		skew: map[int]time.Duration{}, steppedBack: map[int]bool{}, stepped: map[int]bool{},
 	}
 	if opts.clocks {
 		w.clockRnd = rand.New(rand.NewSource(seed ^ 0x5eed))
@@ -780,16 +784,18 @@ func (w *world) aliveOf(p int, subscribed bool) {
 	at := w.producerClock(p)
 	w.f.m.alive(p, at, aliveMark(at, w.f.stamp()), w.f.stamp(), subscribed)
 	if w.f.m.catalog.enabled(p) {
-		w.steppedBack[p] = false
+		w.steppedBack[p], w.stepped[p] = false, false
 	}
 }
 
 // stepClock steps the producer's clock now and then in a clocks run, forward or back, by
-// up to a minute; never in the calm end.
+// up to a minute, once at most between two alives the machine handles; never in the calm
+// end.
 func (w *world) stepClock(p int) {
-	if !w.opts.clocks || w.calm || w.clockRnd.Intn(400) != 0 {
+	if !w.opts.clocks || w.calm || w.clockRnd.Intn(400) != 0 || w.stepped[p] {
 		return
 	}
+	w.stepped[p] = true
 	step := time.Duration(w.clockRnd.Intn(120)-60) * time.Second
 	w.skew[p] += step
 	if step < 0 {
