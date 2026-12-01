@@ -1996,3 +1996,34 @@ func TestActor_CloseSignalledBetweenTheLookAndTheTakeLeavesTheClosureToTheClose(
 		t.Fatalf("closing moved the point to %v, want it where it was, %v", got, behind.Wall())
 	}
 }
+
+// A report that a session dropped what a recovery sent is queued for a request in flight only:
+// one that ended, or was never asked for, is dropped at admission, so a feed that keeps naming
+// such a request cannot grow the queue.
+func TestActor_DiscardReportIsQueuedOnlyForARequestInFlight(t *testing.T) {
+	r := newActorRig(t)
+	queued := func() int {
+		r.a.essentialMu.Lock()
+		defer r.a.essentialMu.Unlock()
+		return len(r.a.essential)
+	}
+	r.a.remember(1)
+	if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 1 {
+		t.Fatalf("facts queued for a request in flight = %d, want 1", got)
+	}
+	r.a.requestEnded(1)
+	for range 10_000 {
+		if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil { // ended
+			t.Fatal(err)
+		}
+		if err := r.a.onDiscarded(sid(1), liveID, 2); err != nil { // never asked for
+			t.Fatal(err)
+		}
+	}
+	if got := queued(); got != 1 {
+		t.Fatalf("facts queued after reports of an ended and an unknown request = %d, want still 1", got)
+	}
+}

@@ -121,6 +121,23 @@ func TestSession_RecoveryMessagesOfADisabledProducerAreReportedOncePerRequest(t 
 	}
 }
 
+// Messages that alternate two request ids are reported once for each, not on every switch.
+func TestSession_AlternatingRequestIdsOfADisabledProducerAreReportedOnceEach(t *testing.T) {
+	proc := &fakeSnapshotProcessor{}
+	o := disabledProducerSession(t, proc)
+	id42, id43 := 42, 43
+	for i := range 10_000 {
+		id := &id42
+		if i%2 == 1 {
+			id = &id43
+		}
+		discard(t, o, betStopOf(id))
+	}
+	if len(proc.discards) != 2 {
+		t.Fatalf("%d reports for 10000 messages of two requests, want 2", len(proc.discards))
+	}
+}
+
 func TestSession_LiveMessageOfADisabledProducerSaysNothingToTheRecovery(t *testing.T) {
 	proc := &fakeSnapshotProcessor{}
 	o := disabledProducerSession(t, proc)

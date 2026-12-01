@@ -395,13 +395,16 @@ func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received 
 }
 
 // onDiscarded posts that a session dropped, for a producer the client has disabled, a
-// message of a recovery or its snapshot_complete. A request this feed never asked for
-// is of no concern. ErrManagerClosed says it was not taken in.
+// message of a recovery or its snapshot_complete. A request that is not in flight, one
+// this feed never asked for or one that has ended, is of no concern: what it sent counts
+// for nothing any more, so the report is dropped here and never queued. The actor keeps
+// the ids in flight under its own lock, so the machine is not touched from this
+// goroutine. ErrManagerClosed says it was not taken in.
 func (a *recoveryActor) onDiscarded(session uuid.UUID, producerID, requestID int) error {
 	if a.isClosed() {
 		return ErrManagerClosed
 	}
-	if !a.wasIssued(requestID) {
+	if !a.isInFlight(requestID) {
 		return nil
 	}
 	if !a.postEssential(factDiscarded{session: session, producer: producerID, requestID: requestID}) {
@@ -463,6 +466,14 @@ func (a *recoveryActor) requestEnded(requestID int) {
 			delete(a.issued, oldest)
 		}
 	}
+}
+
+// isInFlight reports whether the request is one the actor asked for that has not ended.
+func (a *recoveryActor) isInFlight(requestID int) bool {
+	a.issuedMu.Lock()
+	defer a.issuedMu.Unlock()
+	_, ok := a.inFlight[requestID]
+	return ok
 }
 
 func (a *recoveryActor) wasIssued(requestID int) bool {

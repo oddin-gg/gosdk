@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -194,9 +195,9 @@ type recoveryMessageProcessor interface {
 type oddsFeedSessionImpl struct {
 	channelConsumer *feed.ChannelConsumer
 	producerManager *producer.Manager
-	// discardTold is, by producer, the last recovery whose discarded messages were
+	// discardTold is, by producer, the recent recoveries whose discarded messages were
 	// reported: the session's loop is the only one to touch it.
-	discardTold              map[int]int
+	discardTold              map[int]*recentRequests
 	cacheManager             cacheNotifier
 	feedMessageFactory       messageBuilder
 	recoveryMessageProcessor recoveryMessageProcessor
@@ -513,7 +514,7 @@ func (o *oddsFeedSessionImpl) reportDiscard(ctx context.Context, producerID int,
 		return true
 	}
 	requestID, ok := recoveryRequestID(feedMessage.Message)
-	if !ok || requestID == 0 || o.discardTold[producerID] == requestID {
+	if !ok || requestID == 0 || o.discardTold[producerID].has(requestID) {
 		return true
 	}
 	if err := o.recoveryMessageProcessor.OnRecoveryDiscarded(ctx, o.sessionID, producerID, requestID); err != nil {
@@ -522,10 +523,35 @@ func (o *oddsFeedSessionImpl) reportDiscard(ctx context.Context, producerID int,
 		return true
 	}
 	if o.discardTold == nil {
-		o.discardTold = make(map[int]int)
+		o.discardTold = make(map[int]*recentRequests)
 	}
-	o.discardTold[producerID] = requestID
+	if o.discardTold[producerID] == nil {
+		o.discardTold[producerID] = new(recentRequests)
+	}
+	o.discardTold[producerID].add(requestID)
 	return true
+}
+
+// recentRequestsKept is how many request ids a session remembers it reported, per producer.
+const recentRequestsKept = 8
+
+// recentRequests is a ring of the last request ids reported: a message that alternates two
+// of them is reported once for each, not on every switch. The zero value is empty; an id of
+// zero is never stored (no request has it).
+type recentRequests struct {
+	ids  [recentRequestsKept]int
+	next int
+}
+
+// has reports whether the id is among those remembered. A nil ring remembers none.
+func (r *recentRequests) has(id int) bool {
+	return r != nil && slices.Contains(r.ids[:], id)
+}
+
+// add remembers the id, forgetting the oldest once the ring is full.
+func (r *recentRequests) add(id int) {
+	r.ids[r.next] = id
+	r.next = (r.next + 1) % recentRequestsKept
 }
 
 func (o *oddsFeedSessionImpl) logSnapshotNotAdmitted(err error, producerID, requestID int) {

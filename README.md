@@ -381,9 +381,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   meanwhile asks for one more, and the producer comes up when none is open. What a disabled producer's subscription drops never reaches the client, a
   recovery's messages and its `snapshot_complete` included, so a recovery that
   arrived while the client had the producer disabled does not count as delivered:
-  when it ends for that subscription its gap stays, its checkpoint does not move,
-  and the producer is asked for again once it is enabled (no failure, no backoff);
-  it is up when that one completes. An event recovery that arrived so ends as
+  when it ends for that subscription it is left with a gap that starts no later than
+  the recovery did (and no later than any older start it still needed), its
+  checkpoint does not move, and the producer is asked for again once it is enabled
+  (no failure, no backoff); it is up when that one completes. A subscription that
+  already took the recovery's `snapshot_complete`, or that has closed, does not count
+  as having dropped it. An event recovery that arrived so ends as
   failed. A producer that was left down when the client disabled it, a session
   closing or a request refused, comes up at the first tick after it is enabled
   again, if nothing is missing. A
