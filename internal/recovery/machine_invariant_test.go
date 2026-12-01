@@ -35,6 +35,7 @@ var (
 	invariantVerbose = flag.Bool("invariant.verbose", false, "print the whole step list of a failing run")
 	invariantSurvey  = flag.Bool("invariant.survey", false, "go on past a violation and list every rule each run breaks")
 	invariantEager   = flag.Bool("invariant.eager", false, "with -invariant.seed: the run with the eager safety net")
+	invariantClocks  = flag.Bool("invariant.clocks", false, "with -invariant.seed: the run with the producers' clocks off and stepping")
 )
 
 // fixedSeeds run in CI.
@@ -46,22 +47,30 @@ var fixedSeeds = func() []int64 {
 	return seeds
 }()
 
-// Each seed runs twice: with the safety net as configured by default, and with an eager one
-// (a stale limit of 40 s for a window of 20 s) that resets often, so that its preflight
-// recoveries meet refusals, lost channels and late lanes.
+// Each seed runs four times: with the safety net as configured by default, and with an
+// eager one (a stale limit of 40 s for a window of 20 s) that resets often, so that its
+// preflight recoveries meet refusals, lost channels and late lanes; each with the producers'
+// clocks the SDK's, and with each producer's clock off from the SDK's and stepping forward
+// and back now and then (worldOptions.clocks).
 func TestInvariant_RandomRuns(t *testing.T) {
 	switch {
 	case *invariantSeed != 0:
-		runSeed(t, *invariantSeed, worldOptions{eagerNet: *invariantEager})
+		runSeed(t, *invariantSeed, worldOptions{eagerNet: *invariantEager, clocks: *invariantClocks})
 	default:
 		for _, seed := range fixedSeeds {
-			runSeed(t, seed, worldOptions{})
-			runSeed(t, seed, worldOptions{eagerNet: true})
+			runSeedVariants(t, seed)
 		}
 		for i := range *invariantSeeds {
-			runSeed(t, *invariantFrom+int64(i), worldOptions{})
-			runSeed(t, *invariantFrom+int64(i), worldOptions{eagerNet: true})
+			runSeedVariants(t, *invariantFrom+int64(i))
 		}
+	}
+}
+
+func runSeedVariants(t *testing.T, seed int64) {
+	t.Helper()
+	for _, clocks := range []bool{false, true} {
+		runSeed(t, seed, worldOptions{clocks: clocks})
+		runSeed(t, seed, worldOptions{eagerNet: true, clocks: clocks})
 	}
 }
 
@@ -101,6 +110,9 @@ func runSeed(t *testing.T, seed int64, opts worldOptions) {
 	if opts.eagerNet {
 		name += " eager net"
 	}
+	if opts.clocks {
+		name += " clocks"
+	}
 	t.Run(name, func(t *testing.T) { runWorld(t, seed, opts) })
 }
 
@@ -133,6 +145,10 @@ type worldOptions struct {
 	steps int
 	// eagerNet runs the safety net with a stale limit of 40 s for a window of 20 s.
 	eagerNet bool
+	// clocks runs each producer's clock off from the SDK's, up to 40 s either way, and steps
+	// it forward or back, up to a minute, now and then; its own random source draws them,
+	// so the other runs of a seed are what they were without it.
+	clocks bool
 }
 
 // ---- the model
@@ -281,6 +297,12 @@ type world struct {
 	owedSeen, owedCovered int
 	// broken is, in a survey, the first violation of each rule.
 	broken map[string]string
+	// clockRnd draws the producers' clocks of a clocks run; skew is, by producer, how far
+	// its clock is ahead of the SDK's (behind for a negative one); steppedBack says, by
+	// producer, that its clock stepped back since the machine last handled an alive of it.
+	clockRnd    *rand.Rand
+	skew        map[int]time.Duration
+	steppedBack map[int]bool
 }
 
 type resetTodo struct {
@@ -307,6 +329,13 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 		lastDelayOnly: map[int]time.Duration{}, lastGenuine: map[laneKey]time.Duration{},
 		calmDelay: map[laneKey][]time.Duration{}, prevLanes: map[laneKey]laneSnap{}, broken: map[string]string{},
 		statusCount: map[int]int{}, statusAt: map[int]time.Duration{},
+		skew: map[int]time.Duration{}, steppedBack: map[int]bool{},
+	}
+	if opts.clocks {
+		w.clockRnd = rand.New(rand.NewSource(seed ^ 0x5eed))
+		for _, p := range []int{pre, live} {
+			w.skew[p] = time.Duration(w.clockRnd.Intn(81)-40) * time.Second
+		}
 	}
 	if w.opts.steps == 0 {
 		w.opts.steps = 900
@@ -456,6 +485,11 @@ func (w *world) call(fn func()) {
 	fn()
 	// the actor publishes the resume points after every fact
 	w.f.m.publishResumePoints()
+	for _, p := range []int{pre, live} {
+		if point, ok := w.f.out.lastPoint(p); ok && !w.f.m.closing {
+			w.checkPoints(p, "the resume point", point)
+		}
+	}
 	w.seeCompletions()
 	if d := w.f.m.counters.failed - before; d > (w.refusals-refusals)+(w.f.m.counters.timedOut-timedOut) {
 		w.fail("9 no failures from lateness", "a recovery failed with no refusal and no timeout behind it")
@@ -489,7 +523,13 @@ func (w *world) seeCompletions() {
 				continue
 			}
 			s.owed = slices.DeleteFunc(s.owed, func(o *owedItem) bool {
-				covered := o.producer == r.producer && !o.gen.Before(r.after) && !o.gen.After(r.requestedAt)
+				// asked for before, by the SDK's clock in a clocks run: a step back of the
+				// producer's clock after the request stamps what follows before it
+				before := !o.gen.After(r.requestedAt)
+				if w.opts.clocks {
+					before = o.enq <= r.mono
+				}
+				covered := o.producer == r.producer && !o.gen.Before(r.after) && before
 				if covered {
 					w.owedCovered++
 				}
@@ -537,7 +577,7 @@ func (w *world) disruptions() {
 		}
 		if w.connDownAt == 0 && !w.disabled[p] && w.rnd.Intn(1500) == 0 {
 			w.note("unsubscribed alive of %d", p)
-			w.call(func() { w.f.unsubscribed(p) })
+			w.call(func() { w.aliveOf(p, false) })
 		}
 	}
 	if w.connDownAt == 0 && w.rnd.Intn(150) == 0 {
@@ -706,11 +746,12 @@ func (w *world) produce() {
 	if w.connDownAt != 0 {
 		return
 	}
-	now := w.f.now()
-	second := int(now.Sub(w.f.start) / time.Second)
+	second := int(w.f.now().Sub(w.f.start) / time.Second)
 	for _, p := range []int{pre, live} {
+		w.stepClock(p)
+		now := w.producerClock(p)
 		if second%10 == 0 {
-			w.call(func() { w.f.alive(p) })
+			w.call(func() { w.aliveOf(p, true) })
 			for _, s := range w.sess {
 				w.enqueue(s, qItem{kind: kindAlive, producer: p, gen: now})
 			}
@@ -720,6 +761,52 @@ func (w *world) produce() {
 				w.enqueue(s, qItem{kind: kindLive, producer: p, gen: now})
 			}
 		}
+	}
+}
+
+// producerClock is the producer's clock now: the SDK's but in a clocks run.
+func (w *world) producerClock(p int) time.Time { return w.f.now().Add(w.skew[p]) }
+
+// aliveOf is an alive of the producer on the alive channel, stamped by its clock.
+func (w *world) aliveOf(p int, subscribed bool) {
+	if !w.opts.clocks {
+		if subscribed {
+			w.f.alive(p)
+		} else {
+			w.f.unsubscribed(p)
+		}
+		return
+	}
+	at := w.producerClock(p)
+	w.f.m.alive(p, at, aliveMark(at, w.f.stamp()), w.f.stamp(), subscribed)
+	if w.f.m.catalog.enabled(p) {
+		w.steppedBack[p] = false
+	}
+}
+
+// stepClock steps the producer's clock now and then in a clocks run, forward or back, by
+// up to a minute; never in the calm end.
+func (w *world) stepClock(p int) {
+	if !w.opts.clocks || w.calm || w.clockRnd.Intn(400) != 0 {
+		return
+	}
+	step := time.Duration(w.clockRnd.Intn(120)-60) * time.Second
+	w.skew[p] += step
+	if step < 0 {
+		w.steppedBack[p] = true
+	}
+	w.note("the clock of %d steps %s, %s off the SDK's", p, step, w.skew[p])
+}
+
+// checkPoints: no resume point published, and no recovery asked for, lies after the
+// producer's clock, but between a step back of it and the next alive the machine handles,
+// which is how the machine learns of the step.
+func (w *world) checkPoints(p int, what string, point time.Time) {
+	if w.steppedBack[p] || point.IsZero() {
+		return
+	}
+	if clock := w.producerClock(p); point.After(clock) {
+		w.fail("12 no point ahead", "%s of %d, %s, is after the producer's clock %s", what, p, fmtTime(point), fmtTime(clock))
 	}
 }
 
@@ -771,6 +858,7 @@ func (w *world) onRequest(c snapshotRequest) {
 		}
 	}
 	w.requests[c.requestID] = r
+	w.checkPoints(c.producerID, "the recovery "+strconv.Itoa(c.requestID), c.after)
 	var sessions []*mSession
 	for _, s := range w.sess {
 		if a.awaited[sid(s.n)] {
@@ -990,9 +1078,14 @@ func (w *world) handleSample(pf postedFact) {
 		w.markDue(s)
 		return
 	}
-	// the rule of evidence: late with no replay traffic in its wait
+	// the rule of evidence: late with no replay traffic in its wait; in a clocks run the age is
+	// the machine's, by the offset of the producer's last alive, which a step of the
+	// producer's clock since makes the step wrong
 	limit := m.settings.maxInactivity
 	age := pf.taken.wall.Sub(it.gen)
+	if w.opts.clocks {
+		age = tr.producerNow(pf.taken).Sub(it.gen)
+	}
 	wait := span{from: pf.taken.mono - age, to: pf.taken.mono}
 	var replay time.Duration
 	for _, sp := range s.spans {
@@ -1033,7 +1126,9 @@ func (w *world) checkOwed() {
 	for _, s := range w.sess {
 		ms := m.session(sid(s.n))
 		for _, o := range s.owed {
-			if !o.due || w.anyDisabledSince(o.enq) {
+			// a step back of the producer's clock is known to the machine at the next alive
+			// it handles: till then a start may lie after what was sent since the step
+			if !o.due || w.anyDisabledSince(o.enq) || w.steppedBack[o.producer] {
 				continue
 			}
 			l := ms.lane(o.producer)
@@ -1145,8 +1240,9 @@ func (w *world) shutdown() {
 	m.publishResumePoints()
 	for _, s := range w.sess {
 		for _, o := range s.owed {
-			// one due before is rule 1's; this is about what the samples queued tell
-			if w.anyDisabledSince(o.enq) || o.due || !o.yPosted {
+			// one due before is rule 1's; this is about what the samples queued tell; a step back
+			// of the producer's clock the machine has had no alive since is not known to it
+			if w.anyDisabledSince(o.enq) || o.due || !o.yPosted || w.steppedBack[o.producer] {
 				continue
 			}
 			point, ok := w.f.out.lastPoint(o.producer)
