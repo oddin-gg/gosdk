@@ -169,6 +169,78 @@ func TestMachine_ClientsRecoveryPointInTheFutureAsksFromNow(t *testing.T) {
 	expectTime(t, got, f.now(), "the resume point")
 }
 
+// A client's start ahead of the producer's clock, as far as the setter allows or far
+// beyond, with the producer's clock the SDK's or an hour behind it: the first recovery
+// asks from the producer's now, and once it completes the session's checkpoint and the
+// resume point stay there while the session processes nothing; a recovery after a later
+// loss starts there too. Kept at the client's start they would hold the session in the
+// producer's future, and what came between the request and the loss would be asked for
+// from no earlier than the producer's now at the loss.
+func TestMachine_ClientStartAheadOfTheProducerIsHeldAtTheCappedStart(t *testing.T) {
+	for _, ahead := range []time.Duration{59 * time.Second, time.Hour} {
+		for _, behind := range []time.Duration{0, time.Hour} {
+			which := "start " + ahead.String() + " ahead, producer " + behind.String() + " behind"
+			f := newFeed(t)
+			f.cat.from[pre] = f.now().Add(ahead)
+			f.open(1, all)
+			f.startFeed()
+			f.aliveOffBy(pre, -behind, true)
+			first := f.lastSnapshot(pre)
+			requestedAt := f.now().Add(-behind)
+			expectTime(t, first.after, requestedAt, "the first recovery, "+which)
+			f.complete(first, 1)
+			cp, _ := f.checkpoint(1, pre)
+			expectTime(t, cp, requestedAt, "the checkpoint after the completion, "+which)
+			got, _ := f.resume(pre)
+			expectTime(t, got, requestedAt, "the resume point after the completion, "+which)
+
+			f.clock.advance(time.Minute)
+			f.aliveOffBy(pre, -behind, true)
+			f.clock.advance(30 * time.Second)
+			before := len(f.snapshots(pre))
+			f.lost(1)
+			f.reopened(1)
+			f.aliveOffBy(pre, -behind, true)
+			expect(t, len(f.snapshots(pre)), before+1, "a second recovery, "+which)
+			expectTime(t, f.lastSnapshot(pre).after, requestedAt, "the second recovery, "+which)
+		}
+	}
+}
+
+// A session opened once the producer's now is known, before its first recovery, takes the
+// client's start capped at that now, and holds it while no recovery can go out, and so does
+// a start the client sets since: capped only as the resume point is published, it would
+// follow the producer's clock while the session has received nothing.
+func TestMachine_SessionOpenedLaterTakesAClientStartAheadCappedAtTheProducersNow(t *testing.T) {
+	f := newFeed(t)
+	f.cat.from[pre] = f.now().Add(time.Hour)
+	f.startFeed()
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -time.Hour, true)
+	f.connectionDown()
+	f.open(1, all)
+	openedAt := f.now().Add(-time.Hour)
+	cp, _ := f.checkpoint(1, pre)
+	expectTime(t, cp, openedAt, "the checkpoint of the session, the producer's clock an hour behind")
+	for range 30 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, -time.Hour, true)
+	}
+	expect(t, len(f.snapshots(pre)), 0, "recoveries while the connection is down")
+	got, _ := f.resume(pre)
+	expectTime(t, got, openedAt, "the resume point five minutes on, nothing received")
+
+	// the client sets another start ahead: the lane takes it capped at the producer's now
+	f.m.rewind(pre, f.now().Add(59*time.Second))
+	setAt := f.now().Add(-time.Hour)
+	for range 30 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, -time.Hour, true)
+	}
+	got, _ = f.resume(pre)
+	expectTime(t, got, setAt, "the resume point five minutes after the new start, nothing received")
+}
+
 // RecoveryMachineTest: theWindowIsCountedBackByTheProducersClockWhicheverWayItIsOff
 func TestMachine_WindowIsCountedBackByTheProducersClockWhicheverWayItIsOff(t *testing.T) {
 	for _, offset := range []time.Duration{10 * time.Minute, -10 * time.Minute} {

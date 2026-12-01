@@ -574,22 +574,24 @@ func (m *machine) rewind(producerID int, to time.Time) {
 
 // reseed replaces the seed of a producer that has not completed a first recovery: what
 // its lanes got from the old one (the gap, and the checkpoint that no message moved)
-// becomes the new one.
+// becomes the new one, capped at the producer's now as every lane takes it (seed). A
+// value the client set already does nothing.
 func (m *machine) reseed(t *track, to time.Time) {
-	if m.seed(t).Equal(to) {
+	if m.clientStart(t).Equal(to) {
 		return
 	}
 	t.seeded = &to
+	seed := m.seed(t)
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil || l.gap == nil {
 			continue
 		}
-		from := to
+		from := seed
 		if l.hasLoss {
 			// the queue was lost at a checkpoint, or the producer stopped sending: what that
 			// left out is missing whatever the start
-			from = earlierOf(to, l.lossFrom)
+			from = earlierOf(seed, l.lossFrom)
 		}
 		if l.checkpoint.Equal(l.gap.from) {
 			// no message moved it past the seed
@@ -1486,6 +1488,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 		}
 	}
 	now := m.clock.Now()
+	m.holdLanesAt(t, t.pointNow(now))
 	gapStart := m.oldestGap(t)
 	after := m.after(t, gapStart)
 	requestID := m.newRequestID()
@@ -1531,6 +1534,34 @@ func (m *machine) request(t *track, mono time.Duration) {
 // whyFirstFoundLate is why a recovery starts before a session's checkpoint when the
 // session's own late start accounts for it.
 const whyFirstFoundLate = "where the session was first found late"
+
+// holdLanesAt lowers what the producer's lanes hold after point, the producer's now
+// a recovery is asked at, to it: a client's start a lane took before the producer's
+// clock was known (an alive behind the SDK's clock says it later), or a point the
+// producer's clock has fallen behind since. The recovery is capped there (capped),
+// and the lanes hold what it covers: a completion moves no checkpoint back, and one
+// kept ahead of the request would start a later loss's gap where the recovery did not
+// reach, and the resume point with it.
+func (m *machine) holdLanesAt(t *track, point time.Time) {
+	for _, s := range m.sessions {
+		l := s.lane(t.id)
+		if l == nil {
+			continue
+		}
+		if l.checkpoint.After(point) {
+			l.checkpoint = point
+		}
+		if l.gap != nil && l.gap.from.After(point) {
+			l.gap.from = point
+		}
+		if l.hasLoss && l.lossFrom.After(point) {
+			l.lossFrom = point
+		}
+		if l.lateSet && l.lateFrom.After(point) {
+			l.lateFrom = point
+		}
+	}
+}
 
 // earlierThanCheckpoints finds, for each session that awaits the recovery a, why it
 // starts before that session's checkpoint now, when it does.
@@ -2441,10 +2472,16 @@ func (m *machine) publishResumePoints() {
 	}
 }
 
-// seed is the client's recovery start, or the zero time for a full snapshot:
-// what the client set before the feed opened, or since while the producer had not
-// recovered.
+// seed is the client's recovery start, or the zero time for a full snapshot, as a
+// lane takes it: clientStart capped at the producer's now (capped), so that no lane
+// holds a point in the producer's future, however far ahead the client set it.
 func (m *machine) seed(t *track) time.Time {
+	return m.capped(t, m.clientStart(t))
+}
+
+// clientStart is the start the client set: before the feed opened, or since while
+// the producer had not recovered; the zero time for a full snapshot.
+func (m *machine) clientStart(t *track) time.Time {
 	if t.seeded != nil {
 		return *t.seeded
 	}
