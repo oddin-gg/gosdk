@@ -13,7 +13,7 @@ import (
 // messages: the rest of the wait says the queue was behind on its own.
 //
 // A replayed message counts from when the session took it to when it took its next
-// delivery, of whatever kind. The machine learns the takes out of order: the messages in
+// delivery, of whatever kind, maxReplaySpan at most. The machine learns the takes out of order: the messages in
 // the order taken, but an alive taken while a message handed to the client had not settled
 // (held) can be reported before that message, and a snapshot_complete is an essential fact
 // that overtakes the samples queued. So the end of a replayed message's span is the take of
@@ -58,6 +58,13 @@ const (
 	replayMarks = 8
 	// replayMergeGap joins replayed messages closer than this into one episode.
 	replayMergeGap = time.Second
+	// maxReplaySpan is the most one replayed message counts. Its next take may be one the
+	// machine never hears of (a disabled producer's delivery, an unparsable message), and
+	// what follows a stall or a lost queue: a session that takes one replayed message and
+	// then nothing for minutes is stalled, not replaying, and one message must not excuse a
+	// lateness of any size. A client slower than this on each replayed message has the rest
+	// of its time counted as its queue's own: one recovery more at most.
+	maxReplaySpan = time.Second
 )
 
 // message says the session took a message at at, replayed or not; messages are told in the
@@ -133,7 +140,7 @@ func (r *replayTime) markAfter(at time.Duration) (time.Duration, bool) {
 // close ends the span of the open replayed message at the next take known, next at most.
 func (r *replayTime) close(next time.Duration) {
 	r.open = false
-	end := next
+	end := min(next, r.openFrom+maxReplaySpan)
 	if m, ok := r.markAfter(r.openFrom); ok {
 		end = min(end, m)
 	}
@@ -168,7 +175,7 @@ func (r *replayTime) add(from, to time.Duration) {
 func (r *replayTime) until(from, now time.Duration) time.Duration {
 	sum := r.within(from, now)
 	if r.open && !r.cut {
-		sum += max(0, now-max(r.openFrom, from))
+		sum += max(0, min(now, r.openFrom+maxReplaySpan)-max(r.openFrom, from))
 	}
 	return sum
 }

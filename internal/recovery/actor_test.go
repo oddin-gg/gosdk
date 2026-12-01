@@ -2316,7 +2316,7 @@ func TestActor_TickIsNotStarvedByAFloodOfSamples(t *testing.T) {
 // session took its deliveries in, which the samples keep. A late delivery taken while a
 // request was awaited and before any replayed message waited behind nothing replayed: the
 // lane recovers what its queue may have dropped once it is on time. One taken after the
-// session spent ten seconds on a replayed message is excused for those ten seconds, and
+// session spent ten seconds on replayed messages is excused for those ten seconds, and
 // with them its wait is within the limit: nothing is asked.
 func TestActor_RefusalThatOvertakesQueuedSamplesChangesNothingOfTheirOrder(t *testing.T) {
 	for _, replayFirst := range []bool{false, true} {
@@ -2364,11 +2364,11 @@ func TestActor_RefusalThatOvertakesQueuedSamplesChangesNothingOfTheirOrder(t *te
 			replayed := func(taken Stamp) {
 				r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall().Add(-time.Hour), taken: taken, requestID: id})
 			}
-			if replayFirst {
-				replayed(r.stamp())
-			}
 			for range 10 {
-				second(false) // the session takes nothing more: on the replayed message, if it took one
+				if replayFirst {
+					replayed(r.stamp()) // the session takes the replay, a message a second
+				}
+				second(false)
 			}
 			now := r.stamp()
 			r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-25 * time.Second), taken: now})

@@ -59,8 +59,9 @@ func TestInvariant_RandomRuns(t *testing.T) {
 	}
 }
 
-// Runs that broke a rule when the exemption of a late delivery went by the life of the
-// requests the session awaited, named by what broke. Each must hold its rules now.
+// Runs that broke a rule, named by what broke: the first five when the exemption of a late
+// delivery went by the life of the requests the session awaited, the last when one replayed
+// message could count without bound. Each must hold its rules now.
 func TestInvariant_RegressionRuns(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -71,6 +72,7 @@ func TestInvariant_RegressionRuns(t *testing.T) {
 		{"the end of a replay restarted the count of a quiet spell, and a dropped message was lost", 1052},
 		{"a delivery ahead of a replay was excused by the request's life, and a dropped message was lost", 1101},
 		{"a lane's delay gap was asked for twice after its last genuine lateness", 1030},
+		{"one replayed message, then deliveries reported of nothing and a stall, excused a 50 s lateness", 3874},
 	} {
 		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, worldOptions{}) })
 	}
@@ -543,11 +545,12 @@ func (w *world) disabledSince(p int, at time.Duration) bool {
 	return ok && sp.to > at
 }
 
-// anyDisabledSince reports whether a producer was disabled at some time since at: the
-// session took deliveries then that it reports nothing of, and the machine cannot tell
-// where the span of a replayed message before them ended.
+// anyDisabledSince reports whether a producer was disabled at some time since at, or within
+// maxReplaySpan before it: the session took deliveries then that it reports nothing of, and
+// the machine cannot tell where the span of a replayed message before them ended, which it
+// counts up to maxReplaySpan.
 func (w *world) anyDisabledSince(at time.Duration) bool {
-	return w.disabledSince(pre, at) || w.disabledSince(live, at)
+	return w.disabledSince(pre, at-maxReplaySpan) || w.disabledSince(live, at-maxReplaySpan)
 }
 
 // loseQueue empties the session's queue: what it held is lost with it.

@@ -245,25 +245,56 @@ func heldLateAlive(f *feed) {
 }
 
 // A late alive held behind a replayed message that is reported after it is judged with that
-// message's time: the replay excuses it.
+// message's time: with it the replay excuses the alive, without it it would not.
 func TestReplay_HeldAliveIsJudgedWithTheReplayedMessageReportedAfterIt(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
 	id := f.recoverEvent(live)
 	f.acceptEvent(id)
 	f.live(1, pre, 0)
-	f.clock.advance(time.Second)
-	replayed := f.stamp() // a replayed message the session took, not settled yet
-	quietFor(f, 19*time.Second)
-	f.clock.advance(500 * time.Millisecond)
+	waitUnticked(f, 19*time.Second)
+	var last Stamp
+	for i := range 10 { // ten replayed messages, half a second each
+		last = f.stamp()
+		if i < 9 {
+			f.m.processed(sid(1), f.gen(1), live, last.Wall(), last.Wall(), last, id)
+		}
+		f.clock.advance(500 * time.Millisecond)
+	}
 	f.alive(pre)
-	heldLateAlive(f) // 19.5 s of its 25 s wait were the replayed message's
+	at := f.now().Add(-24800 * time.Millisecond) // 5 s of its wait were replay, 4 s reported yet
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, f.stamp(), true, true)
 	l := laneOf(f, 1, pre)
 	expect(t, l.lateSet, false, "not judged while held")
-	f.m.processed(sid(1), f.gen(1), live, replayed.Wall(), replayed.Wall(), replayed, id) // it settles
+	f.m.processed(sid(1), f.gen(1), live, last.Wall(), last.Wall(), last, id) // the last one settles
 	f.clock.advance(10 * time.Millisecond)
 	f.sessionAlive(1, live) // something taken after the alive, not held
 	expect(t, l.lateSet && !l.genuine, true, "judged with the replay: a start, not genuine")
+}
+
+// One replayed message counts for maxReplaySpan at most: a session that takes one and then
+// nothing the machine hears of (a disabled producer's deliveries, a stall, a lost queue) is
+// not replaying, and the lateness after it is genuine.
+func TestReplay_OneReplayedMessageCountsNoMoreThanItsBound(t *testing.T) {
+	for _, quiet := range []bool{false, true} {
+		t.Run(fmt.Sprintf("quiet lane %v", quiet), func(t *testing.T) {
+			f := upWith(t, all)
+			f.runWithAlives(30 * time.Second)
+			id := f.recoverEvent(live)
+			f.acceptEvent(id)
+			f.live(1, pre, 0)
+			f.processed(1, live, f.now().Add(-time.Hour), id)
+			l := laneOf(f, 1, pre)
+			if quiet {
+				quietFor(f, 30*time.Second) // the session takes nothing more
+				expect(t, l.lateSet && l.genuine, true, "the silence is genuine")
+				return
+			}
+			waitUnticked(f, 30*time.Second) // nothing the machine hears of
+			f.live(1, pre, 30*time.Second)
+			expect(t, l.lateSet && l.genuine, true, "genuine: one replayed message explains a second")
+		})
+	}
 }
 
 // At most maxHeld late alives wait for their judgement; beyond, the oldest is judged at once.
