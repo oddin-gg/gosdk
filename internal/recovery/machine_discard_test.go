@@ -83,8 +83,8 @@ func TestDiscard_DisabledDuringTheRecoveryAndEnabledBeforeTheMarkerIsTheSame(t *
 	f.cat.disabled[live] = true
 	f.m.recoveryDiscarded(sid(1), live, r.requestID)
 	delete(f.cat.disabled, live)
-	f.snapshotComplete(1, live, r.requestID)
-	// enabled, and its alive recent: it is asked for again at once
+	f.snapshotComplete(1, live, r.requestID) // no longer awaited: nothing
+	f.runWithAlives(2 * time.Second)
 	if f.lastSnapshot(live).requestID == r.requestID {
 		t.Fatal("the recovery was not asked again")
 	}
@@ -156,11 +156,15 @@ func TestDiscard_ProducerGapIsKeptAsTheSessionsOwnGap(t *testing.T) {
 	if f.m.byID[live].gap == nil {
 		t.Fatal("the producer has no gap of its own")
 	}
+	producerFrom := f.m.byID[live].gap.from
+	covers := f.m.byID[live].active.covers
 	f.cat.disabled[live] = true
 	f.m.recoveryDiscarded(sid(1), live, r.requestID)
 	f.complete(r, 1)
 	expect(t, f.m.byID[live].gap == nil, true, "the producer's gap, covered")
 	expect(t, f.laneGap(1, live), true, "the session's gap of its own")
+	expectTime(t, f.laneGapFrom(1, live), earlierOf(r.after, producerFrom), "where the session's gap starts")
+	expect(t, f.m.session(sid(1)).lane(live).gap.seq > covers, true, "the gap's number is later than what the recovery covers")
 	expectDown(t, f, live, true, "the live producer")
 }
 
@@ -215,7 +219,12 @@ func TestDiscard_ClientRecoveryStartIsKeptWhenTheRecoveryWasDropped(t *testing.T
 			f.m.recoveryDiscarded(sid(1), live, r.requestID)
 		}
 		f.complete(r, 1)
-		expect(t, f.m.byID[live].rewind != nil, discarded, "the client's recovery start still pending")
+		expect(t, f.m.byID[live].rewind == nil, true, "the client's recovery start, covered")
+		expect(t, f.laneGap(1, live), discarded, "the session's gap")
+		if discarded {
+			// the gap starts where the recovery did, which took the client's start in
+			expectTime(t, f.laneGapFrom(1, live), r.after, "where the gap starts")
+		}
 	}
 }
 
@@ -250,11 +259,14 @@ func TestDiscard_SessionWithNoGapOfItsOwnIsLeftOneFromTheStartOfTheRecovery(t *t
 	if f.m.byID[live].gap != nil || f.laneGap(2, live) {
 		t.Fatal("a gap is open that the scenario does not want")
 	}
+	covers := a.covers
 	f.accept(r)
 	f.snapshotComplete(1, live, r.requestID)
 	f.cat.disabled[live] = true
 	f.m.recoveryDiscarded(sid(2), live, r.requestID)
-	f.snapshotComplete(2, live, r.requestID)
+	expect(t, f.laneGap(2, live), true, "session 2's gap, at the report")
+	expect(t, f.m.session(sid(2)).lane(live).gap.seq > covers, true, "the gap's number is later than what the recovery covers")
+	f.snapshotComplete(2, live, r.requestID) // no longer awaited
 	expect(t, f.laneGap(1, live), false, "session 1's gap, which the recovery closed")
 	expect(t, f.laneGap(2, live), true, "session 2's gap, which the recovery did not close")
 	expectTime(t, f.laneGapFrom(2, live), r.after, "where session 2's gap starts")
@@ -289,9 +301,6 @@ func TestDiscard_ChannelLossAfterTheDropDoesNotEraseTheOlderGap(t *testing.T) {
 	f.m.recoveryDiscarded(sid(1), live, r.requestID)
 	f.snapshotComplete(1, live, r.requestID)
 	f.m.channelLost(sid(1))
-	if !f.laneGapFrom(1, live).After(producerFrom) {
-		t.Fatal("the loss did not open a newer gap")
-	}
 	f.snapshotComplete(2, live, r.requestID)
 	if f.inFlight(live) != 0 {
 		t.Fatal("the recovery did not end")
@@ -316,7 +325,6 @@ func TestDiscard_DuplicateMarkerAfterTheFirstDoesNotInvalidateTheSnapshot(t *tes
 	f.snapshotComplete(1, live, r.requestID)
 	f.cat.disabled[live] = true
 	f.m.recoveryDiscarded(sid(1), live, r.requestID) // the duplicate
-	expect(t, len(f.m.byID[live].active.discarded), 0, "sessions that dropped the recovery")
 	delete(f.cat.disabled, live)
 	f.snapshotComplete(2, live, r.requestID)
 	expect(t, f.laneGap(1, live), false, "session 1's gap, closed by the snapshot it received")
@@ -336,6 +344,27 @@ func TestDiscard_DuplicateMarkerOfAnEventRecoveryDoesNotFailIt(t *testing.T) {
 	f.m.recoveryDiscarded(sid(1), live, id)
 	f.snapshotComplete(2, live, id)
 	f.expectEnded(id, types.RecoveryStatusCompleted)
+}
+
+// The duplicate does not take the session out: with the other session dropping the recovery
+// next, the one that has it still completes it.
+func TestDiscard_EventRecoveryThatOneSessionHasAndTheOtherDroppedCompletes(t *testing.T) {
+	for _, duplicate := range []bool{false, true} {
+		f := newFeed(t)
+		f.open(1, all)
+		f.open(2, all)
+		f.startFeed()
+		f.bothUp(1, 2)
+		id := f.recoverEvent(live)
+		f.acceptEvent(id)
+		f.snapshotComplete(1, live, id)
+		f.cat.disabled[live] = true
+		if duplicate {
+			f.m.recoveryDiscarded(sid(1), live, id)
+		}
+		f.m.recoveryDiscarded(sid(2), live, id)
+		f.expectEnded(id, types.RecoveryStatusCompleted)
+	}
 }
 
 // The one session that dropped a recovery closes: the others received what it carried, so a
@@ -395,4 +424,197 @@ func TestDiscard_DroppedFullSnapshotLeavesAGapFromTheBeginning(t *testing.T) {
 	f.m.recoveryDiscarded(sid(2), live, r.requestID)
 	f.snapshotComplete(2, live, r.requestID)
 	expect(t, f.laneGapFrom(2, live).IsZero(), true, "session 2's gap starts from the beginning")
+}
+
+// A lane whose gap carries a pending reset's mark, a reset's mark and a loss: the gap that
+// asks for the dropped recovery again is no longer a pending reset's, and keeps the rest.
+func TestDiscard_LaneGapOfAPendingResetBecomesARealOneAndKeepsTheOtherMarks(t *testing.T) {
+	f, r := liveRecoveryInFlight(t)
+	l := f.m.session(sid(1)).lane(live)
+	start := f.now().Add(-time.Minute)
+	l.gap = f.m.openGap(nil, start, true)
+	l.gap.afterReset = true
+	l.hasLoss, l.lossFrom = true, start
+	covers := f.m.byID[live].active.covers
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	g := l.gap
+	if g == nil {
+		t.Fatal("no gap")
+	}
+	expect(t, g.pendingReset, false, "the gap is a pending reset's")
+	expect(t, g.afterReset, true, "the gap's reset mark")
+	expect(t, l.hasLoss, true, "the loss")
+	expectTime(t, l.lossFrom, start, "where the loss began")
+	expectTime(t, g.from, earlierOf(r.after, start), "where the gap starts")
+	expect(t, g.seq > covers, true, "the gap's number is later than what the recovery covers")
+}
+
+// A full snapshot is asked for from now less the initial snapshot interval when one is set: the
+// gap of the session that dropped it starts there, not at the zero time.
+func TestDiscard_DroppedFirstRecoveryWithAnInitialSnapshotIntervalStartsWhereItDid(t *testing.T) {
+	s := defaultSettings()
+	s.initialSnapshot = 30 * time.Minute
+	f := newFeedWith(t, s, statefulWindow)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	if r.after.IsZero() {
+		t.Fatal("the recovery is a full snapshot")
+	}
+	f.accept(r)
+	f.snapshotComplete(1, live, r.requestID)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(2), live, r.requestID)
+	expectTime(t, f.laneGapFrom(2, live), r.after, "where session 2's gap starts")
+}
+
+// The producer's own gap, older than the recovery window, is covered by a recovery that
+// asks from the window's floor; a lane with a newer gap that dropped it keeps the exact
+// older start, not the floor.
+func TestDiscard_CoveredProducerGapOlderThanTheWindowIsKeptExactlyByTheSessionThatDropped(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(time.Second)
+	old := f.now().Add(-4 * 24 * time.Hour)
+	f.m.byID[live].gap = f.m.openGap(nil, old, false)
+	f.m.session(sid(2)).lane(live).gap = f.m.openGap(nil, f.now().Add(-time.Hour), false)
+	f.m.markDown(f.m.byID[live], causeAliveIntervalViolation)
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	floor, _ := f.m.windowStart(f.m.byID[live])
+	expectTime(t, r.after, floor, "where the request starts")
+	expect(t, r.after.After(old), true, "the request starts after the older gap")
+	f.accept(r)
+	f.snapshotComplete(1, live, r.requestID)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(2), live, r.requestID)
+	expectTime(t, f.laneGapFrom(2, live), old, "where session 2's gap starts")
+	f.snapshotComplete(2, live, r.requestID)
+	expect(t, f.m.byID[live].gap == nil, true, "the producer's gap, covered")
+	expectTime(t, f.laneGapFrom(2, live), old, "where session 2's gap starts once the recovery ended")
+}
+
+// What a recovery does when nothing awaits it any more is the same whatever ended the wait.
+// The net's recovery is dropped for a disabled producer, the net's reset is cancelled, the
+// marker never comes, and the request is never answered or times out: the range is asked
+// again once the producer is enabled.
+func TestDiscard_NetRecoveryDroppedWhileDisabledIsAskedAgainWhateverEndsIt(t *testing.T) {
+	for _, how := range []string{"accepted", "timed out", "refused"} {
+		t.Run(how, func(t *testing.T) {
+			f := netWithResetPending(t)
+			r := f.lastSnapshot(live)
+			f.cat.disabled[live] = true
+			f.advance(time.Second) // the tick cancels the reset that waits for a disabled producer
+			expect(t, f.m.session(sid(1)).pending == nil, true, "the pending reset")
+			f.m.recoveryDiscarded(sid(1), live, r.requestID)
+			expect(t, f.laneGap(1, live), true, "the session's gap at the report")
+			switch how {
+			case "accepted":
+				f.accept(r)
+			case "timed out":
+				f.advance(10 * time.Minute)
+			case "refused":
+				f.refuse(r)
+			}
+			delete(f.cat.disabled, live)
+			asked := len(f.snapshots(live))
+			f.runWithAlives(2 * time.Minute)
+			if len(f.snapshots(live)) <= asked {
+				t.Fatal("the range was not asked for again")
+			}
+			expect(t, !f.laneGapFrom(1, live).After(r.after), true, "the gap starts no later than the recovery")
+			expectDown(t, f.feed, live, true, "the live producer until the second recovery completes")
+			f.complete(f.lastSnapshot(live), 1)
+			expectDown(t, f.feed, live, false, "the live producer once it completed")
+		})
+	}
+}
+
+// A takes the only gap and closes, B dropped the recovery: B's range is asked again and the
+// producer is not reported up, whichever of the marker and the timeout the machine handles
+// first.
+func TestDiscard_SessionHoldingTheOnlyGapClosesAndTheOtherDroppedTheRecovery(t *testing.T) {
+	for _, how := range []string{"marker", "timeout"} {
+		t.Run(how, func(t *testing.T) {
+			f := newFeed(t)
+			f.open(1, all)
+			f.open(2, all)
+			f.startFeed()
+			f.bothUp(1, 2)
+			f.advance(5 * time.Second)
+			f.m.channelLost(sid(1))
+			f.m.channelReopened(sid(1))
+			f.alive(live)
+			r := f.lastSnapshot(live)
+			f.accept(r)
+			f.cat.disabled[live] = true
+			f.m.recoveryDiscarded(sid(2), live, r.requestID)
+			f.close(1)
+			if how == "marker" {
+				f.snapshotComplete(2, live, r.requestID)
+			} else {
+				f.advance(10 * time.Minute)
+			}
+			expect(t, f.laneGap(2, live), true, "session 2's gap")
+			expectDown(t, f, live, true, "the live producer")
+			delete(f.cat.disabled, live)
+			asked := len(f.snapshots(live))
+			f.runWithAlives(2 * time.Minute)
+			if len(f.snapshots(live)) <= asked {
+				t.Fatal("the range was not asked for again")
+			}
+			expectDown(t, f, live, true, "the live producer while the second recovery is in flight")
+			f.complete(f.lastSnapshot(live), 2)
+			expectDown(t, f, live, false, "the live producer once it completed")
+		})
+	}
+}
+
+// The producer is up while the net asks for its recovery, is disabled while the snapshot
+// arrives and enabled before the marker: it is down until a recovery has reached the session.
+func TestDiscard_ProducerUpDuringANetPreflightIsDownOnceItsSnapshotWasDropped(t *testing.T) {
+	f := netWithResetPending(t)
+	r := f.lastSnapshot(live)
+	expectDown(t, f.feed, live, false, "the live producer during the preflight")
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	f.expectNotMade(1, live, "the drop")
+	delete(f.cat.disabled, live)
+	f.snapshotComplete(1, live, r.requestID)
+	f.advance(time.Second)
+	expectDown(t, f.feed, live, true, "the live producer after its snapshot was dropped")
+	expect(t, f.lastStatus(live).cause, causeRecoveryDiscarded, "the cause")
+	f.runWithAlives(2 * time.Minute)
+	expectDown(t, f.feed, live, true, "the live producer while the second recovery is in flight")
+	if f.lastSnapshot(live).requestID == r.requestID {
+		t.Fatal("no second recovery was asked for")
+	}
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f.feed, live, false, "the live producer once the second recovery completed")
+}
+
+// A producer that is up and enabled when the report is handled (the client enabled it again
+// before the machine got to it) is put down at once, not at the next tick.
+func TestDiscard_EnabledProducerIsPutDownAtTheReport(t *testing.T) {
+	f := netWithResetPending(t)
+	r := f.lastSnapshot(live)
+	expectDown(t, f.feed, live, false, "the live producer during the preflight")
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	expectDown(t, f.feed, live, true, "the live producer at the report")
+	expect(t, f.lastStatus(live).cause, causeRecoveryDiscarded, "the cause")
+}
+
+// A session whose channel is being reset has its recoveries given up and asked for again: a
+// report from it changes nothing.
+func TestDiscard_ReportOfASessionBeingResetChangesNothing(t *testing.T) {
+	f, r := liveRecoveryInFlight(t)
+	f.m.session(sid(1)).underway = 1
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	expect(t, f.m.byID[live].active.awaited[sid(1)], true, "the session still awaited")
 }

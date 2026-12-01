@@ -336,10 +336,6 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 	for _, l := range s.lanes {
 		t := m.byID[l.producer]
 		a := t.active
-		if a != nil {
-			// what it dropped no longer counts: the sessions left are those that were asked
-			delete(a.discarded, id)
-		}
 		if a != nil && a.awaited[id] {
 			delete(a.awaited, id)
 			seenAny := len(a.seen) > 0
@@ -360,7 +356,6 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		}
 		delete(e.awaited, id)
 		delete(e.seen, id)
-		delete(e.discarded, id)
 		// as for a recovery: with no snapshot_complete seen, and none left to wait
 		// for, the API's answer decides (a snapshot_complete seen has accepted it)
 		if e.allSeen() && e.accepted {
@@ -931,31 +926,77 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 
 // recoveryDiscarded says a session dropped a message of the recovery, or its
 // snapshot_complete, because the client had the producer disabled: what the recovery
-// sent never reached the client. The recovery then does not count as delivered to the
-// session: when it ends for it, its gaps stay and its checkpoint stays where it was,
-// and the producer is asked for again once it can be.
+// sent never reached the client. It is acted on here, not when the recovery ends, so
+// that no way a recovery ends needs to know: the session's lane gets the gap that asks
+// for it again at once, and the session is taken out of the recovery, which no longer
+// waits for its snapshot_complete and does not count as delivered to it.
+//
+// A session that has supplied its marker already has what the request sent, and a
+// duplicate dropped later says nothing against it; a session that is being reset, whose
+// recoveries are given up and asked for again, is left to that, as is a request that is
+// not in flight or not awaited from the session.
 func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 	t := m.byID[producerID]
-	if t == nil || requestID == 0 {
+	s := m.session(id)
+	if t == nil || s == nil || requestID == 0 || s.underway != 0 || s.lane(producerID) == nil {
 		return
 	}
-	// a session that has supplied its marker has what the request sent: a duplicate of
-	// the marker dropped later says nothing against it
-	if a := t.active; a != nil && a.requestID == requestID && a.awaited[id] {
-		if a.seen[id] {
-			return
+	if a := t.active; a != nil && a.requestID == requestID {
+		if a.awaited[id] && !a.seen[id] {
+			m.takeOutOfRecovery(t, a, s)
 		}
-		if a.discarded == nil {
-			a.discarded = make(map[uuid.UUID]bool)
-		}
-		a.discarded[id] = true
 		return
 	}
 	if e := m.eventRecoveries[requestID]; e != nil && e.producerID == producerID && e.awaited[id] && !e.seen[id] {
-		if e.discarded == nil {
-			e.discarded = make(map[uuid.UUID]bool)
-		}
-		e.discarded[id] = true
+		m.takeOutOfEventRecovery(e, s)
+	}
+}
+
+// takeOutOfRecovery leaves the session with a gap of its own that asks for the recovery
+// again, and stops the recovery waiting for it. What the readers of the recovery's
+// awaited and seen sessions then do for it: a later marker, duplicate or not, is
+// ignored (it is no awaited session); a lost channel gives nothing up for it (it
+// awaits nothing) and merges its loss into the gap; it counts for no witness of the
+// recovery, so a first recovery nobody else received leaves the producer as never
+// recovered; no deadline waits for it; and a reset of its own that asked for the
+// recovery is cancelled, as when it has what the recovery sent. When it was the last
+// session awaited, the recovery ends as it does when the last one closes, and counts no
+// failure: its gap, which no recovery in flight covers, asks again.
+func (m *machine) takeOutOfRecovery(t *track, a *active, s *session) {
+	mono := m.mono()
+	m.retryWhatWasDropped(t, a, s)
+	delete(a.awaited, s.id)
+	if p := s.pending; p != nil && p.asked[t.id] == a {
+		m.cancelResetQuietly(s, mono)
+	}
+	m.markDownForGaps(t)
+	m.log.Infof("Recovery %d of producer %d did not reach session %s: the producer was disabled while it arrived; its gap stays open and it is asked for again once the producer is enabled",
+		a.requestID, t.id, s.id)
+	if t.active == a && a.allSeen() && (a.accepted || len(a.seen) > 0) {
+		m.complete(t, a, mono)
+	}
+}
+
+// takeOutOfEventRecovery ends the event recovery for the session as not delivered. The
+// sessions still awaited go on; with none left it ends as failed, with the reason.
+func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
+	delete(e.awaited, s.id)
+	switch {
+	case len(e.awaited) == 0:
+		m.log.Infof("Event recovery %d of %s did not reach session %s: the producer was disabled while it arrived",
+			e.requestID, e.eventID.ToString(), s.id)
+		m.counters.eventAbandoned++
+		m.failEvent(e, types.RecoveryStatusFailed, errDiscarded)
+	case e.allSeen():
+		m.eventCompleted(e)
+	}
+}
+
+// markDownForGaps puts an enabled producer down that has a gap that keeps it down while
+// it is up: it stays down until a recovery has reached the session whose gap it is.
+func (m *machine) markDownForGaps(t *track) {
+	if !t.down && m.hasDownGaps(t) {
+		m.markDown(t, causeRecoveryDiscarded)
 	}
 }
 
@@ -984,6 +1025,10 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int) {
 			if t.active == a && a.allSeen() {
 				m.complete(t, a, m.mono())
 			}
+		} else if !a.accepted && s != nil {
+			// a session taken out of the recovery (it dropped it) changes nothing for itself,
+			// but its marker still says the API took the request
+			m.accepted(t, a, m.mono())
 		}
 		return
 	}
@@ -1403,11 +1448,10 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	t.active = nil
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
-	m.retryWhatWasDropped(t, a)
 	if t.gap != nil && t.gap.seq <= a.covers {
 		t.gap = nil
 	}
-	if t.rewind != nil && t.rewind.seq <= a.covers && len(a.discarded) == 0 {
+	if t.rewind != nil && t.rewind.seq <= a.covers {
 		t.rewind = nil
 	}
 	for _, s := range m.sessions {
@@ -1415,12 +1459,11 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		if l == nil {
 			continue
 		}
-		dropped := a.discarded[s.id]
-		if l.gap != nil && l.gap.seq <= a.covers && !dropped {
+		if l.gap != nil && l.gap.seq <= a.covers {
 			l.gap = nil
 			l.hasLoss = false
 		}
-		if a.seen[s.id] && !dropped {
+		if a.seen[s.id] {
 			// the snapshot is as of the request, and what came after was in the queue before it
 			l.checkpoint = laterOf(l.checkpoint, a.requestedAt)
 		}
@@ -1433,11 +1476,6 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	}
 	m.log.Infof("Recovery %d of producer %d completed in %d ms, for %v",
 		a.requestID, t.id, (mono - a.issuedMono).Milliseconds(), a.causes)
-	if len(a.discarded) > 0 {
-		m.log.Warnf("Recovery %d of producer %d did not reach %d session(s): the producer was disabled while it arrived, so what it sent was dropped; "+
-			"their gaps stay open and it is asked for again once the producer is enabled",
-			a.requestID, t.id, len(a.discarded))
-	}
 	if m.hasDownGaps(t) {
 		m.maybeRequest(t, mono)
 		return
@@ -1445,29 +1483,24 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	m.bringUp(t, causeRecoveryCompleted)
 }
 
-// retryWhatWasDropped leaves every session still open that dropped the recovery with a
-// gap of its own that asks for it again: from the earliest of where the recovery started
-// (the zero time, a full snapshot, is the earliest of all), where the producer's gap
-// started when the recovery covered it, and where the lane's own gap started. The gap
-// is merged with the lane's, so the earlier start is kept, and it has a new number, so
-// no recovery in flight covers it. It runs before the covered gaps are closed.
+// retryWhatWasDropped leaves the session's lane with a gap that asks for the recovery
+// again: from the earliest of where the recovery started (the zero time, a full
+// snapshot, is the earliest of all), where the producer's gap started when the recovery
+// covered it, and where the lane's own gap started. The gap is merged with the lane's, so
+// the earlier start is kept, and it has a new number, later than anything the recovery
+// covers, so it stays open when the recovery ends.
 //
 // What the lane's gap carries is kept: a reset's mark (the producer stays down for it
 // until a recovery has reached the session) and where a loss of the queue began (a start
 // the client sets later never replaces that). A pending reset's mark is cleared, as the
 // gap now stands for a recovery that is missing, not for a reset not made yet.
-func (m *machine) retryWhatWasDropped(t *track, a *active) {
-	for _, s := range m.sessions {
-		l := s.lane(t.id)
-		if l == nil || !a.discarded[s.id] {
-			continue
-		}
-		from := a.after
-		if t.gap != nil && t.gap.seq <= a.covers {
-			from = earlierOf(from, t.gap.from)
-		}
-		l.gap = m.openGap(l.gap, from, false)
+func (m *machine) retryWhatWasDropped(t *track, a *active, s *session) {
+	l := s.lane(t.id)
+	from := a.after
+	if t.gap != nil && t.gap.seq <= a.covers {
+		from = earlierOf(from, t.gap.from)
 	}
+	l.gap = m.openGap(l.gap, from, false)
 }
 
 // witnessed reports whether a session still open saw the recovery's
@@ -1476,7 +1509,7 @@ func (m *machine) retryWhatWasDropped(t *track, a *active) {
 // never recovered, so a session opened next starts from the client's seed.
 func (m *machine) witnessed(a *active) bool {
 	for id := range a.seen {
-		if m.session(id) != nil && !a.discarded[id] {
+		if m.session(id) != nil {
 			return true
 		}
 	}
@@ -1799,14 +1832,6 @@ func (m *machine) eventAnswered(e *eventActive, err error, mono time.Duration) {
 // eventCompleted says every awaited session has seen the event recovery's
 // snapshot_complete.
 func (m *machine) eventCompleted(e *eventActive) {
-	if len(e.discarded) > 0 {
-		// the client had the producer disabled while it arrived: nothing of it reached the client
-		m.log.Infof("Event recovery %d of %s did not reach %d session(s): the producer was disabled while it arrived",
-			e.requestID, e.eventID.ToString(), len(e.discarded))
-		m.counters.eventAbandoned++
-		m.failEvent(e, types.RecoveryStatusFailed, errDiscarded)
-		return
-	}
 	m.log.Infof("Event recovery %d of %s completed", e.requestID, e.eventID.ToString())
 	m.endEvent(e, types.RecoveryStatusCompleted, nil)
 }
@@ -2890,10 +2915,6 @@ type active struct {
 	// is on its way, or when it was asked for: its snapshot_complete is waited
 	// for this long after, at most.
 	heardAt time.Duration
-	// discarded are the sessions that dropped what it sent, or its snapshot_complete,
-	// because the client had the producer disabled: the snapshot did not reach the
-	// client, so the recovery does not count as delivered to them.
-	discarded map[uuid.UUID]bool
 }
 
 // allSeen reports whether every awaited session has seen the snapshot_complete.
@@ -2939,9 +2960,6 @@ type eventActive struct {
 	// something of it or queued ahead of it, or its first snapshot_complete: its
 	// snapshot_complete is waited for this long after, at most, once accepted.
 	heardAt time.Duration
-	// discarded are the sessions that dropped what it sent because the client had the
-	// producer disabled.
-	discarded map[uuid.UUID]bool
 }
 
 // allSeen reports whether every awaited session has seen the snapshot_complete.

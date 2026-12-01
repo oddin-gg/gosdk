@@ -200,6 +200,9 @@ const (
 	// causeSafetyNetReset: a session that was too far behind has its channel
 	// replaced, and what its queue held with it.
 	causeSafetyNetReset
+	// causeRecoveryDiscarded: a recovery's messages were dropped because the client had
+	// the producer disabled, so a session still misses what it sent.
+	causeRecoveryDiscarded
 )
 
 var causeDescriptions = map[statusCause]string{
@@ -215,6 +218,7 @@ var causeDescriptions = map[statusCause]string{
 	causeSessionOpened:          "a session opened that has a recovery to make",
 	causeRecoveryFailed:         "recovery failed too often in a row",
 	causeSafetyNetReset:         "a session too far behind was reset",
+	causeRecoveryDiscarded:      "a recovery was dropped while the producer was disabled",
 }
 
 // String is the cause in a few words, for the log.

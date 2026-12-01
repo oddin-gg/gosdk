@@ -60,6 +60,9 @@ func (m *machine) tick() {
 		}
 		t.disabledSeen = false
 		m.downWhileResetting(t)
+		// a gap a recovery dropped for a disabled producer opened while it could not be
+		// told: it is seen the first time the producer is enabled
+		m.markDownForGaps(t)
 		if a := t.active; a != nil {
 			if m.stalledAmong(a.awaited, a.seen, mono) {
 				// a session with a client message in processing for longer than the

@@ -369,3 +369,81 @@ func TestReportedCancel_GivenUpRecoveryWithNoDisabledProducerIsSilent(t *testing
 	f.expectNotMade(0, 0, "given up")
 	expect(t, f.logCount("did not reset session"), 0, "warnings")
 }
+
+// The net's asked recovery times out: the reset is not made, counted once with the timeout as
+// the reason, and the net waits (its backoff). With a producer the net asked for disabled, that
+// producer is the reason reported instead, once.
+func TestReportedCancel_TimeoutWithNoDisabledProducerIsCountedWithItsOwnReason(t *testing.T) {
+	f := netWithResetPending(t)
+	before := f.m.counters.timedOut
+	f.runWithAlives(6 * time.Minute)
+	expect(t, f.m.counters.timedOut > before, true, "a recovery timed out")
+	f.expectNotMade(1, 0, "timeout")
+	expect(t, f.logCount("ended before it: timed out"), 1, "warnings of the timeout")
+	expect(t, f.m.session(sid(1)).nextResetAt > f.m.mono(), true, "the net's backoff started")
+}
+
+func TestReportedCancel_TimeoutWithADisabledAskedProducerNamesTheProducer(t *testing.T) {
+	f := netWithResetPending(t)
+	a := f.m.byID[live].active
+	f.cat.disabled[live] = true
+	f.m.failed(f.m.byID[live], a, f.m.mono(), "no snapshot complete", endedTimedOut)
+	f.expectNotMade(1, live, "timeout with live disabled")
+	expect(t, f.logCount("ended before it: timed out"), 0, "warnings of the timeout")
+	expect(t, f.m.session(sid(1)).nextResetAt > f.m.mono(), true, "the net's backoff started")
+}
+
+// Each check of the last acceptance that cancels the reset reports a producer the net asked for
+// that is disabled instead of its own reason, once; with every producer enabled it reports its
+// own. (The check for another session's missing queue is behind the one for a producer that
+// cannot be asked, which includes it, and no sequence reaches it.)
+func TestReportedCancel_LastAcceptanceChecksNameADisabledAskedProducer(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		setup  func(f *netFeed)
+	}{
+		{"changed producer", "has no accepted recovery of the net's", func(f *netFeed) {
+			f.m.byID[pre].active = nil
+		}},
+		{"cannot be asked", "could not be asked for again after the reset", func(f *netFeed) {
+			f.m.byID[pre].retryAt = f.m.mono() + time.Hour
+		}},
+		{"offset lapsed", "has lapsed since the net asked", func(f *netFeed) {
+			tr := f.m.byID[pre]
+			tr.aliveInterval = time.Second
+			tr.lastAliveAt = f.m.mono() - 10*time.Second
+		}},
+		{"open gap", "has a gap open that its recovery", func(f *netFeed) {
+			f.m.byID[pre].gap = f.m.openGap(nil, f.now().Add(-time.Minute), false)
+		}},
+		{"checkpoint ahead", "lies after the producer's clock", func(f *netFeed) {
+			f.m.session(sid(1)).lane(pre).checkpoint = f.now().Add(time.Hour)
+		}},
+		{"outside the window", "reaches back past the producer's recovery window", func(f *netFeed) {
+			f.m.session(sid(1)).lane(pre).checkpoint = f.now().Add(-4 * 24 * time.Hour)
+		}},
+		{"window edge", "starts so near the edge", func(f *netFeed) {
+			f.m.session(sid(1)).pending.asked[pre].after = f.now().Add(-3 * 24 * time.Hour)
+		}},
+	}
+	for _, c := range cases {
+		for _, disabled := range []bool{false, true} {
+			t.Run(c.name+map[bool]string{false: ", all enabled", true: ", live disabled"}[disabled], func(t *testing.T) {
+				f := netWithResetPending(t)
+				c.setup(f)
+				if disabled {
+					f.cat.disabled[live] = true
+				}
+				f.lastAcceptanceNow()
+				if disabled {
+					f.expectNotMade(1, live, c.name)
+					expect(t, f.logCount(c.reason), 0, c.name+": warnings of its own reason")
+				} else {
+					f.expectNotMade(1, 0, c.name)
+					expect(t, f.logCount(c.reason), 1, c.name+": warnings of its own reason")
+				}
+			})
+		}
+	}
+}
