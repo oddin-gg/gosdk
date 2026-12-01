@@ -910,6 +910,29 @@ func TestMachineEvents_SessionClosingBeforeTheApiAnswersAnEventRecoveryLeavesThe
 	f.expectNoEventState()
 }
 
+// The only session an event recovery awaited closes before the API answers, and the client
+// asks for the same event again from a session opened since: the request in flight awaits no
+// session, and its snapshot may have gone before the new session's queue was bound, so the
+// ask is a new request, which the new session awaits and completes; the old one fails.
+func TestMachineEvents_SameEventAskedAgainAfterItsOnlySessionClosedIsANewRequest(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	first := f.recoverEvent(live)
+	f.close(1)
+	f.open(2, all)
+	again := f.recoverEvent(live)
+	if again == first {
+		t.Fatalf("the ask joined request %d, which no session awaits", first)
+	}
+	expect(t, len(f.eventsAsked()), 2, "event recoveries asked for")
+	f.acceptEvent(first)
+	f.expectNotAwaited(first)
+	f.acceptEvent(again)
+	f.snapshotComplete(2, live, again)
+	f.expectEnded(again, completed)
+}
+
 // The only session an event recovery awaited closes after the API accepted it, before its
 // snapshot_complete: none is left to see it, and it ends failed, not completed.
 func TestMachineEvents_EventRecoveryWhoseOnlyAwaitedSessionClosesUnseenFails(t *testing.T) {

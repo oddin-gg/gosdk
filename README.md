@@ -439,7 +439,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   snapshot complete, so nothing says it arrived", once the API has accepted it. A producer going down for any other reason (a
   processing delay, an alive interval, an unsubscribed alive) does not end it. One asked for while a subscription
   is waiting for its queue to be bound waits for it. At most 128 per producer are
-  pending; an identical request while one is in flight is that one.
+  pending; an identical request while one is in flight is that one, unless no
+  subscription awaits that one any more: then it is a new request.
 - **The safety net.** A subscription whose live messages stay older than
   `WithStaleMessageLimit` (default 2 minutes, by the producer's clock, measured
   against the offset taken from its alives) for `WithStaleMessageWindow` (default

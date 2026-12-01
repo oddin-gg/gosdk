@@ -2180,7 +2180,8 @@ var (
 // the producer has maxPendingEventRecoveries in flight. A producer the catalog
 // has disabled is not refused: the request is the client's, whatever the
 // producer's state. A request for an event and kind that is
-// in flight, or waiting for a channel, is that one: it gets its id. The
+// in flight, or waiting for a channel, is that one: it gets its id, unless no session
+// awaits the one in flight any more and none saw its snapshot_complete. The
 // outcome comes through the outbox, whenever it is: a refusal here is no
 // outcome, the caller has no recovery.
 func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool) (int, error) {
@@ -2192,7 +2193,11 @@ func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool)
 		return 0, fmt.Errorf("recovery: unknown producer %d", producerID)
 	}
 	for _, e := range m.eventRecoveries {
-		if e.producerID == producerID && e.eventID == eventID && e.stateful == stateful {
+		// one no session awaits any more, and none saw, is not joined: its snapshot may have
+		// gone before a session opened since was bound, and it ends failed (eventNotAwaited);
+		// the ask is a new request, which the sessions that receive the producer now await
+		if e.producerID == producerID && e.eventID == eventID && e.stateful == stateful &&
+			(len(e.awaited) > 0 || e.seenAny) {
 			return e.requestID, nil
 		}
 	}
