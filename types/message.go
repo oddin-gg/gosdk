@@ -69,6 +69,12 @@ type WithEvent interface {
 	Event() interface{}
 }
 
+// WithEventID stays set when a failed event build leaves Event() nil,
+// so consumers can still route settlements and cancels.
+type WithEventID interface {
+	EventID() URN
+}
+
 // EventMessage is the top-level tagged union of every parsed feed
 // message type. Exactly one field is non-nil per envelope; consumers
 // branch with simple `if env.OddsChange != nil` checks instead of
@@ -99,6 +105,7 @@ type EventMessage struct {
 type OddsChange interface {
 	RequestMessage
 	WithEvent
+	WithEventID
 	Markets() []MarketWithOdds
 }
 
@@ -138,6 +145,7 @@ func (BetStopMarker) isBetStop() {}
 type BetStop interface {
 	RequestMessage
 	WithEvent
+	WithEventID
 	isBetStop()
 }
 
@@ -145,6 +153,7 @@ type BetStop interface {
 type BetSettlement interface {
 	RequestMessage
 	WithEvent
+	WithEventID
 	Markets() []MarketWithSettlement
 }
 
@@ -152,6 +161,7 @@ type BetSettlement interface {
 type BetCancel interface {
 	RequestMessage
 	WithEvent
+	WithEventID
 	StartTime() *time.Time
 	EndTime() *time.Time
 	Markets() []MarketCancel
@@ -175,6 +185,7 @@ const (
 type FixtureChangeMessage interface {
 	RequestMessage
 	WithEvent
+	WithEventID
 	ChangeType() FixtureChangeType
 }
 
@@ -182,6 +193,7 @@ type FixtureChangeMessage interface {
 type RollbackBetSettlement interface {
 	RequestMessage
 	WithEvent
+	WithEventID
 	RolledBackSettledMarkets() []Market
 }
 
@@ -189,6 +201,7 @@ type RollbackBetSettlement interface {
 type RollbackBetCancel interface {
 	RequestMessage
 	WithEvent
+	WithEventID
 	StartTime() *time.Time
 	EndTime() *time.Time
 	RolledBackCanceledMarkets() []Market
