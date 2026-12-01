@@ -1205,8 +1205,9 @@ is achieved structurally instead:
   recovery in flight covers. A late start folded into a gap the safety net opened for its
   reset (from the lane's start, so from the late start too) keeps that gap the net's, so
   the net's own request does not cancel its reset; the gap, `fromLate`, keeps the producer
-  down meanwhile, and a reset not made (`dropPending`) leaves it a delay gap of the lane,
-  not deleted with the net's part. `lateAgain` records the start it
+  down meanwhile, and a reset not made (`dropPending`) gives it back to the lane's late
+  start (`lateFound`, genuine), not deleted with the net's part and not a gap that a request
+  before the next tick could send into the backlog of a lane late again. `lateAgain` records the start it
   uses as the lane's `lossFrom`, as a lost queue does, so a seed the client sets before
   the first recovery completed does not move it.
   The lateness of a delivery is the message's own timestamp against the producer's clock:

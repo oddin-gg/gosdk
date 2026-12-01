@@ -566,8 +566,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   resume point, before them; a lost queue also before what its deliveries not reported yet
   could still prove; the samples still queued as the SDK closes, and one taken off the queue
   just as it closes, are read for a late one that does. A genuine late start that the safety
-  net's gap took in, when the net asks before a reset, keeps the producer down, and stays a
-  delay gap of the subscription if the reset is not made. Lateness is judged by the message's own
+  net's gap took in, when the net asks before a reset, keeps the producer down, and is the
+  subscription's late start again if the reset is not made, asked for once it is on time. Lateness is judged by the message's own
   timestamp against the producer's clock, which the feed is trusted to set, as
   everywhere else here: a message stamped long before it is published looks late and
   costs one recovery of the producer when the subscription is next on time, at most
