@@ -1558,13 +1558,18 @@ func (m *machine) request(t *track, mono time.Duration) {
 const whyFirstFoundLate = "where the session was first found late"
 
 // holdLanesAt lowers what the producer's lanes hold after point, the producer's now
-// a recovery is asked at, to it: a client's start a lane took before the producer's
-// clock was known (an alive behind the SDK's clock says it later), or a point the
-// producer's clock has fallen behind since. The recovery is capped there (capped),
-// and the lanes hold what it covers: a completion moves no checkpoint back, and one
-// kept ahead of the request would start a later loss's gap where the recovery did not
-// reach, and the resume point with it.
+// a recovery is asked at, to it, and the start of the producer's own gap: a client's
+// start a lane took before the producer's clock was known (an alive behind the SDK's
+// clock says it later), or a point the producer's clock has fallen behind since. The
+// recovery is capped there (capped), and the lanes hold what it covers: a completion
+// moves no checkpoint back, and one kept ahead of the request would start a later
+// loss's gap where the recovery did not reach, and the resume point with it; a gap
+// kept ahead of it would have a recovery asked for again, after a refusal, start
+// where the producer's clock is then, past what the first one asked for.
 func (m *machine) holdLanesAt(t *track, point time.Time) {
+	if t.gap != nil && t.gap.from.After(point) {
+		t.gap.from = point
+	}
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {

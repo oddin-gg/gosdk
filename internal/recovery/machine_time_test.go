@@ -1546,3 +1546,26 @@ func TestMachineTime_SessionOpenedLaterStartsNoLaterThanTheSDKsClock(t *testing.
 	cp, _ := f.checkpoint(2, pre)
 	expectTime(t, cp, f.now(), "the checkpoint of the session opened later")
 }
+
+// The producer's clock steps back behind its last subscribed alive, and an unsubscribed
+// alive opens its gap from there: the recovery is capped at the producer's now, and when
+// the API refuses it, the one asked for again starts where the first did, not at the
+// producer's now at the retry.
+func TestMachineTime_RetryOfAProducerGapCappedAtTheProducersNowStartsWhereTheFirstDid(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(10 * time.Second)
+	f.alive(pre)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -30*time.Second, false)
+	first := f.lastSnapshot(pre)
+	expectTime(t, first.after, f.now().Add(-30*time.Second), "the first recovery, at the producer's now")
+	f.refuse(first)
+	f.clock.advance(6 * time.Second)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	f.m.tick()
+	again := f.lastSnapshot(pre)
+	if again.requestID == first.requestID {
+		t.Fatal("no recovery asked for again")
+	}
+	expectTime(t, again.after, first.after, "the recovery asked for again")
+}
