@@ -1131,7 +1131,16 @@ func (c *ChannelConsumer) consume(ctx context.Context, deliveries <-chan amqp.De
 // epoch is the reset count of the channel generation the delivery came from:
 // a Reset that closes that channel, also while the delivery is in hand, moves
 // the count past it.
-func (c *ChannelConsumer) ackFunc(d amqp.Delivery, epoch uint64) func() {
+//
+// The closure holds only the acknowledger, the delivery tag and the routing
+// key, never the delivery: the received body stays out of reach of an
+// envelope that waits in the subscription buffer, however large it is.
+func (c *ChannelConsumer) ackFunc(delivered amqp.Delivery, epoch uint64) func() {
+	d := amqp.Delivery{
+		Acknowledger: delivered.Acknowledger,
+		DeliveryTag:  delivered.DeliveryTag,
+		RoutingKey:   delivered.RoutingKey,
+	}
 	return func() {
 		defer c.settleOne() // settle: terminal disposition reached
 		// Serialize against the graceful-teardown Close (see ackMu). If
@@ -1211,8 +1220,9 @@ func (c *ChannelConsumer) admit(ctx context.Context, reset <-chan struct{}, d am
 // decode path keeps the full body too). A body OVER the cap is truncated
 // to a COPIED oversizedRetainBytes prefix: the copy both bounds retention
 // and severs the (possibly multi-megabyte, upstream-controlled) backing
-// array so it stays garbage-collectable even though RawMessage() clones
-// per call. The malformed-route path reaches this BEFORE feedXML.Decode's
+// array, so that nothing the envelope holds - not its ack closure either,
+// which keeps only the acknowledger, tag and route - reaches it, and it is
+// garbage-collectable even though RawMessage() clones per call. The malformed-route path reaches this BEFORE feedXML.Decode's
 // size gate, so without the explicit length check an oversized body there
 // would bypass the 8 MiB robustness boundary entirely.
 func retainedBody(body []byte) []byte {
@@ -1220,6 +1230,33 @@ func retainedBody(body []byte) []byte {
 		return append([]byte(nil), body[:min(len(body), oversizedRetainBytes)]...)
 	}
 	return body
+}
+
+// deliveryBody returns the bytes of a delivery that everything after it
+// parses: the body as it is, or - for the content encoding gzip - the
+// decoded body (see feedXML.GunzipBody).
+//
+// rawOnError is what an unparsable envelope keeps when the body cannot be
+// used. Without an error it is body bounded by retainedBody. For a gzip
+// body that cannot be decoded it is the bytes as received, bounded the same
+// way; for a gzip body whose decoded size is over the cap it is the
+// retained prefix of the decoded bytes, exactly what the plain twin of that
+// body retains.
+func (c *ChannelConsumer) deliveryBody(d amqp.Delivery) (body, rawOnError []byte, err error) {
+	if len(d.Body) == 0 || !feedXML.IsGzipEncoding(d.ContentEncoding) {
+		return d.Body, retainedBody(d.Body), nil
+	}
+	decoded, err := feedXML.GunzipBody(d.Body)
+	switch {
+	case err == nil:
+		return decoded, retainedBody(decoded), nil
+	case errors.Is(err, feedXML.ErrPayloadTooLarge) && len(decoded) > 0:
+		// Decoded over the limit: body is the decoded prefix (limit+1
+		// bytes), which the caller previews in its log like a plain body.
+		return decoded, retainedBody(decoded), err
+	default:
+		return d.Body, retainedBody(d.Body), err
+	}
 }
 
 // processDelivery decodes a single AMQP delivery into a *types.QueueMessage.
@@ -1251,6 +1288,22 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 		Received: time.Now(),
 	}
 
+	// A body marked gzip is decoded here, before anything reads it: every
+	// delivery of the feed consumer passes through this function, and
+	// everything below (the XML decoder, the raw message on the public
+	// envelopes, replay) works on body. A body that cannot be decoded keeps
+	// the bytes as received (bodyErr is set, see below).
+	body, rawOnError, bodyErr := c.deliveryBody(d)
+	// What a log line says about a body that was read: the bounded escaped
+	// prefix of the (decoded) body, as for a plain body; a gzip delivery adds
+	// the size received.
+	bodyLog := func() string { return utils.PayloadPreview(body) }
+	if len(d.Body) > 0 && feedXML.IsGzipEncoding(d.ContentEncoding) {
+		bodyLog = func() string {
+			return utils.PayloadPreview(body) + fmt.Sprintf(" gzip received=%d", len(d.Body))
+		}
+	}
+
 	routingKeyInfo, err := c.parseRoute(d.RoutingKey)
 	if err != nil {
 		c.logger.WithError(err).Errorf("failed to parse route %s", utils.RoutePreview(d.RoutingKey))
@@ -1271,7 +1324,7 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 		return &types.QueueMessage{
 			UnparsableMessage: c.feedMessageFactory.BuildUnparsableMessage(ctx, &types.FeedMessage{
 				BasicFeedMessage: types.BasicFeedMessage{
-					RawMessage: retainedBody(d.Body),
+					RawMessage: rawOnError,
 					RoutingKey: &types.RoutingKeyInfo{FullRoutingKey: d.RoutingKey},
 					Timestamp:  timestamp,
 				},
@@ -1281,13 +1334,21 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 
 	queueMessage := &types.QueueMessage{}
 
-	if len(d.Body) == 0 {
-		c.logger.Warnf("received message without proper body from %s", utils.RoutePreview(d.RoutingKey))
-		// No XML to read Created from; leave it zero. Sent stays as the
-		// AMQP delivery timestamp (or zero if the broker didn't supply one).
+	if bodyErr != nil {
+		// Bounded diagnostics. Same event, level and ack behaviour as an
+		// unparsable plain body.
+		if errors.Is(bodyErr, feedXML.ErrPayloadTooLarge) && len(d.Body) <= feedXML.MaxFeedMessageBytes {
+			// Decoded over the limit: what the plain path logs for a body
+			// over the limit - the bounded preview - of the decoded prefix.
+			c.logger.WithField("err", utils.ErrorPreview(bodyErr)).Errorf("failed to unmarshall route %s %s", utils.RoutePreview(d.RoutingKey), bodyLog())
+		} else {
+			// Could not be decoded: reason, route and size only, nothing
+			// of the body.
+			c.logger.WithField("err", utils.ErrorPreview(bodyErr)).Errorf("failed to decode gzip body route %s (%d bytes received)", utils.RoutePreview(d.RoutingKey), len(d.Body))
+		}
 		queueMessage.UnparsableMessage = c.feedMessageFactory.BuildUnparsableMessage(ctx, &types.FeedMessage{
 			BasicFeedMessage: types.BasicFeedMessage{
-				RawMessage: d.Body,
+				RawMessage: rawOnError,
 				RoutingKey: routingKeyInfo,
 				Timestamp:  timestamp,
 			},
@@ -1295,16 +1356,30 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 		return queueMessage
 	}
 
-	message, err := feedXML.Decode(d.Body)
+	if len(body) == 0 {
+		c.logger.Warnf("received message without proper body from %s", utils.RoutePreview(d.RoutingKey))
+		// No XML to read Created from; leave it zero. Sent stays as the
+		// AMQP delivery timestamp (or zero if the broker didn't supply one).
+		queueMessage.UnparsableMessage = c.feedMessageFactory.BuildUnparsableMessage(ctx, &types.FeedMessage{
+			BasicFeedMessage: types.BasicFeedMessage{
+				RawMessage: body,
+				RoutingKey: routingKeyInfo,
+				Timestamp:  timestamp,
+			},
+		})
+		return queueMessage
+	}
+
+	message, err := feedXML.Decode(body)
 	if err != nil {
 		// Bounded diagnostics only — the body is untrusted and unbounded
 		// (see utils.PayloadPreview); the full bytes stay available to
 		// consumers on the UnparsableMessage below.
 		switch {
 		case errors.Is(err, feedXML.ErrUnknownMessage):
-			c.logger.Errorf("unknown message - route %s %s", utils.RoutePreview(d.RoutingKey), utils.PayloadPreview(d.Body))
+			c.logger.Errorf("unknown message - route %s %s", utils.RoutePreview(d.RoutingKey), bodyLog())
 		default:
-			c.logger.WithError(err).Errorf("failed to unmarshall route %s %s", utils.RoutePreview(d.RoutingKey), utils.PayloadPreview(d.Body))
+			c.logger.WithField("err", utils.ErrorPreview(err)).Errorf("failed to unmarshall route %s %s", utils.RoutePreview(d.RoutingKey), bodyLog())
 		}
 		// Decode failed — XML timestamp unavailable. Same shape as the
 		// empty-body branch. retainedBody truncates + copies an oversized
@@ -1314,7 +1389,7 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 		// the diagnostic log above already records the full length.
 		queueMessage.UnparsableMessage = c.feedMessageFactory.BuildUnparsableMessage(ctx, &types.FeedMessage{
 			BasicFeedMessage: types.BasicFeedMessage{
-				RawMessage: retainedBody(d.Body),
+				RawMessage: retainedBody(body),
 				RoutingKey: routingKeyInfo,
 				Timestamp:  timestamp,
 			},
@@ -1333,10 +1408,10 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 	// attached, so cache invalidation and event enrichment never run
 	// under the wrong identity.
 	if verr := validateRouteIdentity(routingKeyInfo, message); verr != nil {
-		c.logger.WithError(verr).Errorf("route/payload identity mismatch - route %s %s", utils.RoutePreview(d.RoutingKey), utils.PayloadPreview(d.Body))
+		c.logger.WithField("err", utils.ErrorPreview(verr)).Errorf("route/payload identity mismatch - route %s %s", utils.RoutePreview(d.RoutingKey), bodyLog())
 		queueMessage.UnparsableMessage = c.feedMessageFactory.BuildUnparsableMessage(ctx, &types.FeedMessage{
 			BasicFeedMessage: types.BasicFeedMessage{
-				RawMessage: retainedBody(d.Body),
+				RawMessage: retainedBody(body),
 				RoutingKey: routingKeyInfo,
 				Timestamp:  timestamp,
 			},
@@ -1356,10 +1431,10 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 	// ACKed (never redelivered) but carrying NO decoded Message, so none
 	// of that processing runs under an unvalidated identity/payload.
 	if verr := validateDecodedMessage(routingKeyInfo, message); verr != nil {
-		c.logger.WithError(verr).Errorf("feed message failed required-attribute validation - route %s %s", utils.RoutePreview(d.RoutingKey), utils.PayloadPreview(d.Body))
+		c.logger.WithField("err", utils.ErrorPreview(verr)).Errorf("feed message failed required-attribute validation - route %s %s", utils.RoutePreview(d.RoutingKey), bodyLog())
 		queueMessage.UnparsableMessage = c.feedMessageFactory.BuildUnparsableMessage(ctx, &types.FeedMessage{
 			BasicFeedMessage: types.BasicFeedMessage{
-				RawMessage: retainedBody(d.Body),
+				RawMessage: retainedBody(body),
 				RoutingKey: routingKeyInfo,
 				Timestamp:  timestamp,
 			},
@@ -1376,7 +1451,7 @@ func (c *ChannelConsumer) processDelivery(ctx context.Context, d amqp.Delivery) 
 	}
 	timestamp.Published = time.Now()
 	basicMessage := types.BasicFeedMessage{
-		RawMessage: d.Body,
+		RawMessage: body,
 		RoutingKey: routingKeyInfo,
 		Timestamp:  timestamp,
 	}

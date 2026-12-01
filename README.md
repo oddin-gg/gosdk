@@ -594,6 +594,41 @@ What a client that relied on the earlier behaviour will see differently:
   alive-inactivity check. Is: a second, and the inactivity check counts from the
   opening of the feed.
 
+### Message bodies
+
+A message body is limited to 8 MiB. From the next version on the SDK also accepts
+gzip-encoded bodies: a delivery whose AMQP content encoding is `gzip` (compared
+without regard to case, surrounding white space ignored) is decoded before
+anything reads it, and everything downstream, including the raw message of the
+envelopes, holds the decoded bytes. The body must be exactly one gzip member with
+nothing after it, and its decoded size must be within the message size limit.
+Any other content encoding leaves the body as it is. A gzip body that is damaged,
+cut short, holds more than one member or trailing bytes, or decodes to more than
+the limit is delivered as an unparsable message, like a malformed plain body. Both
+sizes are checked: a body received over the limit is not decoded and its raw
+message holds the first 64 KiB of the bytes as received; a body that decodes to
+more than the limit has a raw message of the first 64 KiB of the decoded bytes
+(as a plain body over the limit has); any other gzip failure keeps the bytes as
+received. The log line of a gzip body that cannot be decoded holds the route, the size
+received and the reason, nothing of the body; once a body is decoded its log
+lines are those of a plain body (a bounded escaped preview of the decoded bytes,
+plus the size received), and an error derived from a body is cut to a few
+hundred bytes.
+
+Two limits of the decoder: a gzip member whose header carries a file name or a
+comment longer than 511 bytes (Go's gzip reader keeps them in a 512-byte buffer,
+terminator included) is reported unparsable; the feed's writer sets neither
+field. And the size limit is on bytes, not on the number of XML elements: a body
+within the limit that holds a very large number of elements costs the memory of
+decoding it, a plain body as much as a gzip one; the feed is trusted not to send
+one.
+
+An unparsable message within the limit keeps its whole raw message, so a body of
+almost 8 MiB that cannot be parsed is retained whole, a gzip one included: the
+feed is trusted not to send such bodies. A reader that stops reading while the
+subscription buffer (256 messages by default) fills could hold about 2 GiB that
+way, from a few MiB of gzip traffic on the wire.
+
 ### Memory bound
 
 The per-entity caches are size-capped LRUs with a 12 h TTL; none of the

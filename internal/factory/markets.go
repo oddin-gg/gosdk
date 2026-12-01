@@ -3,9 +3,11 @@ package factory
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 
 	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
 	log "github.com/oddin-gg/gosdk/internal/log"
+	"github.com/oddin-gg/gosdk/internal/utils"
 	"github.com/oddin-gg/gosdk/types"
 )
 
@@ -25,7 +27,18 @@ type MarketFactory struct {
 	// positive polarity made those literals emit nameless markets.
 	skipNameResolution bool
 	logger             *log.Logger
+	// badSpecifiers counts the calls that found malformed specifier
+	// fragments. It is a pointer so that every copy of the factory (the
+	// methods take it by value) shares one counter, and an atomic so that
+	// concurrent message builds can count without a lock. nil (a struct
+	// literal in a test) counts every call as the first.
+	badSpecifiers *atomic.Int64
 }
+
+// badSpecifiersLogEvery: of the calls that found malformed specifiers, the
+// first and then every this many-th is logged at warn level, the rest at
+// debug level.
+const badSpecifiersLogEvery = 1000
 
 // BuildMarket ...
 func (m MarketFactory) BuildMarket(ctx context.Context, event interface{}, market *feedXML.MarketAttributes) types.Market {
@@ -98,8 +111,14 @@ func (m MarketFactory) extractSpecifiers(specifiers *string) map[string]string {
 	if specifiers == nil || len(*specifiers) == 0 {
 		return result
 	}
-	parts := strings.Split(*specifiers, "|")
-	for _, part := range parts {
+	// Malformed fragments are counted, and reported once per call, with a
+	// bounded escaped preview of the first: a specifiers value is
+	// publisher-controlled and may hold any number of fragments of any size.
+	// SplitSeq yields the fragments one at a time, so a value of millions of
+	// separators does not allocate a slice of them.
+	var bad int
+	var firstBad string
+	for part := range strings.SplitSeq(*specifiers, "|") {
 		// strings.Cut splits on the FIRST '=' so a specifier value
 		// containing '=' (e.g. an opaque base64-ish payload from a
 		// future protocol revision) is preserved verbatim. Pre-v2.24
@@ -107,12 +126,34 @@ func (m MarketFactory) extractSpecifiers(specifiers *string) map[string]string {
 		// length check rejected the whole specifier.
 		key, value, ok := strings.Cut(part, "=")
 		if !ok || key == "" {
-			m.logger.Warnf("bad specifier %s", part)
+			if bad == 0 {
+				firstBad = part
+			}
+			bad++
 			continue
 		}
 		result[key] = value
 	}
+	if bad > 0 {
+		m.reportBadSpecifiers(bad, firstBad)
+	}
 	return result
+}
+
+// reportBadSpecifiers logs one call that found malformed fragments: at warn
+// level for the first such call and every thousandth after it, with the
+// running count, at debug level otherwise (a feed that repeats a bad
+// specifier on every market would flood the log).
+func (m MarketFactory) reportBadSpecifiers(bad int, first string) {
+	count := int64(1)
+	if m.badSpecifiers != nil {
+		count = m.badSpecifiers.Add(1)
+	}
+	if count == 1 || count%badSpecifiersLogEvery == 0 {
+		m.logger.Warnf("bad specifiers (%d calls so far): %d malformed fragment(s), first %s", count, bad, utils.IdentifierPreview(first))
+		return
+	}
+	m.logger.Debugf("bad specifiers: %d malformed fragment(s), first %s", bad, utils.IdentifierPreview(first))
 }
 
 func (m MarketFactory) buildOutcomeOdds(ctx context.Context, outcome feedXML.Outcome, md types.MarketData) types.OutcomeOdds {
@@ -241,6 +282,7 @@ func NewMarketFactory(marketDataFactory *MarketDataFactory, locales []types.Loca
 		locales:            locales,
 		skipNameResolution: !resolveNames,
 		logger:             logger,
+		badSpecifiers:      new(atomic.Int64),
 	}
 }
 

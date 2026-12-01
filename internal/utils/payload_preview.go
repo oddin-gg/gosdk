@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 // payloadPreviewBytes bounds the escaped payload prefix included in
@@ -73,6 +75,58 @@ func IdentifierPreview(id string) string {
 		truncated = "…"
 	}
 	return fmt.Sprintf("%s%s (len=%d)", strconv.Quote(prefix), truncated, len(id))
+}
+
+// errorPreviewBytes bounds the escaped error text included in a log line.
+const errorPreviewBytes = 256
+
+// previewError is the bounded form of an error derived from an untrusted
+// payload: its text is already cut and escaped.
+type previewError struct{ text string }
+
+func (e previewError) Error() string { return e.text }
+
+// ErrorPreview renders an error derived from an untrusted payload for
+// logging, as an error value whose Error() is the error text cut to
+// errorPreviewBytes bytes, with the full length appended when it was cut.
+// Decoder errors can carry a whole attribute value (a strconv.NumError holds
+// its input), and the payload may be up to the feed message size limit, so
+// logging err itself is unbounded. Control and non-printable characters and
+// invalid UTF-8 are escaped (as strconv.Quote does) so that CR/LF or
+// terminal escapes cannot forge log lines, also in a handler that writes
+// strings as they are; quotes are left alone, as a logging handler quotes
+// the value itself. Returns nil for a nil error.
+func ErrorPreview(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	suffix := ""
+	if len(msg) > errorPreviewBytes {
+		suffix = fmt.Sprintf("… (len=%d)", len(msg))
+		msg = msg[:errorPreviewBytes]
+	}
+	return previewError{escapeUnprintable(msg) + suffix}
+}
+
+// escapeUnprintable escapes what strconv.Quote would escape, except the
+// double quote.
+func escapeUnprintable(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+		case r == '"' || (r != '\\' && strconv.IsPrint(r)):
+			b.WriteRune(r)
+		default:
+			q := strconv.QuoteRune(r) // 'x' with its quotes
+			b.WriteString(q[1 : len(q)-1])
+		}
+		i += size
+	}
+	return b.String()
 }
 
 // EnsureXMLEOF consumes dec's remaining token stream, permitting only

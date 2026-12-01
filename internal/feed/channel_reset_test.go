@@ -931,6 +931,23 @@ func TestChannelReset_ALossWithAParkedHandoffIsAsBefore(t *testing.T) {
 // to that channel: its later ack on the closed channel is debug only. The
 // close is held open, so the delivery is taken after Reset moved the count.
 func TestChannelReset_ADeliveryTakenWhileTheOldChannelCloses_AcksAtDebugOnly(t *testing.T) {
+	lateAckOfDeliveryTakenDuringReset(t, func() amqp.Delivery { return testDelivery(closedChannelAcknowledger{}) })
+}
+
+// A gzip delivery taken on a channel that is then reset behaves as a plain one
+// does: it is decoded and handed on as an envelope, and its late ack is debug
+// only.
+func TestChannelReset_AGzipDeliveryTakenWhileTheOldChannelCloses_AcksAtDebugOnly(t *testing.T) {
+	lateAckOfDeliveryTakenDuringReset(t, func() amqp.Delivery {
+		d := testDelivery(closedChannelAcknowledger{})
+		d.ContentEncoding = "gzip"
+		d.Body = gzipBytes(t, d.Body)
+		return d
+	})
+}
+
+func lateAckOfDeliveryTakenDuringReset(t *testing.T, mk func() amqp.Delivery) {
+	t.Helper()
 	// admit picks at random between the handoff and the closed reset signal,
 	// so a few rounds are needed to have one delivery handed on.
 	for round := 0; round < 40; round++ {
@@ -947,7 +964,7 @@ func TestChannelReset_ADeliveryTakenWhileTheOldChannelCloses_AcksAtDebugOnly(t *
 		waitFor(t, "the reset to begin", func() bool { return c.resetEpoch.Load() == 1 })
 
 		select {
-		case old.deliveries <- testDelivery(closedChannelAcknowledger{}):
+		case old.deliveries <- mk():
 		case <-time.After(3 * time.Second):
 			t.Fatal("the consumer takes no delivery")
 		}
@@ -963,6 +980,10 @@ func TestChannelReset_ADeliveryTakenWhileTheOldChannelCloses_AcksAtDebugOnly(t *
 		if !handed {
 			closeNow(t, c)
 			continue
+		}
+		// Plain or gzip, the envelope holds the (decoded) body of testDelivery.
+		if env.Msg == nil || env.Msg.UnparsableMessage == nil || string(env.Msg.UnparsableMessage.RawMessage()) != "garbage-not-xml" {
+			t.Fatalf("the handed on message is not the decoded delivery: %+v", env.Msg)
 		}
 		env.Ack()
 
