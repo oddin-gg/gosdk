@@ -1259,7 +1259,7 @@ func TestNet_GapOfAResetNotMadeYetDoesNotKeepAProducerDown(t *testing.T) {
 	f.m.markDown(f.m.byID[pre], causeConnectionLost)
 	expectDown(t, f.feed, pre, true, "the producer")
 	l := f.m.session(sid(1)).lane(pre)
-	l.gap = f.m.openGap(nil, l.checkpoint, true)
+	l.gap = f.m.openGap(nil, l.checkpoint, true, causeStarting)
 	f.m.upIfNothingMissing(f.m.byID[pre])
 	expectDown(t, f.feed, pre, false, "the producer with only the net's gap open")
 
@@ -1953,7 +1953,7 @@ func TestNet_GapOpenBeforeTheNetOpensItsOwnIsNotTheNets(t *testing.T) {
 	f := upNet(t, all)
 	s := f.m.session(sid(1))
 	l := s.lane(pre)
-	l.gap = f.m.openGap(nil, l.checkpoint, false)
+	l.gap = f.m.openGap(nil, l.checkpoint, false, causeStarting)
 	f.m.trigger(s, f.m.byID[pre], oldAge, f.m.mono())
 	expect(t, l.gap != nil, true, "a gap after the trigger")
 	expect(t, l.gap.pendingReset, false, "the gap is not the net's after it joined a real one")

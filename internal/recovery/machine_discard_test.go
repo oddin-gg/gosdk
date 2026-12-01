@@ -432,7 +432,7 @@ func TestDiscard_LaneGapOfAPendingResetBecomesARealOneAndKeepsTheOtherMarks(t *t
 	f, r := liveRecoveryInFlight(t)
 	l := f.m.session(sid(1)).lane(live)
 	start := f.now().Add(-time.Minute)
-	l.gap = f.m.openGap(nil, start, true)
+	l.gap = f.m.openGap(nil, start, true, causeStarting)
 	l.gap.afterReset = true
 	l.hasLoss, l.lossFrom = true, start
 	covers := f.m.byID[live].active.covers
@@ -482,8 +482,8 @@ func TestDiscard_CoveredProducerGapOlderThanTheWindowIsKeptExactlyByTheSessionTh
 	f.bothUp(1, 2)
 	f.runWithAlives(time.Second)
 	old := f.now().Add(-4 * 24 * time.Hour)
-	f.m.byID[live].gap = f.m.openGap(nil, old, false)
-	f.m.session(sid(2)).lane(live).gap = f.m.openGap(nil, f.now().Add(-time.Hour), false)
+	f.m.byID[live].gap = f.m.openGap(nil, old, false, causeStarting)
+	f.m.session(sid(2)).lane(live).gap = f.m.openGap(nil, f.now().Add(-time.Hour), false, causeStarting)
 	f.m.markDown(f.m.byID[live], causeAliveIntervalViolation)
 	f.alive(live)
 	r := f.lastSnapshot(live)

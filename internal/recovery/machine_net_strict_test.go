@@ -481,7 +481,7 @@ func TestNet_SessionAlivesAloneStartTheNetAfterTheFullWindowAndNotAtTheLimit(t *
 
 	// an open gap pauses the net
 	f = upNet(t, all)
-	f.m.byID[pre].gap = f.m.openGap(nil, f.now(), false)
+	f.m.byID[pre].gap = f.m.openGap(nil, f.now(), false, causeStarting)
 	before = f.calls()
 	aliveStale(f, oldAge, false, 3*time.Minute, func() bool { return false })
 	expect(t, f.calls(), before+1, "requests with a gap open: its own recovery only")

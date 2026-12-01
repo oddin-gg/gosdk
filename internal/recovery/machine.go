@@ -313,7 +313,7 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) {
 		return
 	}
 	if !t.everRecovered {
-		l.gap = m.openGap(nil, m.seed(t), false)
+		l.gap = m.openGap(nil, m.seed(t), false, causeSessionOpened)
 		l.checkpoint = l.gap.from
 		// a producer that is up with a recovery to make is down until it is made
 		m.markDown(t, causeSessionOpened)
@@ -381,7 +381,7 @@ func (m *machine) start() {
 	m.startedAt = m.mono()
 	for _, s := range m.sessions {
 		for _, l := range s.lanes {
-			l.gap = m.openGap(nil, m.seed(m.byID[l.producer]), false)
+			l.gap = m.openGap(nil, m.seed(m.byID[l.producer]), false, causeStarting)
 			l.hasLoss = false
 			// the start it got (an initial interval counted back from now, say)
 			// is where a later loss starts too, while the session has processed
@@ -508,7 +508,7 @@ func (m *machine) rewind(producerID int, to time.Time) {
 		// that covers it, and hold the resume point there
 		return
 	}
-	t.rewind = m.openGap(t.rewind, to, false)
+	t.rewind = m.openGap(t.rewind, to, false, causeStarting)
 }
 
 // reseed replaces the seed of a producer that has not completed a first recovery: what
@@ -569,7 +569,7 @@ func (m *machine) connectionDown() {
 	for _, s := range m.sessions {
 		s.pending = nil
 		for _, l := range s.lanes {
-			m.loseLane(l)
+			m.loseLane(l, causeConnectionLost)
 		}
 	}
 	m.giveUpEvents(nil)
@@ -698,9 +698,9 @@ func (m *machine) pruneResets(s *session, mono time.Duration) {
 
 // loseLane opens the lane's gap from its checkpoint, and remembers where the loss
 // began: a start the client sets later replaces the seed, never this.
-func (m *machine) loseLane(l *lane) {
+func (m *machine) loseLane(l *lane, cause statusCause) {
 	l.above = false
-	l.gap = m.openGap(l.gap, l.checkpoint, false)
+	l.gap = m.openGap(l.gap, l.checkpoint, false, cause)
 	if l.hasLoss {
 		l.lossFrom = earlierOf(l.lossFrom, l.checkpoint)
 	} else {
@@ -719,7 +719,7 @@ func (m *machine) queueLost(s *session, cause statusCause, mono time.Duration) {
 // loseQueue opens the session's lanes' gaps and takes its producers down, for cause.
 func (m *machine) loseQueue(s *session, cause statusCause) {
 	for _, l := range s.lanes {
-		m.loseLane(l)
+		m.loseLane(l, cause)
 		if cause == causeSafetyNetReset {
 			l.gap.afterReset = true
 		}
@@ -793,7 +793,7 @@ func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received 
 	if subscribed {
 		t.safePoint = laterOf(t.safePoint, markAt)
 	} else {
-		m.openProducerGap(t, markAt)
+		m.openProducerGap(t, markAt, causeUnsubscribed)
 		if a := t.active; a != nil && a.accepted && received.mono >= a.acceptedAt {
 			// still unsubscribed after the producer took the request: it lost it,
 			// restarting say, and will send neither the snapshot nor its
@@ -993,11 +993,32 @@ func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 }
 
 // markDownForGaps puts an enabled producer down that has a gap that keeps it down while
-// it is up: it stays down until a recovery has reached the session whose gap it is.
+// it is up or down only for a processing delay: it stays down until a recovery has reached
+// the session whose gap it is, and the delay check, which would bring it up as soon as the
+// sessions are on time, does not decide that while a gap is open. It is put down for what
+// opened the gap.
 func (m *machine) markDownForGaps(t *track) {
-	if !t.down && m.hasDownGaps(t) {
-		m.markDown(t, causeRecoveryDiscarded)
+	if (!t.down || t.cause == causeProcessingDelay) && m.hasDownGaps(t) {
+		m.markDown(t, m.gapCause(t))
 	}
+}
+
+// gapCause is what opened the gaps that keep the producer down: the producer's own gap
+// first, then the lanes' in the order of the sessions. A gap a reset of a queue opened
+// stands for the reset until a recovery has reached the session, whatever joined it.
+func (m *machine) gapCause(t *track) statusCause {
+	if t.gap != nil {
+		return t.gap.cause
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.gap != nil && !l.gap.pendingReset {
+			if l.gap.afterReset {
+				return causeSafetyNetReset
+			}
+			return l.gap.cause
+		}
+	}
+	return causeRecoveryDiscarded
 }
 
 // snapshotComplete says a session has seen a snapshot_complete; an id the
@@ -1500,7 +1521,7 @@ func (m *machine) retryWhatWasDropped(t *track, a *active, s *session) {
 	if t.gap != nil && t.gap.seq <= a.covers {
 		from = earlierOf(from, t.gap.from)
 	}
-	l.gap = m.openGap(l.gap, from, false)
+	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
 }
 
 // witnessed reports whether a session still open saw the recovery's
@@ -1890,16 +1911,17 @@ func (m *machine) sortedEvents() []*eventActive {
 // the gap is fixed at now less the interval, so asking again does not move it.
 // pendingReset marks a gap the safety net opens for a reset it has not made yet; a
 // gap joined with another that is not the net's is not the net's.
-func (m *machine) openGap(open *gap, from time.Time, pendingReset bool) *gap {
+func (m *machine) openGap(open *gap, from time.Time, pendingReset bool, cause statusCause) *gap {
 	if from.IsZero() && m.settings.initialSnapshot > 0 {
 		from = m.clock.Now().wall.Add(-m.settings.initialSnapshot)
 	}
 	m.gapSeq++
 	if open == nil {
-		return &gap{from: from, seq: m.gapSeq, pendingReset: pendingReset}
+		return &gap{from: from, seq: m.gapSeq, pendingReset: pendingReset, cause: cause}
 	}
 	open.from = earlierOf(open.from, from)
 	open.seq = m.gapSeq
+	open.cause = cause
 	open.pendingReset = open.pendingReset && pendingReset
 	return open
 }
@@ -1907,13 +1929,13 @@ func (m *machine) openGap(open *gap, from time.Time, pendingReset bool) *gap {
 // openProducerGap says the producer stopped sending: every session misses what
 // came after its last subscribed alive, or after fallback when there was none.
 // Without either, nothing was received to miss.
-func (m *machine) openProducerGap(t *track, fallback time.Time) {
+func (m *machine) openProducerGap(t *track, fallback time.Time, cause statusCause) {
 	from := t.safePoint
 	if from.IsZero() {
 		from = fallback
 	}
 	if !from.IsZero() {
-		t.gap = m.openGap(t.gap, from, false)
+		t.gap = m.openGap(t.gap, from, false, cause)
 	}
 }
 
@@ -2150,7 +2172,7 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 	}
 	for _, other := range asked {
 		l := s.lane(other.id)
-		l.gap = m.openGap(l.gap, l.checkpoint, true)
+		l.gap = m.openGap(l.gap, l.checkpoint, true, causeSafetyNetReset)
 	}
 	m.resetSeq++
 	p := &pendingReset{
@@ -2388,7 +2410,7 @@ func (m *machine) reset(s *session, p *pendingReset) {
 		// so a recovery asked before the reset (one of a producer the net did not ask
 		// for, say) does not cover it and cannot bring the producer up while the
 		// queue is replaced
-		m.loseLane(l)
+		m.loseLane(l, causeSafetyNetReset)
 		l.gap.afterReset = true
 	}
 	m.log.Warnf("The safety net resets session %s, %s behind producer %d", s.id, p.age, p.producerID)
@@ -2883,6 +2905,9 @@ type gap struct {
 	// is down for the reset until a recovery of it completes, whether or not the catalog
 	// had it enabled when the reset was made.
 	afterReset bool
+	// cause is what opened it, the latest when several joined: the cause the producer is
+	// put down for when it is found up with the gap open.
+	cause statusCause
 }
 
 // active is a producer's recovery in flight.
