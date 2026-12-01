@@ -282,8 +282,8 @@ not affected.
 
 **A 429 is retried after the time the API names.** A rate-limited request is
 retried (for every call, since the API did not do what it was asked), at most 3
-attempts in all, after the exponential backoff of half a second doubling up to
-five. The API sends `Retry-After` as the Unix time in seconds at which the
+attempts in all, after the exponential backoff of half a second, growing by half each time up
+to five seconds, with some jitter. The API sends `Retry-After` as the Unix time in seconds at which the
 request may be repeated, and `0` when it is allowed. The SDK reads three forms:
 a number up to one year (31 536 000) is seconds to wait; a larger number is a
 Unix time in seconds and the wait is the time until it; an HTTP date is the time
@@ -297,7 +297,11 @@ is wrong is bounded the same way: ahead, the time looks past and the backoff
 decides; behind, the wait looks long and the call fails. Every 429 counts
 against the endpoint's breaker as above, once per attempt; a long wait does not
 change that: the breaker closes by itself after its 10 seconds, also while a call is still
-waiting for a longer time.
+waiting for a longer time. A recovery request (snapshot or event) waits for a
+`Retry-After` like any call, but only as long as the recovery wants the answer:
+when the recovery gives the request up (a lost channel or connection, its own
+deadline, the close, the next request for the producer) the request's context is
+cancelled, the wait ends and the request is not sent again.
 
 While the breaker of an endpoint is open the message path asks the caches
 only for what that endpoint serves. A message that is waiting on a load from
