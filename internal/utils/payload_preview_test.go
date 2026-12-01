@@ -1,7 +1,9 @@
 package utils
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -64,23 +66,25 @@ func TestIdentifierPreview_EscapesControlBytes(t *testing.T) {
 	}
 }
 
-func TestErrorPreview_NilAndShortAreQuotedVerbatim(t *testing.T) {
-	if got := ErrorPreview(nil); got != `""` {
-		t.Fatalf("ErrorPreview(nil) = %s", got)
+func TestErrorPreview_NilAndShortAreVerbatim(t *testing.T) {
+	if got := ErrorPreview(nil); got != nil {
+		t.Fatalf("ErrorPreview(nil) = %v, want nil", got)
 	}
-	if got, want := ErrorPreview(errors.New("xml: bad thing")), `"xml: bad thing"`; got != want {
+	// An error value whose text is the text, with its quotes as they are:
+	// the logging handler quotes the value once, not twice.
+	if got, want := ErrorPreview(errors.New(`xml: bad "thing"`)).Error(), `xml: bad "thing"`; got != want {
 		t.Fatalf("ErrorPreview(short) = %s, want %s", got, want)
 	}
 }
 
 func TestErrorPreview_BoundaryAndCut(t *testing.T) {
 	exact := strings.Repeat("e", errorPreviewBytes)
-	if got, want := ErrorPreview(errors.New(exact)), `"`+exact+`"`; got != want {
-		t.Fatalf("ErrorPreview(%d bytes) = %.40s..., want it whole and quoted", len(exact), got)
+	if got := ErrorPreview(errors.New(exact)).Error(); got != exact {
+		t.Fatalf("ErrorPreview(%d bytes) = %.40s..., want it whole", len(exact), got)
 	}
 	long := strings.Repeat("e", errorPreviewBytes) + strings.Repeat("f", 1<<20)
-	got := ErrorPreview(errors.New(long))
-	want := `"` + strings.Repeat("e", errorPreviewBytes) + `"… (len=1048832)`
+	got := ErrorPreview(errors.New(long)).Error()
+	want := strings.Repeat("e", errorPreviewBytes) + "… (len=1048832)"
 	if got != want {
 		t.Fatalf("ErrorPreview(long) = %.60s... (%d bytes), want the first %d bytes and the original length", got, len(got), errorPreviewBytes)
 	}
@@ -94,7 +98,7 @@ func TestErrorPreview_EscapesControlBytes(t *testing.T) {
 		"short": nasty,
 		"cut":   nasty + strings.Repeat("z", 1<<10),
 	} {
-		got := ErrorPreview(errors.New(text))
+		got := ErrorPreview(errors.New(text)).Error()
 		for _, raw := range []string{"\r", "\n", "\x1b", "\x00"} {
 			if strings.Contains(got, raw) {
 				t.Errorf("%s: ErrorPreview = %q carries the raw byte %q", name, got, raw)
@@ -109,14 +113,33 @@ func TestErrorPreview_EscapesControlBytes(t *testing.T) {
 }
 
 // A cut in the middle of a multi-byte sequence leaves an invalid byte, which
-// strconv.Quote renders as a \x escape: the output stays valid UTF-8.
+// is rendered as a \x escape: the output stays valid UTF-8.
 func TestErrorPreview_CutInsideARuneStaysValid(t *testing.T) {
 	text := strings.Repeat("a", errorPreviewBytes-1) + "é" + "tail" // 'é' is 2 bytes: cut after its first
-	got := ErrorPreview(errors.New(text))
+	got := ErrorPreview(errors.New(text)).Error()
 	if !utf8.ValidString(got) {
 		t.Fatalf("ErrorPreview = %q is not valid UTF-8", got)
 	}
-	if !strings.Contains(got, `\xc3"…`) {
+	if !strings.Contains(got, `\xc3… (len=`) {
 		t.Fatalf("ErrorPreview = ...%q, want the cut byte escaped as \\xc3", got[len(got)-20:])
+	}
+}
+
+// A backslash is escaped, so that the escapes stay unambiguous; a printable
+// non-ASCII character is kept.
+func TestErrorPreview_BackslashEscapedAndTextKept(t *testing.T) {
+	if got, want := ErrorPreview(errors.New(`a\x1b é`)).Error(), `a\\x1b é`; got != want {
+		t.Fatalf("ErrorPreview = %s, want %s", got, want)
+	}
+}
+
+// The preview is an error value, and a logging handler that writes it gets
+// the text once, escaped by the handler itself and not twice.
+func TestErrorPreview_IsAnErrorValueNotAQuotedString(t *testing.T) {
+	err := ErrorPreview(errors.New(`bad "x"`))
+	var buf bytes.Buffer
+	slog.New(slog.NewTextHandler(&buf, nil)).Error("m", "err", err)
+	if !strings.Contains(buf.String(), `err="bad \"x\""`) || strings.Contains(buf.String(), `\\\"`) {
+		t.Fatalf("log line = %s, want the quotes escaped once", buf.String())
 	}
 }

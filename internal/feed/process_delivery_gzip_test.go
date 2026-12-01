@@ -378,7 +378,7 @@ func TestProcessDelivery_Gzip_UndecodableBodyLogHoldsNoBody(t *testing.T) {
 		if r.level != slog.LevelError || r.msg != wantMsg {
 			t.Errorf("%s: record = %v %q, want ERROR %q", tc.name, r.level, r.msg, wantMsg)
 		}
-		wantAttrs := []string{"err=" + utils.ErrorPreview(errors.New(tc.err))}
+		wantAttrs := []string{"err=" + utils.ErrorPreview(errors.New(tc.err)).Error()}
 		if !slices.Equal(r.attrs, wantAttrs) {
 			t.Errorf("%s: attributes = %v, want exactly %v", tc.name, r.attrs, wantAttrs)
 		}
