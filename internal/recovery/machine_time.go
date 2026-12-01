@@ -275,6 +275,39 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration) {
 	m.lateFound(t, l, l.checkpointAt(at), at, genuine)
 }
 
+// sampleAtClose is a sample the actor still held as it closed, not handled: a late live
+// delivery or alive of a session's current queue among them is a start of its lane, judged
+// as though nothing replayed were in its wait, so that the resume point published does not
+// pass what the queue may have dropped before it. The checkpoint the lane had when it was
+// taken accounts for a completion handled ahead of it.
+func (m *machine) sampleAtClose(f fact) {
+	var (
+		id          uuid.UUID
+		gen         uint64
+		producerID  int
+		generatedAt time.Time
+		taken       Stamp
+	)
+	switch f := f.(type) {
+	case factProcessed:
+		if f.requestID != 0 {
+			return
+		}
+		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
+	case factSessionAlive:
+		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
+	default:
+		return
+	}
+	s, t, l := m.laneOf(id, producerID)
+	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) || !m.offsetFresh(t, m.mono()) {
+		return
+	}
+	if t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
+		m.lateFound(t, l, l.checkpointAt(taken.mono), taken.mono, true)
+	}
+}
+
 // lateFound says the lane is late where its queue may have lost messages to a queue
 // length limit: it keeps from, the earliest while it stays late, or turns late again
 // before it was used; at the time at, on the monotonic clock; genuine says the queue was

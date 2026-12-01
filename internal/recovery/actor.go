@@ -910,17 +910,22 @@ func (a *recoveryActor) finishEssential(pending []fact) []fact {
 }
 
 // closeMachine ends the machine: whoever waits for an event recovery is refused,
-// the event recoveries in flight have failed, and what is queued is dropped.
+// the event recoveries in flight have failed, and what is queued is dropped. A sample
+// still queued is not handled, but a late one takes the resume point back before what its
+// session's queue may have dropped (machine.sampleAtClose): an essential fact handled
+// ahead of it, a completion, may have moved the point past that.
 func (a *recoveryActor) closeMachine() {
 	for len(a.commands) > 0 {
 		(<-a.commands).reply <- recoverEventReply{err: ErrManagerClosed}
 	}
 	for len(a.samples) > 0 {
-		<-a.samples
+		f := <-a.samples
+		a.guard(func() { a.machine.sampleAtClose(f) })
 	}
 	a.essentialMu.Lock()
 	clear(a.openAlives)
 	a.essentialMu.Unlock()
+	a.guard(a.machine.publishResumePoints)
 	a.guard(a.machine.close)
 	for _, cancel := range a.snapshotCancels {
 		cancel()

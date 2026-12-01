@@ -2441,3 +2441,76 @@ func TestActor_SamplesOfOneSessionAreHandledInTheOrderItPostedThemUnderLoad(t *t
 		}
 	}
 }
+
+// ---- the samples queued as the actor closes
+
+// A late sample still queued as the actor closes takes the resume point back before what
+// its session's queue may have dropped, also when a completion handled at the close, of a
+// recovery that started later and that the session took after the sample, moved its
+// checkpoint past that.
+func TestActor_LateSampleQueuedAtTheCloseTakesTheResumePointBack(t *testing.T) {
+	r := newActorRig(t)
+	blockRecoveryPosts(r)
+	r.startWith(types.AllMessageInterest, 1, 2)
+	m := r.a.machine
+	producers := []int{liveID, preID, 3}
+	second := func(sessions ...int) {
+		r.clock.advance(time.Second)
+		now := r.stamp()
+		for _, p := range producers {
+			r.postAlive(p, true)
+			for _, n := range sessions {
+				r.a.postSample(factSessionAlive{gen: r.a.machine.session(sid(n)).gen, session: sid(n), producer: p, generatedAt: now.Wall(), taken: now, subscribed: true})
+			}
+		}
+		r.drainAll()
+		r.a.tick()
+	}
+	complete := func(tr *track, taken Stamp, sessions ...int) {
+		a := tr.active
+		r.a.postAnswer(a.requestID, nil)
+		for _, n := range sessions {
+			r.a.postEssential(factSnapshotComplete{session: sid(n), producer: tr.id, requestID: a.requestID, taken: taken})
+		}
+	}
+	for _, p := range producers {
+		r.postAlive(p, true)
+	}
+	r.drainAll()
+	for _, tr := range m.tracks {
+		if tr.active != nil {
+			complete(tr, r.stamp(), 1, 2)
+		}
+	}
+	r.drainAll()
+	for range 30 {
+		second(1, 2)
+	}
+	finished := m.session(sid(1)).lane(preID).checkpoint
+	for range 15 {
+		second(2) // session 1 takes nothing
+	}
+	// session 2's queue is lost and replaced: a recovery from its own checkpoint, later
+	r.a.postEssential(factChannelLost{session: sid(2), gen: 1})
+	r.a.postEssential(factChannelReopened{session: sid(2), gen: 2})
+	r.drainAll()
+	second(2)
+	tr := m.byID[preID]
+	if tr.active == nil || !tr.active.after.After(finished) {
+		t.Fatalf("no recovery of the prematch producer from after session 1's checkpoint")
+	}
+	// session 1 takes a late message, then the recovery's marker; the marker, an essential
+	// fact, is handled ahead of the sample, which is still queued as the actor closes
+	now := r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-lateBy), taken: now})
+	r.clock.advance(10 * time.Millisecond)
+	complete(tr, r.stamp(), 1, 2)
+	r.a.drainEssential()
+	if tr.active != nil || !r.timestampForRecovery(preID).After(finished) {
+		t.Fatal("the completion did not move the resume point on")
+	}
+	r.closeBeforeRunning()
+	if got := r.timestampForRecovery(preID); got.After(finished) {
+		t.Fatalf("resume point %s, past session 1's checkpoint %s before its late message", fmtTime(got), fmtTime(finished))
+	}
+}
