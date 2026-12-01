@@ -1,0 +1,76 @@
+package recovery
+
+import (
+	"testing"
+	"time"
+)
+
+// What a lane has proved stays: a genuine start folded into a gap of the safety net's, a
+// checkpoint a completion moved after the lane's last take, a late alive not judged yet,
+// and the checkpoint a delivery of a lost queue was taken at.
+
+// netAbsorbsLateStart is a session on time again with a genuine late start of the prematch
+// producer, waiting for the interval, when the net, stale on the live producer, asks for
+// both producers before its reset: the late start goes into the net's gap. It returns the
+// late start.
+func netAbsorbsLateStart(t *testing.T) (*netFeed, time.Time) {
+	t.Helper()
+	f := upNet(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	l := laneOf(f.feed, 1, pre)
+	tr := f.m.byID[pre]
+	from := l.checkpoint.Add(-time.Minute)
+	l.lateSet, l.lateFrom, l.genuine, l.lateAt = true, from, true, f.m.mono()
+	tr.delayNotBefore = f.m.mono() + time.Hour
+	before := f.calls()
+	for second := 1; second <= 300 && f.calls() == before; second++ {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.aliveBoth()
+		}
+		at := f.now().Add(-oldAge)
+		f.m.processed(sid(1), f.gen(1), live, at, at, f.stamp(), 0) // stale
+		f.live(1, pre, time.Second)                                 // on time
+		f.m.tick()
+	}
+	expect(t, f.m.session(sid(1)).pending != nil, true, "a reset waiting for the API")
+	expect(t, l.lateSet, false, "the late start went into the net's gap")
+	tr.delayNotBefore = 0
+	return f, from
+}
+
+// The net's reset that is not made, its preflight refused or cancelled, leaves the genuine
+// late start it took in as a delay gap of the lane: the producer stays down, and the lane
+// asks for it.
+func TestNet_ResetNotMadeLeavesTheGenuineLateStartItTookIn(t *testing.T) {
+	for _, how := range []string{"refused", "cancelled by a lost channel"} {
+		t.Run(how, func(t *testing.T) {
+			f, from := netAbsorbsLateStart(t)
+			l := laneOf(f.feed, 1, pre)
+			if how == "refused" {
+				f.refuse(f.lastSnapshot(pre))
+			} else {
+				f.open(2, all)
+				f.lost(2) // another session's channel: the reset waiting for the API is dropped
+			}
+			expect(t, f.m.session(sid(1)).pending == nil, true, "no reset pending")
+			expect(t, l.gap != nil && !l.gap.from.After(from), true, "a gap from the late start")
+			expectDown(t, f.feed, pre, true, "down")
+			for range 120 {
+				f.clock.advance(time.Second)
+				if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+					f.aliveBoth()
+				}
+				f.live(1, pre, time.Second)
+				f.live(1, live, time.Second)
+				f.m.tick()
+			}
+			asked := false
+			for _, c := range f.snapshots(pre) {
+				asked = asked || (!c.after.IsZero() && !c.after.After(from))
+			}
+			expect(t, asked, true, "a recovery from the late start")
+		})
+	}
+}

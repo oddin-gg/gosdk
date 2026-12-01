@@ -2747,8 +2747,16 @@ func (m *machine) cancelReset(s *session, mono time.Duration) {
 func (m *machine) dropPending(s *session) {
 	s.pending = nil
 	for _, l := range s.lanes {
-		if l.gap != nil && l.gap.pendingReset {
-			l.gap = nil
+		g := l.gap
+		if g == nil || !g.pendingReset {
+			continue
+		}
+		l.gap = nil
+		if g.fromLate {
+			// a genuine late start the lane folded into the net's gap (lateAgain) is evidence
+			// of its own, which a reset not made does not take back: it stays a delay gap
+			l.gap = m.openGap(nil, g.lateFrom, false)
+			l.gap.fromLate, l.gap.lateFrom, l.gap.onlyLate = true, g.lateFrom, true
 		}
 	}
 }

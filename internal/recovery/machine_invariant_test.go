@@ -34,6 +34,7 @@ var (
 	invariantSeed    = flag.Int64("invariant.seed", 0, "run only this seed of the randomized invariant test")
 	invariantVerbose = flag.Bool("invariant.verbose", false, "print the whole step list of a failing run")
 	invariantSurvey  = flag.Bool("invariant.survey", false, "go on past a violation and list every rule each run breaks")
+	invariantEager   = flag.Bool("invariant.eager", false, "with -invariant.seed: the run with the eager safety net")
 )
 
 // fixedSeeds run in CI.
@@ -45,44 +46,56 @@ var fixedSeeds = func() []int64 {
 	return seeds
 }()
 
+// Each seed runs twice: with the safety net as configured by default, and with an eager one
+// (a stale limit of 40 s for a window of 20 s) that resets often, so that its preflight
+// recoveries meet refusals, lost channels and late lanes.
 func TestInvariant_RandomRuns(t *testing.T) {
 	switch {
 	case *invariantSeed != 0:
-		runSeed(t, *invariantSeed, worldOptions{})
+		runSeed(t, *invariantSeed, worldOptions{eagerNet: *invariantEager})
 	default:
 		for _, seed := range fixedSeeds {
 			runSeed(t, seed, worldOptions{})
+			runSeed(t, seed, worldOptions{eagerNet: true})
 		}
 		for i := range *invariantSeeds {
 			runSeed(t, *invariantFrom+int64(i), worldOptions{})
+			runSeed(t, *invariantFrom+int64(i), worldOptions{eagerNet: true})
 		}
 	}
 }
 
 // Runs that broke a rule, named by what broke: the first five when the exemption of a late
 // delivery went by the life of the requests the session awaited, the next when one replayed
-// message could count without bound, the last when a delay gap could be asked for between
-// two ticks into a lane quiet since the first. Each must hold its rules now.
+// message could count without bound, the next when a delay gap could be asked for between
+// two ticks into a lane quiet since the first, the last when a reset not made dropped the
+// late start its gap had taken in. Each must hold its rules now.
 func TestInvariant_RegressionRuns(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		seed int64
+		opts worldOptions
 	}{
-		{"a request that delivered nothing hid a quiet spell, and a dropped message was lost", 6},
-		{"requests that ended with nothing of them taken piled up while a session stalled", 14},
-		{"the end of a replay restarted the count of a quiet spell, and a dropped message was lost", 1052},
-		{"a delivery ahead of a replay was excused by the request's life, and a dropped message was lost", 1101},
-		{"a lane's delay gap was asked for twice after its last genuine lateness", 1030},
-		{"one replayed message, then deliveries reported of nothing and a stall, excused a 50 s lateness", 3874},
-		{"a waiting delay gap went out between two ticks into a lane that had just turned quiet", 6207},
+		{"a request that delivered nothing hid a quiet spell, and a dropped message was lost", 6, worldOptions{}},
+		{"requests that ended with nothing of them taken piled up while a session stalled", 14, worldOptions{}},
+		{"the end of a replay restarted the count of a quiet spell, and a dropped message was lost", 1052, worldOptions{}},
+		{"a delivery ahead of a replay was excused by the request's life, and a dropped message was lost", 1101, worldOptions{}},
+		{"a lane's delay gap was asked for twice after its last genuine lateness", 1030, worldOptions{}},
+		{"one replayed message, then deliveries reported of nothing and a stall, excused a 50 s lateness", 3874, worldOptions{}},
+		{"a waiting delay gap went out between two ticks into a lane that had just turned quiet", 6207, worldOptions{}},
+		{"a refused preflight of the net dropped the genuine late start its gap had taken in", 1464, worldOptions{eagerNet: true}},
 	} {
-		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, worldOptions{}) })
+		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, c.opts) })
 	}
 }
 
 func runSeed(t *testing.T, seed int64, opts worldOptions) {
 	t.Helper()
-	t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) { runWorld(t, seed, opts) })
+	name := fmt.Sprintf("seed %d", seed)
+	if opts.eagerNet {
+		name += " eager net"
+	}
+	t.Run(name, func(t *testing.T) { runWorld(t, seed, opts) })
 }
 
 func runWorld(t *testing.T, seed int64, opts worldOptions) {
@@ -112,6 +125,8 @@ func runWorld(t *testing.T, seed int64, opts worldOptions) {
 // worldOptions narrow a run, for the regression cases.
 type worldOptions struct {
 	steps int
+	// eagerNet runs the safety net with a stale limit of 40 s for a window of 20 s.
+	eagerNet bool
 }
 
 // ---- the model
@@ -290,7 +305,11 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 	if w.opts.steps == 0 {
 		w.opts.steps = 900
 	}
-	w.f = newFeed(t)
+	settings := defaultSettings()
+	if opts.eagerNet {
+		settings.staleLimit, settings.staleWindow = 40*time.Second, 20*time.Second
+	}
+	w.f = newFeedWith(t, settings, statefulWindow)
 	w.f.out.onRequest = w.onRequest
 	w.f.out.onReset = func(id uuid.UUID, number uint64) {
 		for _, s := range w.sess {
