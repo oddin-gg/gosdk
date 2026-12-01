@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -540,9 +541,10 @@ func TestDiscard_NetRecoveryDroppedWhileDisabledIsAskedAgainWhateverEndsIt(t *te
 	}
 }
 
-// A takes the only gap and closes, B dropped the recovery: B's range is asked again and the
-// producer is not reported up, whichever of the marker and the timeout the machine handles
-// first.
+// A takes the only gap and closes, B dropped the recovery before the API answered: the recovery
+// awaits nobody and is still in flight. It ends by B's marker, which says the API took it, or
+// by its deadline at an enabled tick; either way B's range is asked again and the producer is
+// not reported up until that completes.
 func TestDiscard_SessionHoldingTheOnlyGapClosesAndTheOtherDroppedTheRecovery(t *testing.T) {
 	for _, how := range []string{"marker", "timeout"} {
 		t.Run(how, func(t *testing.T) {
@@ -556,23 +558,31 @@ func TestDiscard_SessionHoldingTheOnlyGapClosesAndTheOtherDroppedTheRecovery(t *
 			f.m.channelReopened(sid(1))
 			f.alive(live)
 			r := f.lastSnapshot(live)
-			f.accept(r)
 			f.cat.disabled[live] = true
 			f.m.recoveryDiscarded(sid(2), live, r.requestID)
 			f.close(1)
+			expect(t, f.inFlight(live), r.requestID, "the recovery in flight once nobody awaits it, unanswered")
+			completed := fmt.Sprintf("Recovery %d of producer %d completed", r.requestID, live)
+			timedOut := fmt.Sprintf("Recovery %d of producer %d failed, no snapshot complete", r.requestID, live)
+			asked := len(f.snapshots(live))
 			if how == "marker" {
 				f.snapshotComplete(2, live, r.requestID)
+				expect(t, f.inFlight(live), 0, "the recovery in flight after the marker")
+				delete(f.cat.disabled, live)
 			} else {
-				f.advance(10 * time.Minute)
+				delete(f.cat.disabled, live)
+				f.runWithAlives(f.m.settings.snapshotCompleteTimeout + 10*time.Second)
 			}
+			expect(t, f.logCount(completed), map[string]int{"marker": 1, "timeout": 0}[how], "the recovery ended as completed")
+			expect(t, f.logCount(timedOut), map[string]int{"marker": 0, "timeout": 1}[how], "the recovery ended as timed out")
 			expect(t, f.laneGap(2, live), true, "session 2's gap")
+			expect(t, !f.laneGapFrom(2, live).After(r.after), true, "session 2's gap starts no later than the recovery")
 			expectDown(t, f, live, true, "the live producer")
-			delete(f.cat.disabled, live)
-			asked := len(f.snapshots(live))
 			f.runWithAlives(2 * time.Minute)
 			if len(f.snapshots(live)) <= asked {
 				t.Fatal("the range was not asked for again")
 			}
+			expectTime(t, f.lastSnapshot(live).after, r.after, "where the second recovery starts")
 			expectDown(t, f, live, true, "the live producer while the second recovery is in flight")
 			f.complete(f.lastSnapshot(live), 2)
 			expectDown(t, f, live, false, "the live producer once it completed")
@@ -604,7 +614,9 @@ func TestDiscard_ProducerUpDuringANetPreflightIsDownOnceItsSnapshotWasDropped(t 
 }
 
 // A producer that is up and enabled when the report is handled (the client enabled it again
-// before the machine got to it) is put down at once, not at the next tick.
+// before the machine got to it) is put down at once, not at the next tick. The reset that
+// asked for the dropped recovery is cancelled as when the session has what it sent: with the
+// net's backoff, and, with no producer it asked for disabled, neither counted nor warned.
 func TestDiscard_EnabledProducerIsPutDownAtTheReport(t *testing.T) {
 	f := netWithResetPending(t)
 	r := f.lastSnapshot(live)
@@ -612,6 +624,8 @@ func TestDiscard_EnabledProducerIsPutDownAtTheReport(t *testing.T) {
 	f.m.recoveryDiscarded(sid(1), live, r.requestID)
 	expectDown(t, f.feed, live, true, "the live producer at the report")
 	expect(t, f.lastStatus(live).cause, causeRecoveryDiscarded, "the cause")
+	f.expectNotMade(0, 0, "the drop with every producer enabled")
+	expect(t, f.m.session(sid(1)).nextResetAt > f.m.mono(), true, "the net's backoff after the cancellation")
 }
 
 // A session whose channel is being reset has its recoveries given up and asked for again: a
@@ -680,6 +694,22 @@ func TestDiscard_EventRecoveryOneSessionHadAndClosedCompletesWhicheverOfTheDropA
 		}
 		f.expectEnded(id, types.RecoveryStatusCompleted)
 	}
+}
+
+// The only session left awaited closes before the API answered an event recovery the other
+// session dropped; that session's marker then says the API took it, and with nobody awaited and
+// nobody who had it, it ends at once as failed for the drop, not at its deadline. A late answer
+// of the API ends nothing more.
+func TestDiscard_MarkerOfADroppedEventRecoveryAfterTheLastWaiterClosedEndsItAsFailed(t *testing.T) {
+	f, id := twoSessionsWithAnEventRecovery(t, false)
+	f.m.recoveryDiscarded(sid(1), live, id)
+	f.close(2)
+	f.expectNotEnded(id)
+	f.snapshotComplete(1, live, id)
+	end := f.expectEnded(id, types.RecoveryStatusFailed)
+	expect(t, errors.Is(end.err, errDiscarded), true, "the reason")
+	f.acceptEvent(id)
+	expect(t, len(f.endsOf(id)), 1, "outcomes of the event recovery")
 }
 
 // The marker of a session that dropped an event recovery says the API took the request: a
