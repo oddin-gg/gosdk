@@ -77,9 +77,9 @@ func (r *replayTime) message(at time.Duration, replayed bool) {
 }
 
 // alive says the session took an alive at at. One not held comes after the reports of
-// everything taken before it: it ends the span of a replayed message open. A held one, or a
-// marker (marker), may come before the report of a message taken earlier: it is kept as a
-// possible end.
+// everything taken before it: it ends the span of a replayed message open. A held one may
+// come before the report of a message taken earlier, as a marker may (marker): it is kept as
+// a possible end.
 func (r *replayTime) alive(at time.Duration, held bool) {
 	if held {
 		r.mark(at)

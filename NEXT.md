@@ -1090,12 +1090,15 @@ is achieved structurally instead:
   taking nothing while alives flow) is as it always was: down for the delay while a
   lane is late, a recovery's replay included, up when every lane is on time, but for a
   lane that keeps a late start, which stays down until it is on time on evidence. Where
-  a lane was late from (`lane.lateFrom`, with `lane.lateSet`, by `lateFound`) is judged
-  on fewer deliveries, each by its own take time and generation time:
-  - `observeLate`, run on each delivery before it moves the checkpoint and apart from the
-    newest-sample bookkeeping, records one over `MaxInactivity` old by the producer's clock
-    with the offset fresh. A delivery counts when `session.replay.judge` does not say it was behind a replay, and the
-    delivery is of the session's current queue (`machine.current`: its generation is
+  a lane was late from (`lane.lateFrom`, with `lane.lateSet`, by `lateFound`, the earliest
+  kept) and whether the lateness is genuine (`lane.genuine`, never cleared but with the
+  start, when the start goes into a gap) are judged on each delivery by its own take time
+  and generation time:
+  - `observeLate`, run on a live delivery or an alive not held, before it moves the
+    checkpoint and apart from the newest-sample bookkeeping, judges one over `MaxInactivity`
+    old by the producer's clock with the offset fresh (`judge`): it is a possible start at
+    `lane.checkpointAt(taken)`, genuine when its age less `session.replayed.within(wait)`
+    is still over the limit. A delivery counts when it is of the session's current queue (`machine.current`: its generation is
     later than the newest queue the session was told is gone, `session.deadGen`, and while
     a reset is under way later than the newest it was told is bound, `session.gen`: the
     one it knows is being replaced). Each delivery carries the generation of the channel
@@ -1106,51 +1109,51 @@ is achieved structurally instead:
     its checkpoint, and the recovery it is heard for, move as for any delivery.
     `lane.evGen` is the newest generation the lane took evidence from: the end of an older
     queue (`loseLane`) takes none of it away.
-  - `session.replay` is the session's own record of the replays delivered to its queue,
-    which is one for every producer it receives: the snapshots of a recovery of any of
-    them (`request`) and of an event recovery it awaits (`issueEvent`) are queued with
-    the live messages of all. Each request is judged on its own (`replay.pending`, by id:
-    the producer it was asked of, `issued`, `end`, and `seen` once the session took a message
-    of it, a snapshot message with its request id or the marker, `replay.see`). A request
-    ends for the session at the stamp the session took its marker at (`snapshotComplete`,
-    not when the actor handles it), or when the machine gives it up (`endReplays` for a
-    failed recovery, `endEvent`). A seen request that ended is a replay that ended
-    (`replay.past`, joined with the newest one when they overlap, which judges a delivery
-    the same way; at most `replayEpisodes` (8), the oldest forgotten: that can only make a
-    delivery count, one extra recovery, and for a delivery taken after every end the newest
-    says what the older would). A request that ended unseen stays pending until
-    `session.settled` passes its end (`decideReplays`): `settled` is a take time before which
-    the machine has handled every delivery the session took, moved by a message's report
-    (the pump settles in take order) and by an alive that is not `held`. The report of a
-    snapshot message taken before the end can come after an essential fact that ended the
-    request (an API error overtakes samples already queued); it still makes the request a
-    replay. Once settled, an unseen request was no replay and is forgotten. Times are on
-    the monotonic clock: a message's generation time is taken to it with its own
-    producer's offset. `replay.judge(taken, generated)` classifies a delivery by the
-    requests in effect when it was taken: behind a replay when a seen request was open
-    then (taken at or after its `issued`), or ended after the delivery was taken, or before
-    with the delivery generated before the end; a delivery taken before a request was
-    issued was never behind it. One that only pending unseen requests may explain is
-    provisional and waits on them: `lane.maybe` keeps, per set of requests waited on, the
-    earliest start and the latest take time; a message of one of them drops the entries
-    that wait on it (`seeReplay`), and the entries whose requests were all decided unseen
-    become the late start. Beyond `maxProvisional` (32) entries the oldest becomes the late
-    start at once. Until then `lane.start()` is the earliest of the checkpoint, `lateFrom` and
-    every provisional start, so the gap of a lost or replaced queue (`loseLane` reads it
-    before it clears `maybe`), the net's preflight and window check, the earlier-than-checkpoint
-    naming of a request, and the resume point all go back to it; the resume point is
-    published after every fact, so the one a close leaves is already that point. A completion
+  - `session.replayed` (`replayTime`, machine_replay.go) is the time the session spent on
+    replayed messages, of any producer and any request id, its own requests or not: its
+    queue is one for every producer it receives. A replayed message counts from its take
+    to the session's next take. The machine hears of the messages in take order (one
+    pump reports them as they settle) but of a held alive, or a marker (an essential fact),
+    possibly before a message taken earlier: those takes are kept (`marks`, at most
+    `replayMarks`, 8, the earliest; the later ones forgotten count as ending a span no
+    later than the earliest of them), and a span ends at the next message, alive not held,
+    or mark, whichever was taken first. Spans less than `replayMergeGap` (1 s) apart are one
+    episode (`episodes`, at most `replayEpisodes`, 8, the oldest forgotten), with the replay
+    time inside; within a wait an episode counts whole when the wait holds it, else no
+    more than the part of its replay that cannot lie outside. Where it cannot tell, it
+    counts less: one recovery more at most, never a loss hidden by it. Requests, answers,
+    markers as markers, and their ends play no part. Times are on the monotonic clock: a
+    message's generation time is taken to it with its own producer's offset.
+  - a held alive (`sessionAlive` with `held`) may wait behind a replayed message not
+    reported yet: a late one is kept (`lane.held`, at most `maxHeld`, 4, the oldest judged
+    at once beyond) and judged when `session.settled` passes its take (`settle`):
+    `settled` is a take time before which the machine has handled every delivery the
+    session took, moved by a message's report (the pump settles in take order) and by an
+    alive that is not held. Until then `lane.start()` includes the checkpoint it was taken
+    at.
+  - `lane.start()` is the earliest of the checkpoint, `lateFrom` (genuine or not) and the
+    held alives not judged, so the gap of a lost or replaced queue (`loseLane` reads it
+    before it clears the start), the net's preflight and window check, the
+    earlier-than-checkpoint naming of a request, and the resume point all go back to it;
+    the resume point is published after every fact, and the samples still queued as the
+    actor closes are read for a late live delivery or alive (`sampleAtClose`, judged with
+    no replay excused) before the last publish, so a completion handled ahead of them
+    cannot carry the point past what they show. A completion
     moves the lane's checkpoint (`lane.jumps`): a delivery taken before one or several and
     handled after starts from the checkpoint the earliest of them moved; a jump is kept
     until `session.settled` passes it, at most `maxJumps` (8) of them, the two oldest joined
     beyond (an earlier start, never a later one).
-  - a lane that took nothing while alives flow, on a bound queue with no request of the
-    session pending, for longer than the limit since its last delivery and since the end
-    of the session's last replay (`replay.lastEnd`).
+  - a lane that took nothing while alives flow, on a bound queue, for longer than the limit
+    since its last delivery, a request awaited or not: a possible start at the checkpoint
+    it had at that last take (`checkpointAt(lastAt)`), genuine when the silence less the
+    replay time in it (`replayed.until`, which counts the replayed message the session is
+    on now) is still over the limit.
 
-  It keeps the checkpoint the session had before that delivery, the earliest while it
-  stays late (`lane.lateAt`, when it was last found late); no gap opens and nothing is
-  asked. When the lane is judged on time again, `lateAgain` opens an ordinary gap from
+  It keeps the earliest start while the lane stays late (`lane.lateAt`, when it was last
+  found late); no gap opens and nothing is asked. When the lane is judged on time again
+  with a start that is not genuine, every late delivery of the spell was explained by
+  replay traffic: the start is dropped (`dropLateStart`), at the tick or at a request for
+  another reason, and the producer comes up as before. With a genuine one, `lateAgain` opens an ordinary gap from
   `lateFrom` through `openGap` (joined, earliest start, a new number, so no recovery in
   flight covers it), flagged `fromLate`; the evidence is a sample on the lane's queue
   taken after it was last found late, within the limit, with the clock offset fresh (a
@@ -1182,10 +1185,13 @@ is achieved structurally instead:
   snapshot_complete) is any failed recovery. A gap that only a lane's lateness opened (`gap.onlyLate`) and
   nothing has asked for goes back into the late start whenever the lane is seen late
   (`seenLate`: a sample of age over the limit, or `lane.late` at the tick, whether or not
-  the sample may set a new start; it also advances `lane.lateAt` of a lane that keeps a
-  late start, quiet or behind a replay included, so only a later sample releases it), so a request that waited for its backoff or for the
-  recovery in flight is not sent into the renewed backlog; a gap another reason joined
-  stays, and so does one a recovery in flight covers. `lateAgain` records the start it
+  the sample is genuine; it also advances `lane.lateAt` of a lane that keeps a late start,
+  quiet or excused included, so only a later sample releases it), genuine as the spell that
+  opened it was, so a request that waited for its backoff or for the recovery in flight is
+  not sent into the renewed backlog; a gap another reason joined stays, and so does one a
+  recovery in flight covers. A late start folded into a gap the safety net opened for its
+  reset (from the lane's start, so from the late start too) keeps that gap the net's, so
+  the net's own request does not cancel its reset. `lateAgain` records the start it
   uses as the lane's `lossFrom`, as a lost queue does, so a seed the client sets before
   the first recovery completed does not move it.
   The lateness of a delivery is the message's own timestamp against the producer's clock:
