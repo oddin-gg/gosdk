@@ -336,6 +336,10 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 	for _, l := range s.lanes {
 		t := m.byID[l.producer]
 		a := t.active
+		if a != nil {
+			// what it dropped no longer counts: the sessions left are those that were asked
+			delete(a.discarded, id)
+		}
 		if a != nil && a.awaited[id] {
 			delete(a.awaited, id)
 			seenAny := len(a.seen) > 0
@@ -356,6 +360,7 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		}
 		delete(e.awaited, id)
 		delete(e.seen, id)
+		delete(e.discarded, id)
 		// as for a recovery: with no snapshot_complete seen, and none left to wait
 		// for, the API's answer decides (a snapshot_complete seen has accepted it)
 		if e.allSeen() && e.accepted {
@@ -934,14 +939,19 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 	if t == nil || requestID == 0 {
 		return
 	}
+	// a session that has supplied its marker has what the request sent: a duplicate of
+	// the marker dropped later says nothing against it
 	if a := t.active; a != nil && a.requestID == requestID && a.awaited[id] {
+		if a.seen[id] {
+			return
+		}
 		if a.discarded == nil {
 			a.discarded = make(map[uuid.UUID]bool)
 		}
 		a.discarded[id] = true
 		return
 	}
-	if e := m.eventRecoveries[requestID]; e != nil && e.producerID == producerID && e.awaited[id] {
+	if e := m.eventRecoveries[requestID]; e != nil && e.producerID == producerID && e.awaited[id] && !e.seen[id] {
 		if e.discarded == nil {
 			e.discarded = make(map[uuid.UUID]bool)
 		}
@@ -1393,13 +1403,8 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	t.active = nil
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
+	m.retryWhatWasDropped(t, a)
 	if t.gap != nil && t.gap.seq <= a.covers {
-		// what a session that dropped the recovery's messages missed stays a gap of its own
-		for _, s := range m.sessions {
-			if l := s.lane(t.id); l != nil && a.discarded[s.id] && l.gap == nil {
-				l.gap = m.openGap(nil, t.gap.from, false)
-			}
-		}
 		t.gap = nil
 	}
 	if t.rewind != nil && t.rewind.seq <= a.covers && len(a.discarded) == 0 {
@@ -1438,6 +1443,31 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		return
 	}
 	m.bringUp(t, causeRecoveryCompleted)
+}
+
+// retryWhatWasDropped leaves every session still open that dropped the recovery with a
+// gap of its own that asks for it again: from the earliest of where the recovery started
+// (the zero time, a full snapshot, is the earliest of all), where the producer's gap
+// started when the recovery covered it, and where the lane's own gap started. The gap
+// is merged with the lane's, so the earlier start is kept, and it has a new number, so
+// no recovery in flight covers it. It runs before the covered gaps are closed.
+//
+// What the lane's gap carries is kept: a reset's mark (the producer stays down for it
+// until a recovery has reached the session) and where a loss of the queue began (a start
+// the client sets later never replaces that). A pending reset's mark is cleared, as the
+// gap now stands for a recovery that is missing, not for a reset not made yet.
+func (m *machine) retryWhatWasDropped(t *track, a *active) {
+	for _, s := range m.sessions {
+		l := s.lane(t.id)
+		if l == nil || !a.discarded[s.id] {
+			continue
+		}
+		from := a.after
+		if t.gap != nil && t.gap.seq <= a.covers {
+			from = earlierOf(from, t.gap.from)
+		}
+		l.gap = m.openGap(l.gap, from, false)
+	}
 }
 
 // witnessed reports whether a session still open saw the recovery's
