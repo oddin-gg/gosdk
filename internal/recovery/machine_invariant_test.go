@@ -105,6 +105,7 @@ func TestInvariant_RegressionRuns(t *testing.T) {
 		{"a step back seen after the last genuine lateness took a lane's delay gap back, and it was asked for once more", 140117, worldOptions{clocks: true}},
 		{"a step back before the first alive the machine handled of a producer, disabled from the start", 158639, worldOptions{eagerNet: true, clocks: true}},
 		{"a second step back dropped the hold of the first on a session that still held what was sent before it", 156468, worldOptions{eagerNet: true, clocks: true}},
+		{"a queue lost after a step back, recovered before the alive that showed it, was not asked for again", 163363, worldOptions{eagerNet: true, clocks: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, c.opts) })
 	}
