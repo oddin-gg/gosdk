@@ -738,8 +738,8 @@ func (m *machine) loseLane(l *lane, cause statusCause, gen uint64) {
 	if l.evGen > gen {
 		return
 	}
-	l.lateSet, l.lateFrom = false, time.Time{}
-	l.maybe = nil
+	l.lateSet, l.lateFrom, l.genuine = false, time.Time{}, false
+	l.held = nil
 	// what the lane took, and how old, was of the queue that is gone: the new one has
 	// none yet, and a lane that has taken nothing counts as on time
 	l.taken, l.hasAge = false, false
@@ -882,6 +882,10 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 // when the session began processing it. requestID is the recovery's request id a
 // snapshot message carries, 0 for a live one.
 func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedAt, markAt time.Time, taken Stamp, requestID int) {
+	if s := m.session(id); s != nil {
+		// whatever its producer and its queue: the session spent the time on it
+		s.replayed.message(taken.mono, requestID != 0)
+	}
 	s, t, l := m.laneOf(id, producerID)
 	if l == nil {
 		return
@@ -890,9 +894,6 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 	if current {
 		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
 		l.evGen = max(l.evGen, gen)
-	}
-	if requestID != 0 {
-		m.seeReplay(s, requestID, producerID, taken.mono)
 	}
 	m.settle(s, taken.mono)
 	if !validStamp(generatedAt) {
@@ -929,6 +930,9 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 // the session, but it moves no checkpoint; the next alive, or the message when it
 // settles, does.
 func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generatedAt, markAt time.Time, taken Stamp, subscribed, held bool) {
+	if s := m.session(id); s != nil {
+		s.replayed.alive(taken.mono, held)
+	}
 	if !validStamp(generatedAt) {
 		return
 	}
@@ -945,7 +949,12 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 		l.evGen = max(l.evGen, gen)
 	}
 	m.heard(t, id, generatedAt, 0)
-	if current {
+	switch {
+	case current && held:
+		// a message taken before it may be a replayed one not reported yet: it is judged
+		// once the session reports something taken after it
+		m.holdLate(s, l, t, generatedAt, taken)
+	case current:
 		m.observeLate(s, l, t, generatedAt, taken)
 	}
 	if subscribed && !held {
@@ -1167,83 +1176,38 @@ func (m *machine) gapCause(t *track) statusCause {
 }
 
 // settle says the machine has handled every delivery the session took before taken, on the
-// monotonic clock (see session.settled): a completion's jump that only such a delivery
-// could need is forgotten.
+// monotonic clock (see session.settled): the late alives held before it are judged, now that
+// what they waited behind has been reported, and a completion's jump that only such a
+// delivery could need is forgotten.
 func (m *machine) settle(s *session, taken time.Duration) {
 	if taken <= s.settled {
 		return
 	}
 	s.settled = taken
 	for _, l := range s.lanes {
-		l.jumps = slices.DeleteFunc(l.jumps, func(j jump) bool { return j.at <= taken })
-	}
-	m.decideReplays(s)
-}
-
-// endReplay says the replay of the request ended for the session at mono.
-func (m *machine) endReplay(s *session, requestID int, mono time.Duration) {
-	s.replay.finish(requestID, mono)
-	m.decideReplays(s)
-}
-
-// decideReplays forgets the requests that ended with nothing of them taken, once the
-// session has settled past their end: they were no replay, and what the lanes kept
-// provisionally waiting on them alone is late evidence.
-func (m *machine) decideReplays(s *session) {
-	none := s.replay.settled(s.settled)
-	if len(none) == 0 {
-		return
-	}
-	for _, l := range s.lanes {
-		t := m.byID[l.producer]
-		kept := l.maybe[:0]
-		for _, p := range l.maybe {
-			p.waits = slices.DeleteFunc(p.waits, func(id int) bool { return slices.Contains(none, id) })
-			if len(p.waits) > 0 {
-				kept = append(kept, p)
-			} else if t != nil {
-				m.lateFound(t, l, p.from, p.at)
+		if t := m.byID[l.producer]; t != nil {
+			for len(l.held) > 0 && l.held[0].at < taken {
+				h := l.held[0]
+				l.held = l.held[1:]
+				m.judge(s, l, t, h.age, h.at)
 			}
 		}
-		l.maybe = kept
-	}
-}
-
-// seeReplay says the session took, at taken, a message of the producer carrying the request
-// id. When it is the first sign of a pending request, the request was a replay, and what
-// the lanes kept provisionally waiting on it was queued behind it.
-func (m *machine) seeReplay(s *session, requestID, producerID int, taken time.Duration) {
-	if !s.replay.see(requestID, producerID, taken) {
-		return
-	}
-	for _, l := range s.lanes {
-		l.maybe = slices.DeleteFunc(l.maybe, func(p maybeLate) bool { return slices.Contains(p.waits, requestID) })
-	}
-}
-
-// keepProvisionally keeps a late start from, of a delivery taken at at, until the pending
-// requests it waits on are decided (see lane.maybe).
-func (m *machine) keepProvisionally(t *track, l *lane, from time.Time, at time.Duration, waits []int) {
-	if i := slices.IndexFunc(l.maybe, func(p maybeLate) bool { return slices.Equal(p.waits, waits) }); i >= 0 {
-		p := &l.maybe[i]
-		p.from, p.at = earlierOf(p.from, from), max(p.at, at)
-		return
-	}
-	l.maybe = append(l.maybe, maybeLate{from: from, at: at, waits: waits})
-	if len(l.maybe) > maxProvisional {
-		m.lateFound(t, l, l.maybe[0].from, l.maybe[0].at)
-		l.maybe = slices.Delete(l.maybe, 0, 1)
+		if len(l.held) == 0 {
+			l.held = nil
+		}
+		l.jumps = slices.DeleteFunc(l.jumps, func(j jump) bool { return j.at <= taken })
 	}
 }
 
 // snapshotComplete says a session has seen a snapshot_complete; an id the
 // machine has not in flight is counted, and ignored. taken is when the session took
-// the marker: the replay it ends is over from then, not from when the machine
-// handles the fact, so a live message taken after the marker and handled after it
-// is behind no replay.
+// the marker: a take, which may end the span of a replayed message reported later.
 func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, taken Stamp) {
 	t := m.known(producerID)
 	s := m.session(id)
+	if s != nil {
+		s.replayed.marker(taken.mono)
+	}
 	if t == nil || (s != nil && s.underway != 0) {
 		// from the queue the reset replaces: what it completes is asked for again
 		// once the reset is done
@@ -1252,10 +1216,6 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 	if a := t.active; a != nil && a.requestID == requestID {
 		if a.awaited[id] {
 			a.seen[id] = true
-			if s != nil {
-				m.seeReplay(s, requestID, producerID, taken.mono)
-				m.endReplay(s, requestID, taken.mono)
-			}
 			if s != nil && s.pending != nil && s.pending.asked[producerID] == a {
 				// the session has what the recovery sent: a reset now would drop it; no
 				// failure of the net's, so it is reported only for a producer disabled meanwhile
@@ -1281,10 +1241,6 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 			// sessions still awaited
 			first := !e.seen[id]
 			e.seen[id] = true
-			if s != nil {
-				m.seeReplay(s, requestID, producerID, taken.mono)
-				m.endReplay(s, requestID, taken.mono)
-			}
 			// a snapshot_complete says the API took the request, whatever it answers later
 			e.accepted = true
 			switch {
@@ -1402,8 +1358,13 @@ func (m *machine) request(t *track, mono time.Duration) {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && m.onTimeAgain(t, l, mono) {
 			// a recovery goes out for another reason: it covers what the lane's lateness
-			// may have dropped too, the lane being on time on evidence
-			m.lateAgain(t, l, mono)
+			// may have dropped too, the lane being on time on evidence; a start that is not
+			// genuine is dropped as the delay check drops it
+			if l.genuine {
+				m.lateAgain(t, l, mono)
+			} else {
+				m.dropLateStart(l)
+			}
 		}
 	}
 	now := m.clock.Now()
@@ -1428,11 +1389,6 @@ func (m *machine) request(t *track, mono time.Duration) {
 			// at most one recovery of what lateness may have dropped for each
 			// delayRecoveryEvery from when it is sent, whatever becomes of it
 			t.delayNotBefore = mono + delayRecoveryEvery*m.settings.maxInactivity
-		}
-	}
-	for id := range a.awaited {
-		if s := m.session(id); s != nil {
-			s.replay.start(requestID, t.id, mono)
 		}
 	}
 	a.causes = append(a.causes, t.cause)
@@ -1469,8 +1425,7 @@ func (m *machine) earlierThanCheckpoints(t *track, a *active) map[uuid.UUID]stri
 		// this session's own late start is named only when it accounts for it
 		why := "an earlier gap of the producer"
 		lateGap := l.gap != nil && l.gap.fromLate && !l.gap.lateFrom.After(a.after)
-		maybe := slices.ContainsFunc(l.maybe, func(p maybeLate) bool { return !p.from.After(a.after) })
-		if lateGap || maybe || (l.lateSet && !l.lateFrom.After(a.after)) {
+		if lateGap || (l.lateSet && !l.lateFrom.After(a.after)) {
 			why = "where the session was first found late"
 		}
 		if t.rewind != nil && !t.rewind.from.After(a.after) {
@@ -1955,18 +1910,6 @@ const (
 	endedLost     = "lost with a queue or the connection"
 )
 
-// endReplays says the replay of a recovery that ended without completing has ended for the
-// sessions it was sent to: they have seen all of it that will come. A completed one has
-// ended for each as it saw its snapshot_complete. The same for an event recovery (endEvent).
-func (m *machine) endReplays(a *active) {
-	mono := m.mono()
-	for id := range a.awaited {
-		if s := m.session(id); s != nil {
-			m.endReplay(s, a.requestID, mono)
-		}
-	}
-}
-
 // ended says the recovery is no longer waited for, without completing: what it
 // sent may still be on its way, ahead of the snapshot of the next one asked for.
 // Whichever way a recovery ends, a reset that asked for it is cancelled: the
@@ -1978,7 +1921,6 @@ func (m *machine) endReplays(a *active) {
 func (m *machine) ended(t *track, a *active, mono time.Duration, how string, lost bool) {
 	t.active = nil
 	t.pausedUntil = mono
-	m.endReplays(a)
 	m.out.requestEnded(a.requestID)
 	t.remember(m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
@@ -2118,11 +2060,6 @@ func (m *machine) issueEvent(t *track, requestID int, eventID types.URN, statefu
 		heardAt:     now.mono,
 	}
 	m.counters.eventRequested++
-	for id := range m.eventRecoveries[requestID].awaited {
-		if s := m.session(id); s != nil {
-			s.replay.start(requestID, t.id, now.mono)
-		}
-	}
 	m.out.eventRequest(eventRequest{
 		producerID: t.id,
 		producer:   t.producer.Name(),
@@ -2238,12 +2175,6 @@ func (m *machine) failEvent(e *eventActive, status types.RecoveryRequestStatus, 
 // endEvent takes the event recovery out of flight and reports how it ended.
 func (m *machine) endEvent(e *eventActive, status types.RecoveryRequestStatus, err error) {
 	delete(m.eventRecoveries, e.requestID)
-	mono := m.mono()
-	for id := range e.awaited {
-		if s := m.session(id); s != nil {
-			m.endReplay(s, e.requestID, mono)
-		}
-	}
 	m.out.eventEnded(eventOutcome{
 		producerID: e.producerID, requestID: e.requestID, eventID: e.eventID, status: status, err: err,
 	})
@@ -3281,8 +3212,9 @@ type session struct {
 	nextResetAt time.Duration
 	// lagging says the session is too far behind and the net's resets are spent.
 	lagging bool
-	// replay is where the session's queue stands against the replays delivered to it.
-	replay replay
+	// replayed is the time the session spent on replayed messages: what excuses a late
+	// delivery for the part of its wait it explains.
+	replayed replayTime
 	// settled is a take time, on the monotonic clock, before which the machine has handled
 	// every delivery the session took: the session hands its messages to the client in
 	// the order it took them and reports each once it settled, and it reports an alive
@@ -3295,16 +3227,16 @@ type session struct {
 
 // start is where a recovery of the lane's producer would have to start for the
 // lane to miss nothing: its checkpoint, or the earlier point where it was first
-// found late and has not been on time since, or that a delivery kept provisionally
-// (maybe) would make it.
+// found late and has not been on time since, genuine or not, or that a late alive
+// held and not judged yet would make it.
 func (l *lane) start() time.Time {
 	start := l.checkpoint
 	if l.lateSet {
 		start = earlierOf(start, l.lateFrom)
 	}
-	for _, p := range l.maybe {
-		// not decided yet whether it was behind a replay: as far back as it may be
-		start = earlierOf(start, p.from)
+	for _, h := range l.held {
+		// not judged yet: as far back as it may be
+		start = earlierOf(start, l.checkpointAt(h.at))
 	}
 	return start
 }
@@ -3350,20 +3282,24 @@ type lane struct {
 	late bool
 	// lateSet says lateFrom is set: where the lane's queue may have lost messages to
 	// a queue length limit while it was late, the checkpoint the session had before the
-	// first delivery that proved it late (a message generated after the producer's last
-	// recovery ended, that the lane took outside any replay it was behind), or that a
-	// quiet lane on a bound queue had; the zero time for everything. The messages
-	// generated before were queued behind the replay of a recovery, and say nothing of
-	// the queue. No gap is open for it, and nothing is asked, until the lane is on time
-	// again, on the evidence of a sample.
+	// first delivery that it took late (a live message or an alive older than the maximum
+	// inactivity), or that a quiet lane on a bound queue had at its last take; the zero
+	// time for everything. The earliest is kept. No gap is open for it, and nothing is
+	// asked, until the lane is on time again, on the evidence of a sample.
 	lateSet  bool
 	lateFrom time.Time
-	// maybe are late starts kept provisionally: deliveries taken while requests the
-	// session had seen nothing of were pending, which they may have been queued behind.
-	// Those that wait on the same requests are one, with the earliest start and the latest
-	// take time of them. The session's replay says whether they were behind a replay
-	// (dropped) or none of the requests had one (they become the late start).
-	maybe []maybeLate
+	// genuine says a delivery of the spell waited longer than the limit with the time the
+	// session spent on replayed messages taken out (see replayTime), or a quiet spell
+	// outlasted the limit so: the queue was behind on its own, and may have dropped what a
+	// recovery from lateFrom brings back. Without it, every late delivery of the spell was
+	// explained by replay traffic, and the start is dropped once the lane is on time again.
+	// It is never cleared but with the start, when the start goes into a gap.
+	genuine bool
+	// held are the late alives the session took while a message it handed to the client
+	// had not settled, not judged yet: the messages taken before them, which may be
+	// replayed, are still to be reported. Each is judged once the session reports
+	// something taken after it (settle), at most maxHeld of them.
+	held []heldLate
 	// lateAt is when, on the monotonic clock, the lane was last found late: an on-time
 	// sample taken after it is the evidence that it is on time again, one measured
 	// before it is not.
@@ -3379,17 +3315,15 @@ type lane struct {
 	jumps []jump
 }
 
-// maybeLate is a late start a lane keeps until the requests it waits on, by id and
-// sorted, are decided: from where, and the latest take time of the deliveries that set it.
-type maybeLate struct {
-	from  time.Time
-	at    time.Duration
-	waits []int
+// heldLate is a late alive not judged yet: when the session took it, on the monotonic
+// clock, and how old it was then.
+type heldLate struct {
+	at, age time.Duration
 }
 
-// maxProvisional bounds the provisional starts a lane keeps. Beyond it the oldest is taken
-// for late evidence at once: one recovery more at most, never a loss hidden.
-const maxProvisional = 32
+// maxHeld bounds the late alives a lane keeps for judging. Beyond it the oldest is judged
+// at once, as if nothing it waited behind was replayed: one recovery more at most.
+const maxHeld = 4
 
 // jump is a checkpoint a completion moved, and when, on the monotonic clock.
 type jump struct {
@@ -3450,178 +3384,6 @@ type gap struct {
 	// start, since a recovery sent into the renewed backlog could be cut from the
 	// queue with it. A gap joined with any other is not, and is asked for as it is.
 	onlyLate bool
-}
-
-// replay is where a session's queue stands against the replays delivered to it: the
-// snapshots of the recoveries of any producer it receives and of the event recoveries it
-// awaits go through the one queue its live messages of every producer do. What it took
-// while one was on its way was queued behind it, so it is old when handled and says
-// nothing of the queue, of whichever producer. The boundaries are the session's own, kept
-// after the requests that made them have ended, on the monotonic clock: a message's
-// generation time is taken to that clock by its own producer's offset, so that producers
-// whose clocks differ share one record.
-//
-// Each request is judged on its own. It is a replay only if the session took a message of
-// it, a snapshot message or the marker: a request that ended with none (refused, timed out,
-// lost) delivered nothing that anything could queue behind, and judges no delivery. What
-// the session takes while a request it has seen nothing of is pending is neither evidence
-// nor behind a replay yet: the lane keeps it provisionally (lane.maybe), with the requests
-// it waits on, until each says which. A request that ended with nothing of it taken stays
-// pending until the machine has handled every delivery the session took before the end
-// (session.settled): the report of a snapshot message the session took before the end can
-// reach the machine after it, and still proves the replay.
-type replay struct {
-	// pending are the requests not decided for the session yet, by id: open, or ended with
-	// nothing of them taken and not settled.
-	pending map[int]*request
-	// past are the replays that ended, oldest first, overlapping ones joined, at most
-	// replayEpisodes: an older one is forgotten, which can only make a delivery count as
-	// evidence (one extra recovery), never hide one. For a delivery taken after every end,
-	// the newest end says all the older ones would.
-	past []episode
-}
-
-// replayEpisodes bounds the ended replays a session keeps.
-const replayEpisodes = 8
-
-// request is a recovery or event recovery the session awaits: the producer it was asked
-// of, when it was issued, and when its replay ended for the session, once ended; seen says
-// a message of it was taken.
-type request struct {
-	producer    int
-	issued, end time.Duration
-	ended, seen bool
-}
-
-// episode is a replay that ended, or overlapping ones: issued when the first was asked
-// for, end the latest end.
-type episode struct {
-	issued, end time.Duration
-}
-
-// start says a recovery or event recovery of the producer, which the session awaits, was
-// asked for at mono.
-func (r *replay) start(requestID, producerID int, mono time.Duration) {
-	if r.pending == nil {
-		r.pending = make(map[int]*request)
-	}
-	r.pending[requestID] = &request{producer: producerID, issued: mono}
-}
-
-// see says a message of the producer carrying the request id, or its marker, was taken at
-// taken; it reports whether that is the first sign of one of the session's pending
-// requests, asked of that producer: a message of another producer with the same id is no
-// sign of the replay. A request that had ended is a replay that ended then, or when this
-// message was taken, the later.
-func (r *replay) see(requestID, producerID int, taken time.Duration) bool {
-	q := r.pending[requestID]
-	if q == nil || q.producer != producerID || q.seen {
-		return false
-	}
-	q.seen = true
-	if q.ended {
-		q.end = max(q.end, taken)
-		r.over(requestID, q)
-	}
-	return true
-}
-
-// finish says the replay of the request ended for the session, at mono; one that is not
-// pending, or has ended already, changes nothing. One that was seen is a replay that ended;
-// one that was not stays pending until it settles.
-func (r *replay) finish(requestID int, mono time.Duration) {
-	q := r.pending[requestID]
-	if q == nil || q.ended {
-		return
-	}
-	q.ended, q.end = true, mono
-	if q.seen {
-		r.over(requestID, q)
-	}
-}
-
-// over records the request as a replay that ended, joined with the newest one when they
-// overlap: a delivery is behind two overlapping replays exactly when it is behind the
-// stretch from the first issue to the later end.
-func (r *replay) over(requestID int, q *request) {
-	delete(r.pending, requestID)
-	if n := len(r.past); n > 0 && q.issued <= r.past[n-1].end && q.end >= r.past[n-1].issued {
-		last := &r.past[n-1]
-		last.issued, last.end = min(last.issued, q.issued), max(last.end, q.end)
-		return
-	}
-	if len(r.past) == replayEpisodes {
-		r.past = slices.Delete(r.past, 0, 1)
-	}
-	r.past = append(r.past, episode{issued: q.issued, end: q.end})
-}
-
-// settled forgets the requests that ended with nothing of them taken at or before settled
-// (see session.settled): no delivery the session took before their end is left to report
-// a message of them. It returns their ids.
-func (r *replay) settled(settled time.Duration) []int {
-	var none []int
-	for id, q := range r.pending {
-		if q.ended && !q.seen && q.end <= settled {
-			delete(r.pending, id)
-			none = append(none, id)
-		}
-	}
-	return none
-}
-
-// lastEnd is when the session's last replay ended, on the monotonic clock: zero for none.
-func (r *replay) lastEnd() time.Duration {
-	var end time.Duration
-	for _, e := range r.past {
-		end = max(end, e.end)
-	}
-	return end
-}
-
-// busy reports whether a request the session awaits is not decided yet.
-func (r *replay) busy() bool { return len(r.pending) > 0 }
-
-// verdict says what a delivery is of the session's queue.
-type verdict int
-
-const (
-	// evidence: it was not behind a replay.
-	evidence verdict = iota
-	// behind: it was queued behind a replay, and says nothing.
-	behind
-	// provisional: it was taken while a request it may be behind was pending with nothing
-	// of it seen: it says something unless one of them turns out to be a replay.
-	provisional
-)
-
-// judge says what a delivery taken at taken and generated at generated (the monotonic
-// clock, see replay) is, against the requests in effect when it was taken, and for a
-// provisional one the ids of the pending requests it waits on, sorted. It is behind a
-// replay when one that was seen was open then, or ended before and the delivery was
-// generated before the end (queued behind it). A delivery taken before a request was
-// issued was never behind that one.
-func (r *replay) judge(taken, generated time.Duration) (verdict, []int) {
-	for _, e := range r.past {
-		if taken >= e.issued && (taken < e.end || generated < e.end) {
-			return behind, nil
-		}
-	}
-	var waits []int
-	for id, q := range r.pending {
-		if taken < q.issued || (q.ended && taken >= q.end && generated >= q.end) {
-			continue
-		}
-		if q.seen {
-			return behind, nil
-		}
-		waits = append(waits, id)
-	}
-	if len(waits) == 0 {
-		return evidence, nil
-	}
-	slices.Sort(waits)
-	return provisional, waits
 }
 
 // active is a producer's recovery in flight.

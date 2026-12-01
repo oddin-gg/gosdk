@@ -790,7 +790,9 @@ func TestNet_SampleTakenBeforeTheCompletionButHandledAfterItIsStillTheRecoverys(
 
 // SafetyNetTest: aRequestTheApiDidNotAcceptMeansNoResetAndTheNetBacksOff
 func TestNet_RequestTheApiDidNotAcceptMeansNoResetAndTheNetBacksOff(t *testing.T) {
-	f := upNet(t, all)
+	// no session is late: its stale stretches, taken with no replay before them, would
+	// record a genuine late start, and its delay recovery is not what this is about
+	f := upNetNeverLate(t, statefulWindow)
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
@@ -912,7 +914,9 @@ func resetUntilTheSessionLags(f *netFeed, start time.Time) []int {
 
 // SafetyNetTest: theNetResetsASessionThreeTimesPerCooldownWithBackoffThenTheSessionLags
 func TestNet_ResetsASessionThreeTimesPerCooldownWithBackoffThenTheSessionLags(t *testing.T) {
-	f := upNet(t, all)
+	// no session is late: its stale stretches, taken with no replay before them, would
+	// record a genuine late start, and its delay recovery is not what this is about
+	f := upNetNeverLate(t, statefulWindow)
 	start := f.now()
 	resetAt := resetUntilTheSessionLags(f, start)
 	if !slices.Equal(resetAt, []int{61, 122, 242}) {

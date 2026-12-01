@@ -768,11 +768,13 @@ func TestMachineTime_OnlyASessionStillAwaitingTheSnapshotCompletePutsOffTheDeadl
 // ---- the session that processes late, per session (Q12)
 
 // RecoveryMachineTest: aSessionThatProcessesLateTakesTheProducerDownWithoutARecoveryUntilItCatchesUp
+// The lateness is the replay's: the session spent the wait on an event recovery's replay.
 func TestMachineTime_SessionThatProcessesLateTakesTheProducerDownWithoutARecoveryUntilItCatchesUp(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
+	takeReplay(f, 1, live, f.recoverEvent(live), 25*time.Second)
 	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
 	late := f.lastStatus(pre)
@@ -807,7 +809,9 @@ func TestMachineTime_LatenessIsMeasuredPerSession(t *testing.T) {
 	expectDown(t, f, pre, true, "the fast session's message does not bring it back")
 	f.live(2, pre, 0)
 	f.advance(10 * time.Millisecond)
-	expectDown(t, f, pre, false, "once the slow session is on time")
+	expectDown(t, f, pre, true, "the slow session on time asks for what its lateness may have dropped")
+	f.complete(f.lastSnapshot(pre), 1, 2)
+	expectDown(t, f, pre, false, "once that recovery completes")
 }
 
 // RecoveryMachineTest: aSessionThatTakesNothingWhileAlivesFlowIsLate
@@ -838,7 +842,9 @@ func TestMachineTime_RecoveryThatCompletesWhileASessionProcessesTheProducerLateK
 	f.bothUp(1)
 	f.unsubscribed(pre)
 	r := f.lastSnapshot(pre)
-	f.live(1, pre, 25*time.Second)
+	f.accept(r)
+	takeReplay(f, 1, pre, r.requestID, 25*time.Second)
+	f.live(1, pre, 25*time.Second) // queued behind the replay
 	f.advance(10 * time.Millisecond)
 	f.complete(r, 1)
 	late := f.lastStatus(pre)
@@ -860,7 +866,9 @@ func TestMachineTime_ProducerLateAtItsFirstRecoveryIsUpForItsFirstRecoveryOnceOn
 	f.startFeed()
 	f.alive(pre)
 	first := f.lastSnapshot(pre)
-	f.live(1, pre, 25*time.Second)
+	f.accept(first)
+	takeReplay(f, 1, pre, first.requestID, 25*time.Second)
+	f.live(1, pre, 25*time.Second) // queued behind the replay
 	f.advance(10 * time.Millisecond)
 	f.complete(first, 1)
 	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "cause")

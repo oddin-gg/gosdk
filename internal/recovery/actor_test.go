@@ -1153,7 +1153,14 @@ func TestManager_DelayedFlagIsToldAndClearsOnTheTicks(t *testing.T) {
 	r.mgr.OnMessageProcessed(s1, liveID, now.Wall(), now, 1, 0)
 	r.sync()
 	r.tick()
-	eventually(t, "the flag clearing", func() bool { s, ok := r.status(liveID); return ok && !s.IsDelayed() && !s.IsDown() })
+	eventually(t, "the flag clearing", func() bool { s, ok := r.status(liveID); return ok && !s.IsDelayed() })
+	if s, _ := r.status(liveID); !s.IsDown() {
+		t.Fatal("up before the recovery of what the lateness may have dropped")
+	}
+	// on time again, the session asks for what its queue may have dropped meanwhile
+	second := r.waitSnapshots(2)[1]
+	r.snapshotComplete(s1, liveID, second.requestID)
+	eventually(t, "the producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDelayed() && !s.IsDown() })
 }
 
 // newRigWith is newRig over a fixture that lets a test answer some requests itself:
@@ -2304,69 +2311,80 @@ func TestActor_TickIsNotStarvedByAFloodOfSamples(t *testing.T) {
 
 // ---- a refusal handled before a sample taken earlier
 
-// The API's refusal of a request is an essential fact, and overtakes a sample already
-// queued: a snapshot message of that request, taken by the session before the refusal was
-// handled, proves its replay all the same. What the session took late while the request was
-// awaited was queued behind that replay, and the lane asks for nothing once it is on time.
-func TestActor_RefusalThatOvertakesAQueuedSnapshotMessageLeavesItsReplayAReplay(t *testing.T) {
-	r := newActorRig(t)
-	blockRecoveryPosts(r)
-	r.startWith(types.AllMessageInterest, 1)
-	m := r.a.machine
-	producers := []int{liveID, preID, 3}
-	second := func(sessionAlives bool) {
-		r.clock.advance(time.Second)
-		now := r.stamp()
-		for _, p := range producers {
-			r.postAlive(p, true)
-			if sessionAlives {
-				r.a.postSample(factSessionAlive{gen: 1, session: sid(1), producer: p, generatedAt: now.Wall(), taken: now, subscribed: true})
+// The API's refusal of a request is an essential fact, and overtakes the samples already
+// queued: it says nothing of the session's queue either way. What decides is the order the
+// session took its deliveries in, which the samples keep. A late delivery taken while a
+// request was awaited and before any replayed message waited behind nothing replayed: the
+// lane recovers what its queue may have dropped once it is on time. One taken after the
+// session spent ten seconds on a replayed message is excused for those ten seconds, and
+// with them its wait is within the limit: nothing is asked.
+func TestActor_RefusalThatOvertakesQueuedSamplesChangesNothingOfTheirOrder(t *testing.T) {
+	for _, replayFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replayed message taken first %v", replayFirst), func(t *testing.T) {
+			r := newActorRig(t)
+			blockRecoveryPosts(r)
+			r.startWith(types.AllMessageInterest, 1)
+			m := r.a.machine
+			producers := []int{liveID, preID, 3}
+			second := func(sessionAlives bool) {
+				r.clock.advance(time.Second)
+				now := r.stamp()
+				for _, p := range producers {
+					r.postAlive(p, true)
+					if sessionAlives {
+						r.a.postSample(factSessionAlive{gen: 1, session: sid(1), producer: p, generatedAt: now.Wall(), taken: now, subscribed: true})
+					}
+				}
+				r.drainAll()
+				r.a.tick()
 			}
-		}
-		r.drainAll()
-		r.a.tick()
-	}
-	for _, p := range producers {
-		r.postAlive(p, true)
-	}
-	r.drainAll()
-	for _, tr := range m.tracks {
-		if a := tr.active; a != nil {
-			r.a.postAnswer(a.requestID, nil)
-			r.a.postEssential(factSnapshotComplete{session: sid(1), producer: tr.id, requestID: a.requestID, taken: r.stamp()})
-		}
-	}
-	r.drainAll()
-	for range 30 {
-		second(true)
-	}
-	if m.byID[preID].down {
-		t.Fatal("the prematch producer is not up")
-	}
-	r.postAlive(liveID, false) // a recovery of the live producer goes out
-	r.drainAll()
-	id := m.byID[liveID].active.requestID
-	for range 29 {
-		second(false) // the session takes nothing
-	}
-	now := r.stamp()
-	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-25 * time.Second), taken: now})
-	r.drainAll() // late, taken while the request is awaited and nothing of it was taken
-	r.clock.advance(10 * time.Millisecond)
-	now = r.stamp()
-	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall().Add(-time.Hour), taken: now, requestID: id})
-	r.clock.advance(10 * time.Millisecond)
-	r.a.postAnswer(id, errors.New("503")) // the refusal of a request whose snapshot did go out
-	r.drainAll()
-	for range 3 {
-		second(true) // on time
-	}
-	l := m.session(sid(1)).lane(preID)
-	if l.lateSet || l.gap != nil {
-		t.Fatalf("the late delivery was behind the replay: late start %v, gap %v", l.lateSet, l.gap != nil)
-	}
-	if a := m.byID[preID].active; a != nil {
-		t.Fatalf("recovery %d of the prematch producer went out", a.requestID)
+			for _, p := range producers {
+				r.postAlive(p, true)
+			}
+			r.drainAll()
+			for _, tr := range m.tracks {
+				if a := tr.active; a != nil {
+					r.a.postAnswer(a.requestID, nil)
+					r.a.postEssential(factSnapshotComplete{session: sid(1), producer: tr.id, requestID: a.requestID, taken: r.stamp()})
+				}
+			}
+			r.drainAll()
+			for range 30 {
+				second(true)
+			}
+			if m.byID[preID].down {
+				t.Fatal("the prematch producer is not up")
+			}
+			r.postAlive(liveID, false) // a recovery of the live producer goes out
+			r.drainAll()
+			id := m.byID[liveID].active.requestID
+			for range 19 {
+				second(false) // the session takes nothing
+			}
+			replayed := func(taken Stamp) {
+				r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall().Add(-time.Hour), taken: taken, requestID: id})
+			}
+			if replayFirst {
+				replayed(r.stamp())
+			}
+			for range 10 {
+				second(false) // the session takes nothing more: on the replayed message, if it took one
+			}
+			now := r.stamp()
+			r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-25 * time.Second), taken: now})
+			if !replayFirst {
+				r.clock.advance(10 * time.Millisecond)
+				replayed(r.stamp())
+			}
+			r.clock.advance(10 * time.Millisecond)
+			r.a.postAnswer(id, errors.New("503")) // the refusal of a request whose snapshot did go out
+			r.drainAll()
+			for range 3 {
+				second(true) // on time
+			}
+			asked := m.byID[preID].active != nil
+			expect(t, asked, !replayFirst, "a recovery of the prematch producer")
+		})
 	}
 }
 

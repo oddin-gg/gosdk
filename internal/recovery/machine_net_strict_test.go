@@ -231,7 +231,9 @@ func TestNet_ProducerWaitingForAnAliveAfterTheGiveUpHoldsTheNetBack(t *testing.T
 // A lost connection cancels the reset, and is no failure of the net's: the net's
 // backoff stays as it was, after an earlier cancellation too.
 func TestNet_LostConnectionLeavesTheNetsBackoffAsItWas(t *testing.T) {
-	f := upNet(t, all)
+	// no session is late: its stale stretches, taken with no replay before them, would
+	// record a genuine late start, and its delay recovery is not what this is about
+	f := upNetNeverLate(t, statefulWindow)
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	f.refuse(f.lastSnapshot(pre))
@@ -1270,7 +1272,9 @@ func TestNet_DisablingAnUnrelatedProducerDoesNotEndTheLagOfALaneStillBehind(t *t
 // Stale samples for less than a window, a fresh one, then stale again: the window starts
 // again at the first stale sample after the fresh one.
 func TestNet_FreshSampleBetweenTwoStaleStretchesRestartsTheWindow(t *testing.T) {
-	f := upNet(t, all)
+	// no session is late: its stale stretches, taken with no replay before them, would
+	// record a genuine late start, and its delay recovery is not what this is about
+	f := upNetNeverLate(t, statefulWindow)
 	before := f.calls()
 	f.stale(1, oldAge, 40*time.Second, f.untilAsked(before))
 	expect(t, f.calls(), before, "requests during the first stretch")
