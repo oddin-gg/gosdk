@@ -1125,7 +1125,9 @@ is achieved structurally instead:
     time inside; within a wait an episode counts whole when the wait holds it, else no
     more than the part of its replay that cannot lie outside. Where it cannot tell, it
     counts less: one recovery more at most, never a loss hidden by it. Requests, answers,
-    markers as markers, and their ends play no part. Times are on the monotonic clock: a
+    markers as markers, and their ends play no part. A marker of a request another client
+    asked for, which the actor drops as a completion, is still posted as a sample of its take
+    (`factForeignMarker`, `foreignMarker`). Times are on the monotonic clock: a
     message's generation time is taken to it with its own producer's offset.
   - a held alive (`sessionAlive` with `held`) is judged later, not never (the review's
     design left it unjudged; judging it errs toward recovering): it may wait behind a replayed message not
@@ -1140,13 +1142,17 @@ is achieved structurally instead:
     held alives not judged, so the gap of a lost or replaced queue (`loseLane` reads it
     before it clears the start), the net's preflight and window check, the
     earlier-than-checkpoint naming of a request, and the resume point all go back to it;
-    `loseLane` goes back further, to `checkpointAt(session.settled)`: a delivery of the lost
-    queue taken before a completion and not reported yet judges nothing once its queue is
-    gone. The resume point is published after every fact, and the samples still queued as
-    the actor closes, and one it took off the queue as the close was signalled
-    (`takenAtClose`), are read for a late live delivery or alive (`sampleAtClose`, judged
-    with no replay excused) before the last publish, so a completion handled ahead of them
-    cannot carry the point past what they show. A completion
+    `loseLane` goes back further (`lossStart`), to `checkpointAt` of `session.settled` and
+    of the lane's own last take: a delivery of the lost queue taken before a completion and
+    not reported yet judges nothing once its queue is gone, and a lane that has just turned
+    quiet has no late start until the next tick. The net's window check reads the same
+    `lossStart`, so it approves a reset only if the recovery after it can repeat what the
+    loss starts at. The resume point is published after every fact, and as the actor
+    closes it reads the samples it holds, the one it took off the queue as the close was
+    signalled (`takenAtClose`) and those still queued, before the essential facts left
+    (sessions' closures, which take their lanes, among them): a late live delivery or alive
+    among them (`sampleAtClose`, judged with no replay excused) takes the point back, so a
+    completion handled ahead of them cannot carry it past what they show. A completion
     moves the lane's checkpoint (`lane.jumps`): a delivery taken before one or several and
     handled after starts from the checkpoint the earliest of them moved; a jump is kept
     until `session.settled` passes it and the lane has taken something after it (`lastAt`,
@@ -1205,9 +1211,12 @@ is achieved structurally instead:
   recovery in flight covers. A late start folded into a gap the safety net opened for its
   reset (from the lane's start, so from the late start too) keeps that gap the net's, so
   the net's own request does not cancel its reset; the gap, `fromLate`, keeps the producer
-  down meanwhile, and a reset not made (`dropPending`) gives it back to the lane's late
-  start (`lateFound`, genuine), not deleted with the net's part and not a gap that a request
-  before the next tick could send into the backlog of a lane late again. `lateAgain` records the start it
+  down meanwhile, and a reset not made (`dropPending`) keeps it: as the gap of the net's
+  preflight while that recovery is in flight (its marker may be what cancelled the reset),
+  which its completion closes, else back in the lane's late start (`lateFound`, genuine),
+  not deleted with the net's part and not a gap that a request before the next tick could
+  send into the backlog of a lane late again; `delayHeld` holds a delay gap no recovery
+  claims while its lane keeps a late start beside it. `lateAgain` records the start it
   uses as the lane's `lossFrom`, as a lost queue does, so a seed the client sets before
   the first recovery completed does not move it.
   The lateness of a delivery is the message's own timestamp against the producer's clock:
