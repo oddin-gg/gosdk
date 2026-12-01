@@ -262,6 +262,18 @@ func TestClient_RetryAfterBeyondTheDeadlineFailsTheCall(t *testing.T) {
 // cancellation, not with the 429 that an oversized Retry-After would make final.
 func TestClient_CancellationWhileReadingA429IsNotMaskedByRetryAfter(t *testing.T) {
 	t.Parallel()
+	cancelWhileReadingA429(t, 3)
+}
+
+// The same on the last attempt: backoff/v5 checks the attempt limit before the
+// cancellation, so the call must return the context's error itself.
+func TestClient_CancellationWhileReadingTheLast429Attempt(t *testing.T) {
+	t.Parallel()
+	cancelWhileReadingA429(t, 1)
+}
+
+func cancelWhileReadingA429(t *testing.T, attempts int) {
+	t.Helper()
 	reading := make(chan struct{})
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -274,6 +286,7 @@ func TestClient_CancellationWhileReadingA429IsNotMaskedByRetryAfter(t *testing.T
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(release) })
 	c := newTestClient(t, srv)
+	c.maxAttempts = attempts
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

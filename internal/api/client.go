@@ -1307,6 +1307,14 @@ func (c *Client) do(ctx context.Context, method, path string, locale *types.Loca
 		// carries method+path+status (toAPIError) or method+path+
 		// ctx context (transport-error path); double-prefix is
 		// acceptable for the diagnostic value.
+		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+			// A call whose context is done ends with the context's error,
+			// whatever ended the loop: backoff/v5 checks the attempt limit
+			// before cancellation, so a cancellation during the last attempt
+			// would otherwise come back as that attempt's error. The error
+			// of the attempt stays in the chain.
+			return nil, nil, fmt.Errorf("api: %s %s: gave up after %d attempt(s): %w: %w", method, path, attempts, cerr, err)
+		}
 		return nil, nil, fmt.Errorf("api: %s %s: gave up after %d attempt(s): %w", method, path, attempts, err)
 	}
 	// Success: transfer ctx-cleanup ownership to the returned body (see
