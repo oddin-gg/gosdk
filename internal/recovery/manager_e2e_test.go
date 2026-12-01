@@ -990,6 +990,7 @@ func TestManager_EventRecoveryWithNoSubscriptionFailsWhenTheApiAcceptsIt(t *test
 	if got := r.hits.eventRecover.Load(); got != 1 {
 		t.Fatalf("event recovery requests = %d, want 1", got)
 	}
+	r.closeAndCollect()
 	for _, m := range r.streamed() {
 		if m.EventRecoveryMessage != nil && m.EventRecoveryMessage.RequestID() == h.RequestID() {
 			t.Fatal("the failed event recovery was told on the stream")
