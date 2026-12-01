@@ -1051,6 +1051,26 @@ func TestNet_LostConnectionWhileAResetWaitsMakesNone(t *testing.T) {
 	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
 	// a lost connection is no failure of the net's: its backoff does not start
 	expect(t, f.m.session(sid(1)).nextResetAt, time.Duration(0), "the net's backoff after the loss")
+	// nor is it counted or warned for
+	expect(t, f.m.counters.resetRequestsFailed, 0, "resets counted as not made")
+	expect(t, f.logCount("did not reset session"), 0, "safety-net failure warnings")
+}
+
+// The same with a producer the net asked for disabled immediately before the loss: the loss is what
+// cancels the reset, and it is still no failure of the net's, so nothing is counted or warned for.
+func TestNet_LostConnectionWhileAResetWaitsWithAnAskedProducerDisabledIsNoFailureEither(t *testing.T) {
+	f := upNet(t, all)
+	before := f.calls()
+	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
+	f.cat.disabled[live] = true
+	f.m.connectionDown()
+	f.accept(f.lastSnapshot(pre))
+	f.accept(f.lastSnapshot(live))
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
+	expect(t, f.m.session(sid(1)).nextResetAt, time.Duration(0), "the net's backoff after the loss")
+	expect(t, f.m.counters.resetRequestsFailed, 0, "resets counted as not made")
+	expect(t, f.logCount("did not reset session"), 0, "safety-net failure warnings")
 }
 
 // ---- RecoveryClockTest: the safety net

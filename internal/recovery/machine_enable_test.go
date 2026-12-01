@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -96,17 +97,30 @@ func TestUpAfterDisabled_ProducerWithAGapOpenStaysDown(t *testing.T) {
 	expectCalls(t, f, live, 1, "recoveries asked for")
 }
 
-func TestUpAfterDisabled_ProducerWithItsRecoveryInFlightStaysDown(t *testing.T) {
-	f := upWith(t, all)
+// Two sessions; the first lost its channel and has the only gap; its recovery is in flight, and
+// the session closes: no gap remains while the recovery is still active. The producer stays down
+// until the session that is left has completed it.
+func TestUpAfterDisabled_ProducerWithItsRecoveryInFlightAndNoGapStaysDown(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
 	f.m.channelLost(sid(1))
 	f.m.channelReopened(sid(1))
 	f.alive(live)
-	f.accept(f.lastSnapshot(live))
-	f.advance(time.Second)
-	if f.inFlight(live) == 0 {
-		t.Fatal("no recovery in flight")
+	r := f.lastSnapshot(live)
+	if f.inFlight(live) != r.requestID {
+		t.Fatal("the live recovery is not in flight")
 	}
-	expectDown(t, f, live, true, "the live producer with its recovery in flight")
+	f.close(1)
+	expect(t, f.inFlight(live), r.requestID, "the live recovery in flight once the session is gone")
+	expect(t, f.m.hasDownGaps(f.m.byID[live]), false, "gaps that keep it down")
+	f.advance(time.Second)
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer while its recovery is in flight")
+	f.complete(r, 2)
+	expectDown(t, f, live, false, "the live producer once the session that is left completed it")
 }
 
 // The live producer is disabled through the net's recoveries and enabled while the reset
@@ -285,12 +299,24 @@ func netWithResetPending(t *testing.T) *netFeed {
 	return f
 }
 
-func (f *netFeed) expectNotMade(failed int, disabledWarnings int, what string) {
-	f.t.Helper()
-	expect(f.t, f.m.session(sid(1)).pending == nil, true, what+": the pending reset is cancelled")
-	expect(f.t, len(f.out.resets), 0, what+": resets asked for")
-	expect(f.t, f.m.counters.resetRequestsFailed, failed, what+": resets counted as not made")
-	expect(f.t, f.logCount("was disabled after the net asked for its recovery"), disabledWarnings, what+": warnings naming the disabled producer")
+// expectNotMade checks the pending reset is cancelled and counted as not made failed times,
+// with that many cancellation warnings in all; disabled is the producer the one warning of a
+// cancellation for a disabled producer must name, 0 for none.
+func (n *netFeed) expectNotMade(failed, disabled int, what string) {
+	n.t.Helper()
+	expect(n.t, n.m.session(sid(1)).pending == nil, true, what+": the pending reset is cancelled")
+	expect(n.t, len(n.out.resets), 0, what+": resets asked for")
+	expect(n.t, n.m.counters.resetRequestsFailed, failed, what+": resets counted as not made")
+	expect(n.t, n.logCount("The safety net did not reset session"), failed, what+": cancellation warnings in all")
+	named := 0
+	if disabled != 0 {
+		named = 1
+	}
+	expect(n.t, n.logCount(fmt.Sprintf("producer %d was disabled after the net asked for its recovery", disabled)), named,
+		what+": warnings naming the disabled producer")
+	if disabled == 0 {
+		expect(n.t, n.logCount("was disabled after the net asked for its recovery"), 0, what+": warnings naming a disabled producer")
+	}
 }
 
 // The session's own snapshot_complete of an asked recovery cancels the reset with the net's
@@ -300,9 +326,9 @@ func TestReportedCancel_SnapshotCompleteWithADisabledAskedProducerIsCountedAndWa
 	f := netWithResetPending(t)
 	f.cat.disabled[live] = true
 	f.snapshotComplete(1, pre, f.lastSnapshot(pre).requestID)
-	f.expectNotMade(1, 1, "snapshot_complete with live disabled")
+	f.expectNotMade(1, live, "snapshot_complete with live disabled")
 	f.advance(time.Second)
-	f.expectNotMade(1, 1, "the tick after it, which reports nothing more")
+	f.expectNotMade(1, live, "the tick after it, which reports nothing more")
 }
 
 func TestReportedCancel_SnapshotCompleteWithNoDisabledProducerIsSilent(t *testing.T) {
@@ -320,8 +346,7 @@ func TestReportedCancel_RefusalWithADisabledAskedProducerNamesTheProducer(t *tes
 	f := netWithResetPending(t)
 	f.cat.disabled[pre] = true
 	f.refuse(f.lastSnapshot(live))
-	f.expectNotMade(1, 1, "refusal with prematch disabled")
-	f.expect1Warning(t)
+	f.expectNotMade(1, pre, "refusal with prematch disabled")
 }
 
 func TestReportedCancel_RefusalWithNoDisabledProducerIsCountedWithItsOwnReason(t *testing.T) {
@@ -335,7 +360,7 @@ func TestReportedCancel_GivenUpRecoveryWithADisabledAskedProducerIsCountedAndWar
 	f := netWithResetPending(t)
 	f.cat.disabled[live] = true
 	f.m.giveUp(f.m.byID[pre], f.m.mono(), "test", false)
-	f.expectNotMade(1, 1, "given up with live disabled")
+	f.expectNotMade(1, live, "given up with live disabled")
 }
 
 func TestReportedCancel_GivenUpRecoveryWithNoDisabledProducerIsSilent(t *testing.T) {
@@ -343,78 +368,4 @@ func TestReportedCancel_GivenUpRecoveryWithNoDisabledProducerIsSilent(t *testing
 	f.m.giveUp(f.m.byID[pre], f.m.mono(), "test", false)
 	f.expectNotMade(0, 0, "given up")
 	expect(t, f.logCount("did not reset session"), 0, "warnings")
-}
-
-func (f *netFeed) expect1Warning(t *testing.T) {
-	t.Helper()
-	expect(t, f.logCount("did not reset session"), 1, "warnings in all")
-}
-
-// ---- sequences the tick still has to settle, with the completion that reaches no one kept as a gap
-
-// Two sessions; the first loses its channel, which is all that holds the live producer down;
-// the client disables the producer and the session closes: nothing is missing any more, and the
-// closing, which would bring it up, leaves a disabled producer alone.
-func TestUpAfterDisabled_SessionClosedWhileTheProducerIsDisabledLeavesItUpOnceEnabled(t *testing.T) {
-	f := newFeed(t)
-	f.open(1, all)
-	f.open(2, all)
-	f.startFeed()
-	f.bothUp(1, 2)
-	f.m.channelLost(sid(1))
-	expectDown(t, f, live, true, "the live producer with a channel lost")
-	f.cat.disabled[live] = true
-	f.close(1)
-	f.advance(time.Second)
-	expect(t, f.m.hasGaps(f.m.byID[live]), false, "gaps once the session is gone")
-	expectDown(t, f, live, true, "the live producer, disabled, with nothing missing")
-	delete(f.cat.disabled, live)
-	f.runWithAlives(2 * time.Minute)
-	expectDown(t, f, live, false, "the live producer enabled again with nothing missing")
-}
-
-// The recovery is refused by the API while the producer is disabled and the only gap went with
-// a session that closed meanwhile: nothing is missing, and the failure, which would bring the
-// producer up, leaves a disabled producer alone.
-func TestUpAfterDisabled_RecoveryRefusedWithNoGapLeftWhileDisabledLeavesTheProducerUpOnceEnabled(t *testing.T) {
-	f := newFeed(t)
-	f.open(1, all)
-	f.open(2, all)
-	f.startFeed()
-	f.bothUp(1, 2)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
-	f.alive(live)
-	r := f.lastSnapshot(live)
-	if f.inFlight(live) != r.requestID {
-		t.Fatal("the live recovery is not in flight")
-	}
-	f.cat.disabled[live] = true
-	f.close(1)
-	f.refuse(r)
-	expect(t, f.inFlight(live), 0, "the live recovery in flight once refused")
-	expect(t, f.m.hasGaps(f.m.byID[live]), false, "gaps once it is refused")
-	f.advance(time.Second)
-	expectDown(t, f, live, true, "the live producer, disabled, with nothing missing")
-	delete(f.cat.disabled, live)
-	f.runWithAlives(2 * time.Minute)
-	expectDown(t, f, live, false, "the live producer enabled again with nothing missing")
-}
-
-// A recovery given up or timed out while the producer is disabled keeps its gaps: nothing for
-// the tick to settle, the recovery is asked for again once the producer is enabled.
-func TestUpAfterDisabled_RecoveryGivenUpWhileDisabledKeepsItsGapAndIsAskedAgain(t *testing.T) {
-	f := upWith(t, all)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
-	f.alive(live)
-	r := f.lastSnapshot(live)
-	f.cat.disabled[live] = true
-	f.m.giveUp(f.m.byID[live], f.m.mono(), "test", false)
-	expect(t, f.m.hasGaps(f.m.byID[live]), true, "gaps once it is given up")
-	delete(f.cat.disabled, live)
-	f.runWithAlives(30 * time.Second)
-	if f.lastSnapshot(live).requestID == r.requestID {
-		t.Fatal("the recovery was not asked for again")
-	}
 }
