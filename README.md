@@ -369,16 +369,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   recovery moves a checkpoint to, the start of a recovery and the resume point are never
   later than the producer's clock as every alive of the last minute shows it, a clock
   ahead of the SDK's counting as the SDK's. One alive stamped ahead moves none of them
-  forward, and a producer's clock that runs ahead and then steps back leaves nothing
-  between uncovered. A producer whose clock really is ahead of the SDK's gets its
-  recoveries from the SDK's clock: they repeat up to that lead more than needed. When an
-  alive shows the producer's clock fallen back, every point the SDK keeps of it goes back
-  to the producer's clock at the alive before, and what a subscription takes afterwards
-  that was sent before the step moves its checkpoint no further: points may repeat what
-  was had, never skip what was not. Between the step and that alive the SDK cannot know of
-  it. A subscription's lateness and the safety net still read the producer's clock as its
-  last alive shows it; after a step back the safety net acts from the points the step
-  took back, instead of waiting for the clock to pass the old ones.
+  forward. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
+  the SDK's clock: they repeat up to that lead more than needed. A producer's clock is
+  trusted to run steadily, ahead of the SDK's or behind it: one that steps back or jumps
+  forward is not handled, as the feed is trusted to stamp its messages. A subscription's
+  lateness and the safety net still read the producer's clock as its last alive shows it.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
   is the seed of a producer's first recovery, and the zero time clears it (a full
   snapshot). After `Connect` the zero time does nothing: what was set before it stays
@@ -388,9 +383,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   from the lost queue's checkpoint if that is earlier; a recovery already in flight
   keeps what it asked for, and one more is asked for from the new value). A start
   ahead of the producer's clock is taken as the producer's now, read when a
-  subscription takes it, and a recovery lowers what a subscription holds after the
-  producer's now to it, so a start in the future is never kept as a checkpoint or a
-  resume point. Once the
+  subscription takes it, and the producer's first alive lowers what a subscription
+  took before its clock was known to it, so a start in the future is never kept as a
+  checkpoint or a resume point. Once the
   producer has a point of its own, an earlier value only lowers where the next
   recovery starts and opens no request, the point it is at does nothing, and a later
   one is ignored, with a WARN.

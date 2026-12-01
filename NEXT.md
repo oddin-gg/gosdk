@@ -1070,37 +1070,15 @@ recovery moves a checkpoint to, a recovery's start, the resume point) is placed 
 later than `track.pointNow`: the earliest of the producer's clock as each alive of the
 last minute (`offsetWindow`) shows it, each with a clock ahead of the SDK's taken as the
 SDK's (`clockOffset.notAhead`); the alives the actor joins in one slot keep the clock
-each of them shows (`aliveSlot.clocks`, `machine.clockSeen`). One alive stamped ahead
-moves no point forward, and a
-producer's clock that runs ahead and then steps back leaves nothing uncovered; the cost
-is a recovery that repeats up to the lead of a producer whose clock really is ahead.
-Ages, lateness, the safety net and the order of messages against a request read
-`producerNow`, the last alive's offset, as before. A lane takes the client's start
-capped at `pointNow` (`seed`). One rule keeps every stored point behind the producer's
-clock (`holdPointsAt`): whenever the machine reads that clock anew (every alive it
-handles, a joined alive's clock included, and every request), every point it keeps of
-the producer that lies after `pointNow` (the safe point, the last alive's mark, the
-producer's gap and rewind, and of each lane the checkpoint, its gap and the late start the
-gap took in, where a lost queue began and where it was late from) is lowered to it, never
-raised; a gap lowered so takes a new number, so a recovery in flight does not close it.
-An alive that shows the clock fallen back by more than a second, read off the producer's
-own clock as well as off `pointNow` (`clockRead`), holds them at the producer's clock at
-the alive before, as the new offset places it, and each lane keeps where the clock fell
-from and where it held them (`lane.fellFrom`, `heldAt`; a later fall is joined with it,
-the later from and the earlier held): a delivery stamped no later than where the clock
-fell from, possibly sent before the fall and taken ahead of what was sent after it, moves
-no checkpoint past where they were held (`afterFall`), until the lane takes one stamped
-after it, which its queue sent behind everything from before the fall. A lane whose queue
-was lost after the alive before the step gets its gap again from where the points were
-held, as a recovery of that loss asked for before may have completed from a later start.
-A fall is read off the producer's clock alone (`clockRead`): the point is capped by the
-SDK's wall clock and falls with it while the producer's clock runs on. A step back before
-the first alive the machine handles of a producer cannot be seen. A completion moves a
-checkpoint to the request's time as the offsets known then place it. Between a step back
-and the alive that shows it the machine cannot know of it: a request or a resume point
-then can still lie after the producer's clock, and the alive that follows takes them
-back. The safety net's check of a checkpoint ahead of the producer's clock stays as a
-guard; a step back takes the checkpoints back with it, and the net acts from there.
+each of them shows (`aliveSlot.clocks`, `machine.clockSeen`), each counted once. One
+alive stamped ahead moves no point forward; the cost is a recovery that repeats up to
+the lead of a producer whose clock is steadily ahead. Ages, lateness, the safety net and
+the order of messages against a request read `producerNow`, the last alive's offset, as
+before. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
+known (`holdLanesAt`), so a start in the producer's future is never kept. The producers' clocks are trusted to run steadily, ahead of the SDK's or behind it:
+a step back or a jump forward is an operational fault, not handled, as the feed is
+trusted to stamp its messages.
 A session's
 end (`OnFeedSessionGone`) is told once both its channel consumer and its loop have
 exited (`sessionGone`): a graceful close stops the consumer first, and a
