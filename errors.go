@@ -32,9 +32,12 @@ type APIError = api.Error
 //	var be *gosdk.BrokerError
 //	if errors.As(err, &be) && be.Code == 403 { /* access refused */ }
 //
-// The error of the AMQP library is deliberately not part of the chain: its
-// text can quote the access token, which is the AMQP user name. Reason is the
-// broker's text with the token removed (empty if it could not be made safe).
+// The broker's reply as the AMQP library returned it is deliberately not part
+// of the chain: its text can quote the access token, which is the AMQP user
+// name. The library's own fixed-text errors (amqp.ErrCredentials,
+// amqp.ErrVhost, amqp.ErrSASL, amqp.ErrChannelMax and the like) are kept and
+// match with errors.Is. Reason is the broker's text with the token removed
+// (empty if it could not be made safe).
 type BrokerError = sdkerr.BrokerError
 
 // Exported sentinel errors (NEXT.md §10). Match with errors.Is.

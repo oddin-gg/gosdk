@@ -42,8 +42,15 @@ func (e *safeError) Unwrap() []error { return e.chain }
 func (e *safeError) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, e.msg) }
 
 // keptSentinels are matched by identity, carry no text from the broker, and are
-// what callers branch on.
-var keptSentinels = []error{context.Canceled, context.DeadlineExceeded, amqp.ErrClosed, ErrAlreadyClosed, sdkerr.ErrClosed}
+// what callers branch on. The *amqp.Error values among them are the library's
+// own fixed-text errors (a refused login, an unknown vhost, an exhausted
+// channel space), never a broker's reply.
+var keptSentinels = []error{
+	context.Canceled, context.DeadlineExceeded, ErrAlreadyClosed, sdkerr.ErrClosed,
+	amqp.ErrClosed, amqp.ErrChannelMax, amqp.ErrSASL, amqp.ErrCredentials, amqp.ErrVhost,
+	amqp.ErrSyntax, amqp.ErrFrame, amqp.ErrFrameTooLarge, amqp.ErrCommandInvalid,
+	amqp.ErrUnexpectedFrame, amqp.ErrFieldType,
+}
 
 // safeError builds the SDK error for err, an error that came out of the AMQP
 // library. The access token is never in it, in any encoding.
@@ -63,7 +70,7 @@ func newSafeError(err error, token string) error {
 	}
 	var chain []error
 	for _, s := range keptSentinels {
-		if errors.Is(err, s) {
+		if errors.Is(err, s) && !containsForm(s.Error(), token) {
 			chain = append(chain, s)
 		}
 	}

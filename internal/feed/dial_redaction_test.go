@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -124,6 +125,45 @@ func TestSafeErrorKeepsSentinels(t *testing.T) {
 	}
 }
 
+// fixedAMQPErrors are the library's own errors: fixed text, no broker content.
+var fixedAMQPErrors = []*amqp.Error{
+	amqp.ErrClosed, amqp.ErrChannelMax, amqp.ErrSASL, amqp.ErrCredentials, amqp.ErrVhost,
+	amqp.ErrSyntax, amqp.ErrFrame, amqp.ErrFrameTooLarge, amqp.ErrCommandInvalid,
+	amqp.ErrUnexpectedFrame, amqp.ErrFieldType,
+}
+
+// The library's fixed-text errors (a refused login, an unknown vhost, an
+// exhausted channel space) stay matchable with errors.Is, returned bare or
+// wrapped, and the reply code stays reachable as *BrokerError.
+func TestSafeErrorKeepsTheLibrarySentinels(t *testing.T) {
+	const tok = `dummy"AAAA\BBBB@secret%part+x`
+	for _, sentinel := range fixedAMQPErrors {
+		for name, in := range map[string]error{"bare": sentinel, "wrapped": fmt.Errorf("dial: %w", sentinel)} {
+			t.Run(sentinel.Reason+"/"+name, func(t *testing.T) {
+				var logs bytes.Buffer
+				c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, log.New(slog.New(slog.NewJSONHandler(&logs, nil))))
+				c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) { return nil, in }
+				_, err := c.dial(t.Context())
+				if !errors.Is(err, sentinel) {
+					t.Errorf("errors.Is(%v) lost: %v", sentinel, err)
+				}
+				var be *sdkerr.BrokerError
+				if sentinel != amqp.ErrClosed && (!errors.As(err, &be) || be.Code != sentinel.Code) {
+					t.Errorf("the reply code is lost: %v", err)
+				}
+				assertNoToken(t, err, tok, tokenForms(tok), &logs)
+			})
+		}
+	}
+	// A token that happens to be part of a fixed text keeps that sentinel out.
+	const short = "access to this vhost"
+	err := newSafeError(fmt.Errorf("dial: %w", amqp.ErrVhost), short)
+	if errors.Is(err, amqp.ErrVhost) {
+		t.Errorf("a sentinel whose text carries the token was kept: %v", err)
+	}
+	assertNoToken(t, err, short, tokenForms(short), &bytes.Buffer{})
+}
+
 // walkErrors returns every error in err's graph, following both Unwrap() error
 // and Unwrap() []error.
 func walkErrors(err error) []error {
@@ -161,7 +201,7 @@ func assertNoToken(t *testing.T, err error, tok string, forms []string, logs *by
 		texts = append(texts, e.Error(), fmt.Sprintf("%#v %+v", e, e))
 		switch v := e.(type) { //nolint:errorlint // inspecting each node of the graph, not searching it
 		case *amqp.Error:
-			if v != amqp.ErrClosed {
+			if !slices.Contains(fixedAMQPErrors, v) {
 				t.Errorf("an *amqp.Error is in the error graph: %#v", v)
 			}
 		case *url.Error:
