@@ -773,7 +773,7 @@ func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received 
 	if !validStamp(generatedAt) {
 		return
 	}
-	m.downWhileResetting(t)
+	m.downForWhatIsMissing(t)
 	mono := m.mono()
 	// the alive after the one that gave a recovery up: it may be asked for again
 	t.awaitsAlive = false
@@ -1021,6 +1021,17 @@ func (m *machine) eventNoneAwaited(e *eventActive) {
 	m.eventCompleted(e)
 }
 
+// downForWhatIsMissing puts an enabled producer down that is up, or down only for a
+// processing delay, while something keeps it down: a reset under way or the gap one left,
+// or any other gap that keeps it down. A gap opened while the client had the producer
+// disabled could not put it down then, and enabling is no fact of the machine's, so this
+// runs wherever the machine acts on an enabled producer: at the tick, at its alive, and
+// before every request of it, so that no recovery goes out while it still says it is up.
+func (m *machine) downForWhatIsMissing(t *track) {
+	m.downWhileResetting(t)
+	m.markDownForGaps(t)
+}
+
 // markDownForGaps puts an enabled producer down that has a gap that keeps it down while
 // it is up or down only for a processing delay: it stays down until a recovery has reached
 // the session whose gap it is, and the delay check, which would bring it up as soon as the
@@ -1179,7 +1190,7 @@ func (m *machine) askable(t *track, mono time.Duration) bool {
 }
 
 func (m *machine) request(t *track, mono time.Duration) {
-	m.downWhileResetting(t)
+	m.downForWhatIsMissing(t)
 	now := m.clock.Now()
 	gapStart := m.oldestGap(t)
 	after := m.after(t, gapStart)
