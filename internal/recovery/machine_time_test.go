@@ -1492,19 +1492,25 @@ func TestMachineTime_ProducerClockAheadOfTheSDKsThatStepsBackLeavesNothingUncove
 	requestedAt := f.now()
 	f.complete(request, 1)
 	cp, _ := f.checkpoint(1, pre)
-	expect(t, cp.After(requestedAt), false, "the checkpoint "+fmtTime(cp)+" after the SDK's clock at the request "+fmtTime(requestedAt))
+	expectTime(t, cp, requestedAt, "the checkpoint, at the SDK's clock at the request")
 
-	// the producer's clock steps back to the SDK's; the session processes nothing
+	// the producer's clock steps back to the SDK's; a delivery taken after the completion,
+	// stamped before it and on time, settles the completion: a loss then starts at the
+	// checkpoint, not at the one the lane had before the completion
 	f.clock.advance(5 * time.Second)
 	f.alive(pre)
-	f.clock.advance(5 * time.Second)
+	f.clock.advance(time.Second)
+	f.processed(1, pre, requestedAt.Add(-time.Second), 0)
+	cp, _ = f.checkpoint(1, pre)
+	expectTime(t, cp, requestedAt, "the checkpoint after a delivery stamped before it")
+	expect(t, len(f.m.session(sid(1)).lane(pre).jumps), 0, "completions not settled")
+	f.clock.advance(4 * time.Second)
 	before := len(f.snapshots(pre))
 	f.lost(1)
 	f.reopened(1)
 	f.alive(pre)
 	expect(t, len(f.snapshots(pre)), before+1, "a recovery after the lost queue")
-	after := f.lastSnapshot(pre).after
-	expect(t, after.After(requestedAt), false, "the recovery after the step back starts at "+fmtTime(after)+", after the request "+fmtTime(requestedAt))
+	expectTime(t, f.lastSnapshot(pre).after, requestedAt, "the recovery after the step back")
 }
 
 // A producer's clock behind the SDK's, and one alive stamped ahead of the SDK's, within the
@@ -1587,4 +1593,24 @@ func TestMachineTime_CompletionMovesNoCheckpointPastAStepBackSeenWhileInFlight(t
 	f.complete(request, 1)
 	cp, _ := f.checkpoint(1, pre)
 	expectTime(t, cp, producerNow, "the checkpoint after the completion")
+}
+
+// A producer's clock ahead of the SDK's is taken as the SDK's as it read when the offset was
+// measured: a step of the SDK's wall clock since, forward or back, moves the producer's now
+// a point is placed at by nothing, only the time that passed on the monotonic clock does.
+func TestMachineClock_StepOfTheWallClockMovesNoPointOfAProducerAhead(t *testing.T) {
+	for _, step := range []time.Duration{time.Hour, -time.Hour} {
+		f := upWith(t, all)
+		for range 3 {
+			f.clock.advance(10 * time.Second)
+			f.aliveOffBy(pre, 30*time.Second, true)
+		}
+		tr := f.m.byID[pre]
+		before := tr.pointNow(f.stamp())
+		expectTime(t, before, f.now(), "the producer's now a point is placed at, before the step")
+		f.clock.stepWall(step)
+		expectTime(t, tr.pointNow(f.stamp()), before, "after a step of "+step.String())
+		f.clock.advanceMono(5 * time.Second)
+		expectTime(t, tr.pointNow(f.stamp()), before.Add(5*time.Second), "five seconds on the monotonic clock later, after a step of "+step.String())
+	}
 }
