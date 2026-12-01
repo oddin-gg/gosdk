@@ -731,10 +731,8 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	l.above = false
 	// the queue that held the backlog of a late lane is gone, and the gap starts
 	// where that backlog may have lost messages; what the new queue holds says
-	// nothing of the lane yet. A delivery of that queue taken after what the session has
-	// reported, before a completion handled since, is of a queue that is gone when it is
-	// handled and judges nothing: the gap starts at the checkpoint it was taken at.
-	start := earlierOf(l.start(), l.checkpointAt(s.settled))
+	// nothing of the lane yet
+	start := m.lossStart(s, l)
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.lose(start)
 	if l.evGen > gen {
@@ -755,6 +753,20 @@ func (l *lane) lose(from time.Time) {
 	} else {
 		l.hasLoss, l.lossFrom = true, from
 	}
+}
+
+// lossStart is where a loss of the session's queue would open the lane's gap: the lane's
+// start, or earlier the checkpoint it had at the first delivery the session took and has not
+// reported yet, or at its own last take, completions since accounted for. A delivery of that
+// queue handled after the loss judges nothing, and a lane that has just turned quiet has no
+// late start until the next tick. The net checks its reset's window against it, so that
+// the recovery after the reset can repeat what the reset drops.
+func (m *machine) lossStart(s *session, l *lane) time.Time {
+	at := s.settled
+	if l.taken {
+		at = min(at, l.lastAt)
+	}
+	return earlierOf(l.start(), l.checkpointAt(at))
 }
 
 // queueLost says the session's queue lost what it held: it misses everything
@@ -1199,7 +1211,11 @@ func (m *machine) settle(s *session, taken time.Duration) {
 		}
 		// the quiet lane's start is the checkpoint at its own last take: a jump after that
 		// stays until the lane takes something after it, whatever the other lanes take
-		l.jumps = slices.DeleteFunc(l.jumps, func(j jump) bool { return j.at <= min(taken, l.lastAt) })
+		bound := taken
+		if l.taken {
+			bound = min(bound, l.lastAt)
+		}
+		l.jumps = slices.DeleteFunc(l.jumps, func(j jump) bool { return j.at <= bound })
 	}
 }
 
@@ -2557,11 +2573,12 @@ func windowMargin(t *track) time.Duration {
 // the start, which is not clamped.
 func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int, bool) {
 	for _, l := range s.lanes {
-		if !enabled(l.producer) || l.start().IsZero() {
+		from := m.lossStart(s, l)
+		if !enabled(l.producer) || from.IsZero() {
 			continue
 		}
 		t := m.byID[l.producer]
-		if start, ok := m.windowStart(t); ok && l.start().Before(start.Add(windowMargin(t))) {
+		if start, ok := m.windowStart(t); ok && from.Before(start.Add(windowMargin(t))) {
 			return l.producer, true
 		}
 	}

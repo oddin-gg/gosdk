@@ -222,7 +222,7 @@ func TestDelay_DelayGapBesideALateStartIsNotAskedForBetweenTicks(t *testing.T) {
 	l := laneOf(f, 1, pre)
 	tr := f.m.byID[pre]
 	earlier := from.Add(-time.Minute)
-	l.gap = f.m.openGap(nil, earlier, false) // the gap of an earlier spell, left unclaimed
+	l.gap = f.m.openGap(nil, earlier, false, causeProcessingDelay) // the gap of an earlier spell, left unclaimed
 	l.gap.fromLate, l.gap.lateFrom, l.gap.onlyLate = true, earlier, true
 	tr.retryAt, tr.delayNotBefore = 0, 0 // nothing holds a request back by time
 	before := len(f.snapshots(pre))
@@ -231,4 +231,46 @@ func TestDelay_DelayGapBesideALateStartIsNotAskedForBetweenTicks(t *testing.T) {
 	f.m.tick()
 	expect(t, l.gap == nil && l.lateSet && l.genuine, true, "the tick takes the gap back into the late start")
 	expectTime(t, l.lateFrom, earlier, "the earliest start")
+}
+
+// A queue lost between two ticks, its lane quiet since a completion moved the checkpoint
+// past its last take and deliveries of another producer since: the loss's gap starts at the
+// checkpoint of the lane's last take, which no tick has made a late start yet.
+func TestDelay_QueueLostBetweenTicksStartsAtTheQuietLanesLastTake(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	start := laneOf(f, 1, pre).checkpoint
+	f.clock.advance(2 * time.Second)
+	f.alive(pre)
+	f.unsubscribed(pre)
+	f.clock.advance(3 * time.Second)
+	f.complete(f.lastSnapshot(pre), 1) // its marker only
+	f.clock.advance(time.Second)
+	f.live(1, live, 0) // the session settles past the completion
+	waitUnticked(f, 16*time.Second)
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet, false, "no tick has found the lane quiet")
+	f.lost(1)
+	expectTime(t, l.gap.from, start, "the loss's gap starts at the checkpoint of its last take")
+}
+
+// The net approves a reset by the start the reset's loss will open its gap from: a lane
+// whose checkpoint a completion moved, with what it had at its last take still needed,
+// starts there, and that is what the window check reads.
+func TestNet_WindowCheckReadsTheStartTheResetsLossUses(t *testing.T) {
+	f := upNetWithWindow(t, 60)
+	f.runFor(40 * time.Minute)
+	f.live(1, pre, 0)
+	l := laneOf(f.feed, 1, pre)
+	edge, _ := f.m.windowStart(f.m.byID[pre])
+	// a completion after its last take moved the checkpoint on from inside the margin
+	l.jump(f.m.mono() + time.Second)
+	l.jumps[len(l.jumps)-1].from = edge.Add(time.Minute)
+	f.clock.advance(2 * time.Second)
+	expect(t, l.start().After(edge.Add(resetWindowMargin)), true, "the lane's start is well inside the window")
+	_, outside := f.m.producerOutsideWindow(f.m.session(sid(1)), f.m.catalog.enabled)
+	expect(t, outside, true, "outside the window by the start the reset's loss uses")
+	f.lost(1)
+	expectTime(t, l.gap.from, edge.Add(time.Minute), "where the loss's gap starts")
 }
