@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -183,7 +184,7 @@ func TestDiscard_EventRecoveryWhoseMessagesWereDroppedEndsFailed(t *testing.T) {
 	f.m.recoveryDiscarded(sid(1), live, id)
 	f.snapshotComplete(1, live, id)
 	end := f.expectEnded(id, types.RecoveryStatusFailed)
-	expect(t, end.err == errDiscarded, true, "the reason")
+	expect(t, errors.Is(end.err, errDiscarded), true, "the reason")
 	expect(t, f.m.counters.eventAbandoned, 1, "event recoveries given up")
 }
 
