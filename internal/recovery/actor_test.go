@@ -2449,6 +2449,17 @@ func TestActor_SamplesOfOneSessionAreHandledInTheOrderItPostedThemUnderLoad(t *t
 // recovery that started later and that the session took after the sample, moved its
 // checkpoint past that.
 func TestActor_LateSampleQueuedAtTheCloseTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false)
+}
+
+// So does one the actor took off its queue just as the close was signalled: it is the
+// close's, as the samples still queued are.
+func TestActor_LateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, true)
+}
+
+func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes bool) {
+	t.Helper()
 	r := newActorRig(t)
 	blockRecoveryPosts(r)
 	r.startWith(types.AllMessageInterest, 1, 2)
@@ -2508,6 +2519,20 @@ func TestActor_LateSampleQueuedAtTheCloseTakesTheResumePointBack(t *testing.T) {
 	r.a.drainEssential()
 	if tr.active != nil || !r.timestampForRecovery(preID).After(finished) {
 		t.Fatal("the completion did not move the resume point on")
+	}
+	if takenAsTheCloseComes {
+		// the actor takes the sample off its queue, and the close is signalled before it
+		// handles it
+		signalled := false
+		r.a.beforeEssential = func() {
+			if !signalled {
+				signalled = true
+				r.a.signalStop()
+			}
+		}
+		r.a.drainSamples()
+		r.a.beforeEssential = nil
+		expect(t, len(r.a.samples), 0, "the sample is off the queue")
 	}
 	r.closeBeforeRunning()
 	if got := r.timestampForRecovery(preID); got.After(finished) {

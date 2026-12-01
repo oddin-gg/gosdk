@@ -78,6 +78,10 @@ type recoveryActor struct {
 	wake     chan struct{}
 	commands chan *recoverEventCommand
 	samples  chan fact
+	// takenAtClose are the samples the actor took off their queue just as the close was
+	// signalled, before it handled them: the close reads them with those still queued.
+	// Only the actor's goroutine touches it.
+	takenAtClose []fact
 
 	// openAlives is, per producer, the last alives fact queued for it, and otherSeq
 	// counts the essential facts that are not alives: an alive joins its producer's
@@ -713,7 +717,8 @@ func (a *recoveryActor) drainSamples() bool {
 		case f := <-a.samples:
 			a.drainEssential()
 			if a.stopping() {
-				// dropped, as the close drops the samples still queued
+				// the close's, as the samples still queued are
+				a.takenAtClose = append(a.takenAtClose, f)
 				return false
 			}
 			a.handle(f)
@@ -918,6 +923,10 @@ func (a *recoveryActor) closeMachine() {
 	for len(a.commands) > 0 {
 		(<-a.commands).reply <- recoverEventReply{err: ErrManagerClosed}
 	}
+	for _, f := range a.takenAtClose {
+		a.guard(func() { a.machine.sampleAtClose(f) })
+	}
+	a.takenAtClose = nil
 	for len(a.samples) > 0 {
 		f := <-a.samples
 		a.guard(func() { a.machine.sampleAtClose(f) })
