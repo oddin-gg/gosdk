@@ -388,6 +388,52 @@ func TestNetworkErrorWithAHiddenCredentialCauseIsRebuilt(t *testing.T) {
 	}
 }
 
+// A credential-bearing *url.Error can sit below a clean, allowed error: behind
+// a *net.DNSError's UnwrapErr, more than one level down. The graph holding it
+// is rebuilt, and a safe refused error elsewhere in the same graph stays
+// matchable.
+func TestUnsafeCauseBehindAnAllowedErrorIsNotKept(t *testing.T) {
+	const tok = `dummy"AAAA\BBBB@secret%part+x`
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5671}
+	hiddenURL := func(uri string) error {
+		return &net.DNSError{Err: "no such host", Name: "mq.example.invalid",
+			UnwrapErr: &net.DNSError{Err: "server misbehaving", Name: "mq.example.invalid",
+				UnwrapErr: benignCause{&url.Error{Op: "dial", URL: uri, Err: io.EOF}}}}
+	}
+	refused := func() error { return os.NewSyscallError("connect", syscall.ECONNREFUSED) }
+	cases := map[string]func(uri string) error{
+		"one op over both": func(uri string) error {
+			return &net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: benignCauses{[]error{refused(), hiddenURL(uri)}}}
+		},
+		"op over the lookup, joined with a refused op": func(uri string) error {
+			return errors.Join(
+				&net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: hiddenURL(uri)},
+				&net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: refused()},
+			)
+		},
+	}
+	for name, build := range cases {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
+			c.dialAMQP = func(uri string, _ amqp.Config) (*amqp.Connection, error) { return nil, build(uri) }
+			_, err := c.dial(t.Context())
+			if err == nil {
+				t.Fatal("dial succeeded")
+			}
+			assertNoToken(t, err, tok, tokenForms(tok), &logs)
+			if !errors.Is(err, syscall.ECONNREFUSED) {
+				t.Errorf("errors.Is(ECONNREFUSED) lost: %v", err)
+			}
+			for _, e := range walkErrors(err) {
+				if _, isDNS := e.(*net.DNSError); isDNS { //nolint:errorlint // inspecting each node of the graph
+					t.Errorf("the lookup error over the URI was kept: %v", e)
+				}
+			}
+		})
+	}
+}
+
 // openTestConn returns a client connection to a local listener.
 func openTestConn(t *testing.T) net.Conn {
 	t.Helper()
@@ -694,6 +740,43 @@ func TestDialFailureCarryingTheURIIsRedacted(t *testing.T) {
 			t.Fatalf("err = %v, want the cause text kept", err)
 		}
 		assertNoToken(t, err, tok, tokenForms(tok), &logs)
+	}
+}
+
+// A partial echo of an encoded form of the token (a clipped percent-encoded
+// or Go-quoted credential) holds no 8-byte piece of the raw token, yet it is
+// a piece of the token: the reason is dropped, the code stays.
+func TestPartialEchoOfAnEncodedFormIsDropped(t *testing.T) {
+	const tok = `dummy"AAAA\BBBB@secret%part+x`
+	rawPieces := leakPieces([]string{tok})
+	for _, form := range tokenForms(tok)[1:] {
+		// the longest clipped piece of the form (first and last byte cut
+		// off), at least 12 bytes, that holds no 8-byte piece of the raw token
+		piece := ""
+		for i := 1; i < len(form); i++ {
+			for j := len(form) - 1; j >= i+12 && j-i > len(piece); j-- {
+				if !slices.ContainsFunc(rawPieces, func(p string) bool { return strings.Contains(form[i:j], p) }) {
+					piece = form[i:j]
+					break
+				}
+			}
+		}
+		if piece == "" {
+			t.Fatalf("no piece of %q without the raw token", form)
+		}
+		t.Run(piece, func(t *testing.T) {
+			var logs bytes.Buffer
+			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
+			c.dialAMQP = func(string, amqp.Config) (*amqp.Connection, error) {
+				return nil, &amqp.Error{Code: amqp.AccessRefused, Reason: "ACCESS_REFUSED - user '" + piece + "'"}
+			}
+			_, err := c.dial(t.Context())
+			var be *sdkerr.BrokerError
+			if !errors.As(err, &be) || be.Code != amqp.AccessRefused || be.Reason != "" {
+				t.Errorf("BrokerError = %+v, want the code and no reason", be)
+			}
+			assertNoToken(t, err, tok, tokenForms(tok), &logs)
+		})
 	}
 }
 
