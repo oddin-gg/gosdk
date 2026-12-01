@@ -803,8 +803,12 @@ func (a *recoveryActor) handle(f fact) {
 	}
 }
 
-// takeAlives hands the machine the alives of the fact.
+// takeAlives hands the machine the alives of the fact: first the clock each of them
+// showed, then the alives the machine needs.
 func (a *recoveryActor) takeAlives(f *factAlives) {
+	for _, alive := range f.slot.clocks {
+		a.machine.clockSeen(f.producer, alive.generatedAt, alive.received)
+	}
 	for _, alive := range f.slot.inOrder() {
 		a.machine.aliveOfEpoch(f.producer, alive.generatedAt, aliveMark(alive.generatedAt, alive.received), alive.received, alive.subscribed, alive.epoch)
 	}

@@ -956,6 +956,22 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	}
 }
 
+// clockSeen records the producer's clock as an alive the actor joined with others
+// shows it, among the offsets of the last minute that the points read (pointNow): the
+// alive itself, if the machine is given it, is handled by alive. One the machine would
+// ignore is ignored here too, and a producer the catalog does not have is counted by
+// alive alone.
+func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stamp) {
+	if _, ok := m.catalog.producer(producerID); !ok && m.byID[producerID] == nil {
+		return
+	}
+	t := m.known(producerID)
+	if t == nil || !m.catalog.enabled(t.id) || !validStamp(generatedAt) {
+		return
+	}
+	t.recentOffsets = recentOffsets(t.recentOffsets, measureOffset(generatedAt, received), received.mono)
+}
+
 // processed says a session has finished a message of the producer. A live one
 // moves the session's checkpoint; a snapshot one, from a recovery, does not. One
 // without a positive timestamp moves none of that, as an alive stamped so,

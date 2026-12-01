@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -196,12 +197,16 @@ type aliveSeen struct {
 // every few seconds, but a stalled actor must not hold them one by one. It
 // keeps what the machine needs of them: the last subscribed one before the first
 // unsubscribed one, where a gap starts; that first unsubscribed one, which opens
-// the gap; and the latest.
+// the gap; and the latest. It keeps the clock each alive shows too, the last
+// maxRecentOffsets of them: the producer's now a point is placed at reads every alive
+// of the last minute (track.pointNow), and one stamped ahead must not stand alone
+// there because the alives before it were joined to it.
 type aliveSlot struct {
 	latest                       aliveSeen
 	lastSubscribedBeforeFirstOff *aliveSeen
 	firstUnsubscribed            *aliveSeen
 	afterUnsubscribed            bool
+	clocks                       []aliveSeen
 }
 
 // add joins an alive to the slot.
@@ -215,6 +220,10 @@ func (s *aliveSlot) add(alive aliveSeen) {
 		s.firstUnsubscribed = &alive
 	}
 	s.latest = alive
+	s.clocks = append(s.clocks, alive)
+	if len(s.clocks) > maxRecentOffsets {
+		s.clocks = slices.Delete(s.clocks, 0, len(s.clocks)-maxRecentOffsets)
+	}
 }
 
 // inOrder is what the machine is given, in the order the alives came.

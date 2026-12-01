@@ -367,6 +367,26 @@ func TestActor_AlivesInARowTakeOneSlotAndAnUnsubscribedOneInItStillOpensTheGap(t
 	}
 }
 
+// Alives joined in one slot keep the producer's clock as each of them shows it: an alive
+// of a producer behind the SDK's clock and one stamped ahead, queued before the actor
+// drains, leave the safe point no later than the producer's clock as the first shows it.
+func TestActor_AlivesJoinedInASlotKeepTheClockEachShows(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	const behind = 10 * time.Second
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-behind), now, true)
+	r.clock.advance(time.Second)
+	now = r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(30*time.Second), now, true)
+	r.a.drain()
+	tr := r.a.machine.byID[liveID]
+	producerNow := now.Wall().Add(-behind)
+	if tr.safePoint.After(producerNow) {
+		t.Fatalf("safe point %v after the producer's clock %v", tr.safePoint, producerNow)
+	}
+}
+
 // An alive is never dropped for want of room: the sample queue full changes
 // nothing for it.
 func TestActor_AliveIsNeverDroppedForWantOfRoom(t *testing.T) {
