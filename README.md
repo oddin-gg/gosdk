@@ -384,14 +384,16 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   at once, when the subscription reports the drop, it is left with a gap that starts
   no later than the recovery did (and no later than any older start it still needed)
   and the recovery stops waiting for it, so however that recovery ends nothing has to
-  remember the drop. Its checkpoint does not move, the producer is down for the gap once
-  it is enabled, and it is asked for again then (no failure, no backoff); it is up when
-  that one completes. A subscription that already took the recovery's
+  remember the drop; a report handled after the recovery already ended without reaching
+  the subscription leaves the same gap. Its checkpoint does not move, the producer is
+  down for the gap once it is enabled, before anything is asked for again, and it is
+  asked for again then (no failure, no backoff); it is up when that one completes. A subscription that already took the recovery's
   `snapshot_complete` has what it sent, and a duplicate dropped later changes nothing.
   An event recovery that arrived so ends for that subscription at once, and as
   failed when no subscription is left to wait for it. A producer that was left down when the client disabled it, a session
   closing or a request refused, comes up at the first tick after it is enabled
-  again, if nothing is missing. A
+  again, if nothing is missing and the last alive the SDK read from it did not say it
+  is unsubscribed. A
   subscription of the `SystemAliveOnly` interest has no lane and is not waited
   for. A producer no subscription receives has nothing to recover: it comes up
   on a fresh alive.
