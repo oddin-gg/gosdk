@@ -1094,7 +1094,7 @@ is achieved structurally instead:
   on fewer deliveries, each by its own take time and generation time:
   - `observeLate`, run on each delivery before it moves the checkpoint and apart from the
     newest-sample bookkeeping, records one over `MaxInactivity` old by the producer's clock
-    with the offset fresh. A delivery counts when `session.replay.counts` says so, and the
+    with the offset fresh. A delivery counts when `session.replay.judge` does not say it was behind a replay, and the
     delivery is of the session's current queue (`machine.current`: its generation is
     later than the newest queue the session was told is gone, `session.deadGen`, and while
     a reset is under way later than the newest it was told is bound, `session.gen`: the
@@ -1111,12 +1111,23 @@ is achieved structurally instead:
     them (`request`) and of an event recovery it awaits (`issueEvent`) are queued with
     the live messages of all. It keeps the request ids whose replay has not reached the
     session (`open`; `snapshotComplete`, at the stamp the session took the marker at, not when the
-    actor handles it, `endReplays` for a failed recovery and `endEvent` close one), when the episode began (`issued`: the first request of
-    overlapping ones), and the monotonic time it ended (`end`, `prevEnd` for the episode
-    before): a message's generation time is taken to that clock with its own producer's
-    offset. A delivery of any producer taken before the episode counts (it was ahead of
-    the snapshot) unless generated before the episode before ended; one taken while a
-    replay is on its way, or generated before the last ended, does not. A completion
+    actor handles it, `endReplays` for a failed recovery and `endEvent` close one) and the
+    episode they are in: overlapping requests are one, from the first issued (`issued`) to
+    the latest end stamp of any of them (`end`, a maximum: an older marker never moves it
+    back), and whether the session took a message of it (`seen`: a snapshot message with
+    its request id or the marker). Ended episodes that were seen are kept, at most
+    `replayEpisodes` (8), the oldest forgotten: that can only make a delivery count (one
+    extra recovery), and for a delivery taken after every end the newest says what the
+    older would. An episode that ended unseen was no replay and is not kept. Times are on
+    the monotonic clock: a message's generation time is taken to it with its own
+    producer's offset. `replay.judge(taken, generated)` classifies a delivery by the
+    episodes in effect when it was taken: behind a replay when a seen episode was open
+    then (taken at or after its `issued`), or ended after the delivery was taken, or before
+    with the delivery generated before the end; a delivery taken before an episode was issued
+    was never behind it. Taken while the open episode is unseen, it is provisional:
+    `lane.maybe` keeps the earliest start and the latest take time, a message of the
+    request taken drops it, and the episode ending unseen makes it the late start
+    (`endReplay`). A completion
     moves the lane's checkpoint (`lane.jumpFrom`, `jumpAt`): a delivery taken before and
     handled after starts from the checkpoint it had before.
   - a lane that took nothing while alives flow, on a bound queue not behind a replay.
@@ -1150,7 +1161,8 @@ is achieved structurally instead:
   snapshot_complete) is any failed recovery. A gap that only a lane's lateness opened (`gap.onlyLate`) and
   nothing has asked for goes back into the late start whenever the lane is seen late
   (`seenLate`: a sample of age over the limit, or `lane.late` at the tick, whether or not
-  the sample may set a new start), so a request that waited for its backoff or for the
+  the sample may set a new start; it also advances `lane.lateAt` of a lane that keeps a
+  late start, quiet or behind a replay included, so only a later sample releases it), so a request that waited for its backoff or for the
   recovery in flight is not sent into the renewed backlog; a gap another reason joined
   stays, and so does one a recovery in flight covers. `lateAgain` records the start it
   uses as the lane's `lossFrom`, as a lost queue does, so a seed the client sets before
