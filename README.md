@@ -542,8 +542,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   such a recovery at most once every three times `WithMaxInactivity` (60 seconds by
   default), whatever became of the last: a subscription that is on time again sooner
   keeps where it was late from, the producer stays down for the processing delay, and
-  it asks when the time is up; a recovery that goes out for another reason meanwhile
-  covers it. A consumer that keeps falling behind therefore costs one recovery a minute
+  it asks when the time is up, a refused one included: the next waits for the same time;
+  a gap of any other cause is asked for as usual and takes it with it; a recovery that
+  goes out for another reason meanwhile covers it. A consumer that keeps falling behind therefore costs one recovery a minute
   and is never reported down as a failed recovery for it.
   A subscription is on time again only on the evidence of a message taken on its
   queue after it was last found late, within `WithMaxInactivity`, with the producer's
@@ -560,7 +561,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   after it was taken, and one that ended before, do not hide it. A request that ended
   without the subscription taking a message of it (refused, timed out, lost) was no
   replay and hides nothing: what was late and taken while it was awaited counts once it
-  ends. Lateness is judged by the message's own
+  ends. A message counts as one of a replay only when it carries the id of one of the
+  subscription's open requests and is of the producer that request was asked of. What was
+  kept that way is a possible start like any other: a lost queue, a reset or a closing
+  client starts its recovery, or its resume point, before it. Lateness is judged by the message's own
   timestamp against the producer's clock, which the feed is trusted to set, as
   everywhere else here: a message stamped long before it is published looks late and
   costs one recovery of the producer when the subscription is next on time, at most

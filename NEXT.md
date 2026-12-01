@@ -1124,10 +1124,16 @@ is achieved structurally instead:
     episodes in effect when it was taken: behind a replay when a seen episode was open
     then (taken at or after its `issued`), or ended after the delivery was taken, or before
     with the delivery generated before the end; a delivery taken before an episode was issued
-    was never behind it. Taken while the open episode is unseen, it is provisional:
+    was never behind it. A message sees an episode only when its request id is one of
+    the session's open requests and its producer is the one that request was asked of
+    (`replay.see`). Taken while the open episode is unseen, a delivery is provisional:
     `lane.maybe` keeps the earliest start and the latest take time, a message of the
     request taken drops it, and the episode ending unseen makes it the late start
-    (`endReplay`). A completion
+    (`endReplay`). Until then `lane.start()` is the earliest of the checkpoint, `lateFrom` and
+    an unresolved `maybeFrom`, so the gap of a lost or replaced queue (`loseLane` reads it
+    before it clears `maybe`), the net's preflight and window check, the earlier-than-checkpoint
+    naming of a request, and the resume point all go back to it; the resume point is
+    published after every fact, so the one a close leaves is already that point. A completion
     moves the lane's checkpoint (`lane.jumpFrom`, `jumpAt`): a delivery taken before and
     handled after starts from the checkpoint it had before.
   - a lane that took nothing while alives flow, on a bound queue not behind a replay.
@@ -1152,7 +1158,12 @@ is achieved structurally instead:
   lane's lateness may have dropped is asked for each `delayRecoveryEvery` x `MaxInactivity`
   (60 s by default) per producer, whatever becomes of it: `request` sets
   `track.delayNotBefore` when the recovery it sends covers a `fromLate` gap, and
-  `checkDelay` opens a lane's gap (`lateAgain`) only from that time. Until then the lane
+  `checkDelay` opens a lane's gap (`lateAgain`) only from that time, and `maybeRequest` holds
+  back (`delayHeld`) any request while every gap the producer has is such a delay-only gap
+  (`gap.onlyLate`) and the time is not up, a retry after a refusal included; a gap of any other
+  cause is not held and takes the delay gap with it. A retained late start takes an up
+  producer down for the processing delay (`checkDelay`), the same predicate (`anyLateStart`)
+  that keeps it down. Until then the lane
   keeps its late start (no gap is held open, so the net is not held back), the producer
   stays down for the processing delay (`held`), and a lane seen late again just keeps the
   start. A recovery that goes out for another reason inside the minute opens the gap of a
