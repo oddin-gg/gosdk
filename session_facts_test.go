@@ -82,7 +82,7 @@ func (l *factLog) OnMessageProcessed(s uuid.UUID, p int, gen time.Time, taken re
 func (l *factLog) OnSessionAlive(s uuid.UUID, p int, gen time.Time, taken recovery.Stamp, subscribed, held bool) {
 	l.add(factEvent{kind: "session-alive", session: s, producer: p, generatedAt: gen, taken: taken, subscribed: subscribed, held: held})
 }
-func (l *factLog) OnAliveReceived(p int, ts types.MessageTimestamp, received recovery.Stamp, subscribed bool) {
+func (l *factLog) OnAliveReceived(p int, ts types.MessageTimestamp, received recovery.Stamp, subscribed bool, _ uint64) {
 	l.add(factEvent{kind: "system-alive", producer: p, generatedAt: ts.Created, taken: received, subscribed: subscribed})
 }
 func (l *factLog) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, req int) error {
@@ -138,7 +138,7 @@ func TestSession_ProcessedFactRidesTheEnvelopeWithIdsAndStamp(t *testing.T) {
 	created := time.Unix(1_699_999_000, 0)
 	request := 77
 
-	o.processFeedMessage(t.Context(), oddsChangeFM(created, &request), types.AllMessageInterest, nil, false, nil)
+	o.processFeedMessage(t.Context(), oddsChangeFM(created, &request), types.AllMessageInterest, nil, false, nil, 0)
 
 	if got := l.of("processed"); len(got) != 0 {
 		t.Fatalf("processed was posted at hand-over, before any ack: %+v", got)
@@ -172,7 +172,7 @@ func TestSession_ProcessedFactRidesTheEnvelopeWithIdsAndStamp(t *testing.T) {
 func TestSession_ProcessedFactOfALiveMessageHasRequestIDZero(t *testing.T) {
 	l := &factLog{}
 	o := factSession(l, &stepClock{})
-	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_699_999_000, 0), nil), types.AllMessageInterest, nil, false, nil)
+	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_699_999_000, 0), nil), types.AllMessageInterest, nil, false, nil, 0)
 	(<-o.msgCh).settled()
 	if got := l.of("processed"); len(got) != 1 || got[0].requestID != 0 {
 		t.Fatalf("processed = %+v, want one with request id 0", got)
@@ -184,7 +184,7 @@ func TestSession_TakenStampsOrderWithTheMessages(t *testing.T) {
 	l := &factLog{}
 	o := factSession(l, &stepClock{})
 	for range 2 {
-		o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_699_999_000, 0), nil), types.AllMessageInterest, nil, false, nil)
+		o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_699_999_000, 0), nil), types.AllMessageInterest, nil, false, nil, 0)
 	}
 	(<-o.msgCh).settled()
 	(<-o.msgCh).settled()
@@ -204,8 +204,8 @@ func TestSession_NoProcessedFactWithoutAMessageForTheClient(t *testing.T) {
 	o := factSession(l, &stepClock{})
 	ctx := t.Context()
 	subscribed := 1
-	o.processFeedMessage(ctx, &types.FeedMessage{Message: &feedXML.Alive{ProductID: 3, Subscribed: &subscribed}}, types.AllMessageInterest, nil, false, nil)
-	o.processFeedMessage(ctx, &types.FeedMessage{Message: &feedXML.SnapshotComplete{ProductID: 3, RequestID: 5}}, types.AllMessageInterest, nil, false, nil)
+	o.processFeedMessage(ctx, &types.FeedMessage{Message: &feedXML.Alive{ProductID: 3, Subscribed: &subscribed}}, types.AllMessageInterest, nil, false, nil, 0)
+	o.processFeedMessage(ctx, &types.FeedMessage{Message: &feedXML.SnapshotComplete{ProductID: 3, RequestID: 5}}, types.AllMessageInterest, nil, false, nil, 0)
 	if got := l.of("processed"); len(got) != 0 {
 		t.Fatalf("processed facts = %+v, want none", got)
 	}
@@ -227,7 +227,7 @@ func TestSession_AliveOfAClientSessionIsASessionFact(t *testing.T) {
 		Message:          &feedXML.Alive{ProductID: 2, Subscribed: &subscribed},
 	}
 
-	o.processFeedMessage(t.Context(), fm, types.LiveOnlyMessageInterest, nil, false, nil)
+	o.processFeedMessage(t.Context(), fm, types.LiveOnlyMessageInterest, nil, false, nil, 0)
 
 	got := l.of("session-alive")
 	if len(got) != 1 {
@@ -258,7 +258,7 @@ func TestSession_AliveOnlySessionPostsNoSessionFacts(t *testing.T) {
 		Message:          &feedXML.Alive{ProductID: 1, Subscribed: &subscribed},
 	}
 
-	o.processFeedMessage(t.Context(), fm, types.SystemAliveOnly, nil, false, nil)
+	o.processFeedMessage(t.Context(), fm, types.SystemAliveOnly, nil, false, nil, 0)
 
 	if got, want := l.kinds(), []string{"system-alive"}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("calls = %v, want only %v", got, want)
@@ -271,7 +271,7 @@ func TestSession_AliveOnlySessionPostsNoSessionFacts(t *testing.T) {
 	// A message that is not an alive, on the same interest, is not the
 	// client's processing either: whatever reaches the pump carries no
 	// processed fact.
-	o.processFeedMessage(t.Context(), oddsChangeFM(created, nil), types.SystemAliveOnly, nil, false, nil)
+	o.processFeedMessage(t.Context(), oddsChangeFM(created, nil), types.SystemAliveOnly, nil, false, nil, 0)
 	select {
 	case env := <-o.msgCh:
 		if env.settled != nil {
@@ -289,7 +289,7 @@ func TestSession_SnapshotCompleteCarriesTheSessionID(t *testing.T) {
 	l := &factLog{}
 	o := factSession(l, &stepClock{})
 	fm := &types.FeedMessage{Message: &feedXML.SnapshotComplete{ProductID: 3, RequestID: 42}}
-	o.processFeedMessage(t.Context(), fm, types.PrematchOnlyMessageInterest, nil, false, nil)
+	o.processFeedMessage(t.Context(), fm, types.PrematchOnlyMessageInterest, nil, false, nil, 0)
 	got := l.of("snapshot-complete")
 	if len(got) != 1 || got[0].session != o.sessionID || got[0].producer != 3 || got[0].requestID != 42 {
 		t.Fatalf("snapshot complete = %+v", got)
@@ -432,14 +432,14 @@ func TestSession_AliveWhilePumpHoldsAMessageDoesNotMoveThePointPastIt(t *testing
 		o.processFeedMessage(t.Context(), &types.FeedMessage{
 			BasicFeedMessage: types.BasicFeedMessage{Timestamp: types.MessageTimestamp{Created: created}},
 			Message:          &feedXML.Alive{ProductID: 3, Subscribed: &subscribed},
-		}, types.AllMessageInterest, nil, false, nil)
+		}, types.AllMessageInterest, nil, false, nil, 0)
 	}
 
 	// the first message fills the public buffer and settles
-	o.processFeedMessage(t.Context(), oddsChangeFM(at(1), nil), types.AllMessageInterest, nil, false, nil)
+	o.processFeedMessage(t.Context(), oddsChangeFM(at(1), nil), types.AllMessageInterest, nil, false, nil, 0)
 	waitFor(t, func() bool { return len(l.of("processed")) == 1 }, "the first message settled")
 	// the second is held by the pump: the buffer is full and nobody reads it
-	o.processFeedMessage(t.Context(), oddsChangeFM(at(2), nil), types.AllMessageInterest, nil, false, nil)
+	o.processFeedMessage(t.Context(), oddsChangeFM(at(2), nil), types.AllMessageInterest, nil, false, nil, 0)
 
 	alive(at(3))
 	alives := l.of("session-alive")
@@ -472,7 +472,7 @@ func TestSession_CancelledSendHoldsNothing(t *testing.T) {
 	o.msgCh = make(chan sessionEnvelope)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	o.processFeedMessage(ctx, oddsChangeFM(time.Unix(1_699_999_000, 0), nil), types.AllMessageInterest, nil, false, nil)
+	o.processFeedMessage(ctx, oddsChangeFM(time.Unix(1_699_999_000, 0), nil), types.AllMessageInterest, nil, false, nil, 0)
 	if n := o.unsettled.Load(); n != 0 {
 		t.Fatalf("unsettled = %d after a cancelled send, want 0", n)
 	}

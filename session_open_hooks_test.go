@@ -55,7 +55,7 @@ func (*sessionHookRecorder) OnFeedChannelLost(uuid.UUID)                        
 func (*sessionHookRecorder) OnFeedChannelRestored(uuid.UUID)                           {}
 func (*sessionHookRecorder) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {}
 func (*sessionHookRecorder) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
-func (*sessionHookRecorder) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool) {
+func (*sessionHookRecorder) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
 func (*sessionHookRecorder) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
 	return nil

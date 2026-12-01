@@ -102,7 +102,9 @@ func newDisabledProducerFixture(t *testing.T) *disabledProducerFixture {
 	mgr.OnFeedChannelRestored(o.sessionID)
 	alive := func() {
 		now := o.stamp()
-		mgr.OnAliveReceived(1, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, true)
+		// as the session reads it with its enabled check
+		_, epoch, _ := pm.ProducerEnableEpoch(t.Context(), 1)
+		mgr.OnAliveReceived(1, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, true, epoch)
 	}
 	alive()
 	waitUntil(t, "the first recovery", func() bool { return len(api0.requests()) == 1 })

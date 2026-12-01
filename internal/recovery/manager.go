@@ -633,25 +633,21 @@ func (m *Manager) OnSessionAlive(session uuid.UUID, producerID int, generatedAt 
 // took it; the producer's last-message timestamp moves to the one the feed
 // stamped on it.
 //
-// The alive carries the producer's enable epoch, read here, on the goroutine that
-// delivered it, right after the session found the producer enabled: an alive the
-// session drops later because the client disabled the producer is dropped after a
-// change of the epoch, so an alive of the current epoch is the last the SDK received.
-func (m *Manager) OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received Stamp, isSubscribed bool) {
+// enableEpoch is the producer's enable epoch, read by the session in one reading with
+// the enabled check that let the alive through: an alive a session drops because the
+// client disabled the producer is dropped at a check of a later epoch, so an alive of
+// the current epoch is the last the SDK received.
+func (m *Manager) OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received Stamp, isSubscribed bool, enableEpoch uint64) {
 	a := m.actor()
 	if a == nil {
 		return
 	}
-	epoch := unknownEpoch
-	if enabled, e, err := m.producerManager.ProducerEnableEpoch(a.ctx, producerID); err == nil {
-		epoch = e
-		if enabled {
-			if err := m.producerManager.SetProducerLastMessageTimestamp(producerID, timestamp.Received); err != nil {
-				m.logger.WithError(err).WithField("producer_id", producerID).Error("recovery: set producer last message timestamp")
-			}
+	if enabled, err := m.producerManager.IsProducerEnabled(a.ctx, producerID); err == nil && enabled {
+		if err := m.producerManager.SetProducerLastMessageTimestamp(producerID, timestamp.Received); err != nil {
+			m.logger.WithError(err).WithField("producer_id", producerID).Error("recovery: set producer last message timestamp")
 		}
 	}
-	a.onAlive(producerID, timestamp.Created, received, isSubscribed, epoch)
+	a.onAlive(producerID, timestamp.Created, received, isSubscribed, enableEpoch)
 }
 
 // OnRecoveryDiscarded tells the actor a session dropped, for a producer the client has

@@ -634,7 +634,7 @@ func TestManager_FeedCallbacksBeforeOpenAreNoOps(t *testing.T) {
 	r.mgr.OnFeedSessionGone(s1)
 	r.mgr.OnMessageProcessed(s1, liveID, now.Wall(), now, 0)
 	r.mgr.OnSessionAlive(s1, liveID, now.Wall(), now, true, false)
-	r.mgr.OnAliveReceived(liveID, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, true)
+	r.mgr.OnAliveReceived(liveID, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, true, r.enableEpoch(liveID))
 	if _, ok := r.mgr.ProducerStatus(liveID); ok {
 		t.Fatal("a status exists before Open")
 	}
@@ -934,8 +934,8 @@ func TestManager_AliveMovesTheLastMessageTimestampOfAnEnabledProducerToItsReceiv
 	now := r.clock.Now()
 	received := now.Wall().Add(2 * time.Second)
 	ts := types.MessageTimestamp{Created: now.Wall().Add(-time.Minute), Received: received}
-	r.mgr.OnAliveReceived(liveID, ts, now, true)
-	r.mgr.OnAliveReceived(preID, ts, now, true)
+	r.mgr.OnAliveReceived(liveID, ts, now, true, r.enableEpoch(liveID))
+	r.mgr.OnAliveReceived(preID, ts, now, true, r.enableEpoch(preID))
 	r.sync()
 	live, _ := r.pm.GetProducer(t.Context(), liveID)
 	if got := live.LastMessageTimestamp(); !got.Equal(received) {

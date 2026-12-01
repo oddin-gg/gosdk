@@ -200,7 +200,9 @@ func (c *callLog) OnMessageProcessed(uuid.UUID, int, time.Time, recovery.Stamp, 
 func (c *callLog) OnSessionAlive(uuid.UUID, int, time.Time, recovery.Stamp, bool, bool) {
 	c.add("session alive")
 }
-func (c *callLog) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool) { c.add("alive") }
+func (c *callLog) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
+	c.add("alive")
+}
 func (c *callLog) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
 	c.add("discarded")
 	return nil
