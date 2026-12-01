@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/oddin-gg/gosdk/internal/api"
+	"github.com/oddin-gg/gosdk/internal/feed"
 	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
 	log "github.com/oddin-gg/gosdk/internal/log"
 	"github.com/oddin-gg/gosdk/internal/producer"
@@ -65,11 +66,19 @@ func waitUntil(t *testing.T, what string, ok func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// A snapshot_complete that arrives for a disabled producer goes through the session to a
-// real recovery manager: it is acknowledged, the session is taken out of the recovery, and
-// once the producer is enabled a replacement recovery goes out and brings the producer up
-// when it completes.
-func TestSession_DisabledMarkerTakesTheSessionOutOfTheRecoveryAndAReplacementBringsTheProducerUp(t *testing.T) {
+// disabledProducerFixture is a session on a real recovery manager, its first recovery of
+// producer 1 asked for; alive tells the manager the producer sent an alive.
+type disabledProducerFixture struct {
+	api   *recoveryAPI
+	pm    *producer.Manager
+	mgr   *recovery.Manager
+	o     *oddsFeedSessionImpl
+	alive func()
+	first int
+}
+
+func newDisabledProducerFixture(t *testing.T) *disabledProducerFixture {
+	t.Helper()
 	cfg := &fakeOFC{}
 	api0 := newRecoveryAPI(t)
 	apiClient := api.New(cfg)
@@ -97,34 +106,104 @@ func TestSession_DisabledMarkerTakesTheSessionOutOfTheRecoveryAndAReplacementBri
 	}
 	alive()
 	waitUntil(t, "the first recovery", func() bool { return len(api0.requests()) == 1 })
-	first := api0.requests()[0]
+	return &disabledProducerFixture{api: api0, pm: pm, mgr: mgr, o: o, alive: alive, first: api0.requests()[0]}
+}
 
-	if err := pm.SetProducerState(t.Context(), 1, false); err != nil {
-		t.Fatalf("disable: %v", err)
+// sendMessage hands the session a message as the broker delivers it.
+func (f *disabledProducerFixture) sendMessage(t *testing.T, wire types.BasicMessage) (acks int) {
+	t.Helper()
+	mi := types.AllMessageInterest
+	f.o.processMessage(t.Context(), feed.QueueEnvelope{Msg: deliveryOf(wire), Ack: func() { acks++ }}, &mi, false)
+	return acks
+}
+
+func (f *disabledProducerFixture) setEnabled(t *testing.T, enabled bool) {
+	t.Helper()
+	if err := f.pm.SetProducerState(t.Context(), 1, enabled); err != nil {
+		t.Fatalf("set producer state: %v", err)
 	}
-	if acks := discard(t, o, &feedXML.SnapshotComplete{ProductID: 1, RequestID: first}); acks != 1 {
-		t.Fatalf("acks = %d, want the marker acknowledged", acks)
-	}
-	if err := pm.SetProducerState(t.Context(), 1, true); err != nil {
-		t.Fatalf("enable: %v", err)
-	}
-	// an alive each second keeps the producer askable while the actor's own ticks run
+}
+
+func (f *disabledProducerFixture) isDown() bool {
+	status, ok := f.mgr.ProducerStatus(1)
+	return !ok || status.IsDown()
+}
+
+// secondRequest waits for the recovery asked for after the first one, an alive each second
+// keeping the producer askable while the actor's own ticks run, and answers its request id.
+func (f *disabledProducerFixture) secondRequest(t *testing.T) int {
+	t.Helper()
 	waitUntil(t, "the replacement recovery", func() bool {
-		alive()
-		return len(api0.requests()) >= 2
+		f.alive()
+		return len(f.api.requests()) >= 2
 	})
-	second := api0.requests()[1]
-	if second == first {
+	second := f.api.requests()[1]
+	if second == f.first {
 		t.Fatal("the recovery was asked for again under the same request id")
 	}
-	if status, ok := mgr.ProducerStatus(1); ok && !status.IsDown() {
+	return second
+}
+
+// A snapshot_complete that arrives for a disabled producer goes through the session to a
+// real recovery manager: it is acknowledged, the session is taken out of the recovery, and
+// once the producer is enabled a replacement recovery goes out and brings the producer up
+// when it completes.
+func TestSession_DisabledMarkerTakesTheSessionOutOfTheRecoveryAndAReplacementBringsTheProducerUp(t *testing.T) {
+	f := newDisabledProducerFixture(t)
+	f.setEnabled(t, false)
+	if acks := discard(t, f.o, &feedXML.SnapshotComplete{ProductID: 1, RequestID: f.first}); acks != 1 {
+		t.Fatalf("acks = %d, want the marker acknowledged", acks)
+	}
+	f.setEnabled(t, true)
+	second := f.secondRequest(t)
+	if !f.isDown() {
 		t.Fatal("the producer is up before the replacement recovery completed")
 	}
-	if err := mgr.OnSnapshotCompleteReceived(t.Context(), o.sessionID, 1, second); err != nil {
+	if err := f.mgr.OnSnapshotCompleteReceived(t.Context(), f.o.sessionID, 1, second); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
-	waitUntil(t, "the producer up", func() bool {
-		status, ok := mgr.ProducerStatus(1)
-		return ok && !status.IsDown()
-	})
+	waitUntil(t, "the producer up", func() bool { return !f.isDown() })
+}
+
+// A message of the recovery dropped while the producer was disabled takes the session out of
+// the recovery; the client enables the producer before the marker, which then arrives for an
+// enabled producer and completes nothing for that session. The recovery's snapshot did not
+// reach the client, so the producer stays down until a replacement recovery has.
+func TestSession_RecoveryMessageDroppedWhileDisabledAndMarkerAfterEnablingDoesNotBringTheProducerUp(t *testing.T) {
+	f := newDisabledProducerFixture(t)
+	f.setEnabled(t, false)
+	id := f.first
+	if acks := discard(t, f.o, betStopOf(&id)); acks != 1 {
+		t.Fatalf("acks = %d, want the dropped message acknowledged", acks)
+	}
+	f.setEnabled(t, true)
+	f.sendMessage(t, &feedXML.SnapshotComplete{ProductID: 1, RequestID: f.first})
+	second := f.secondRequest(t)
+	if !f.isDown() {
+		t.Fatal("the producer is up on a recovery whose messages were dropped")
+	}
+	if err := f.mgr.OnSnapshotCompleteReceived(t.Context(), f.o.sessionID, 1, second); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	waitUntil(t, "the producer up", func() bool { return !f.isDown() })
+}
+
+// The marker dropped while disabled, and the producer never enabled again: no replacement is
+// asked for and the producer is not up.
+func TestSession_DisabledMarkerAndNoEnablingAsksForNothingAndLeavesTheProducerDown(t *testing.T) {
+	f := newDisabledProducerFixture(t)
+	f.setEnabled(t, false)
+	if acks := discard(t, f.o, &feedXML.SnapshotComplete{ProductID: 1, RequestID: f.first}); acks != 1 {
+		t.Fatalf("acks = %d, want the marker acknowledged", acks)
+	}
+	for range 3 {
+		f.alive()
+		time.Sleep(1100 * time.Millisecond)
+	}
+	if n := len(f.api.requests()); n != 1 {
+		t.Fatalf("%d recoveries asked for while the producer is disabled, want only the first", n)
+	}
+	if !f.isDown() {
+		t.Fatal("the producer is up though it was never recovered")
+	}
 }
