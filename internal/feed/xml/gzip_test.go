@@ -221,6 +221,50 @@ func TestGunzipBody_Cap(t *testing.T) {
 	}
 }
 
+// storedMemberOfSize builds one gzip member of exactly size bytes as
+// received, from stored (uncompressed) blocks, and returns it with the
+// payload it holds.
+func storedMemberOfSize(t *testing.T, size int) ([]byte, []byte) {
+	t.Helper()
+	// Header and trailer take 18 bytes and each stored block of up to
+	// 65535 bytes takes 5 more, so the payload is a little shorter than the
+	// member; try the few lengths around that estimate.
+	est := size - 18 - 5*(size/65535+1)
+	for n := est - 8; n <= est+8; n++ {
+		payload := bytes.Repeat([]byte{'a'}, n)
+		var b bytes.Buffer
+		w, err := gzip.NewWriterLevel(&b, gzip.NoCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write(payload)
+		_ = w.Close()
+		if b.Len() == size {
+			return b.Bytes(), payload
+		}
+	}
+	t.Fatalf("no stored member of %d bytes found", size)
+	return nil, nil
+}
+
+// A body of exactly the limit as received is decoded; one byte more is
+// refused without decoding. Pins the received-size check at "over", not
+// "at or over".
+func TestGunzipBody_ReceivedExactlyAtLimitDecodes(t *testing.T) {
+	member, payload := storedMemberOfSize(t, MaxFeedMessageBytes)
+	if len(member) != MaxFeedMessageBytes {
+		t.Fatalf("premise: member is %d bytes", len(member))
+	}
+	got, err := GunzipBody(member)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("received exactly at the limit: len %d, %v", len(got), err)
+	}
+	got, err = GunzipBody(append(bytes.Clone(member), 0))
+	if !errors.Is(err, ErrPayloadTooLarge) || got != nil {
+		t.Fatalf("received one byte over the limit: len %d, %v", len(got), err)
+	}
+}
+
 // Inflation STOPS at the limit: a body of zeros many times the limit whose
 // trailer is corrupt is refused for its size, with the bounded prefix. A
 // decoder that read on to the trailer would report the damaged stream.

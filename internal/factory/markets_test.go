@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -475,6 +476,39 @@ func TestExtractSpecifiers_FirstFragmentIsCutInTheWarning(t *testing.T) {
 	}
 }
 
+// With several malformed fragments the preview is the FIRST one.
+func TestExtractSpecifiers_PreviewIsTheFirstOfSeveralMalformed(t *testing.T) {
+	got, lines := specifierLog(t, "ok=1|first-bad|second-bad|third-bad")
+	if len(got) != 1 || got["ok"] != "1" {
+		t.Fatalf("map = %v", got)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("%d log lines, want 1: %q", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "first-bad") || strings.Contains(lines[0], "second-bad") || strings.Contains(lines[0], "third-bad") || !strings.Contains(lines[0], "3 malformed") {
+		t.Fatalf("the line does not preview the first of three malformed fragments: %s", lines[0])
+	}
+}
+
+// The debug line of the calls after the first (the ones a feed that repeats a
+// bad specifier writes thousands of) is as bounded as the warning: the cut
+// escaped preview and the original length, never the raw fragment.
+func TestExtractSpecifiers_DebugLineHoldsOnlyTheCutPreview(t *testing.T) {
+	var buf bytes.Buffer
+	mf := MarketFactory{badSpecifiers: new(atomic.Int64), logger: log.New(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.Level(-100)})))}
+	in := "a=1|" + strings.Repeat("x", 1<<20) + "\r\n|b=2"
+	mf.extractSpecifiers(&in)
+	buf.Reset()
+	mf.extractSpecifiers(&in) // the second call is a debug line
+	line := strings.TrimSuffix(buf.String(), "\n")
+	if strings.Contains(line, "\n") || !strings.Contains(line, "level=DEBUG") {
+		t.Fatalf("want one debug line, got %.300q", buf.String())
+	}
+	if len(line) > 1024 || strings.Contains(line, strings.Repeat("x", 100)) || !strings.Contains(line, "(len=1048578)") || !strings.Contains(line, "1 malformed") {
+		t.Fatalf("the debug line is %d bytes or lacks the cut preview and the length: %.300s", len(line), line)
+	}
+}
+
 func TestExtractSpecifiers_ManySeparatorsKeepTheGoodPairs(t *testing.T) {
 	got, _ := specifierLog(t, "a=1"+strings.Repeat("|", 100_000)+"|b=2")
 	if len(got) != 2 || got["a"] != "1" || got["b"] != "2" {
@@ -520,3 +554,33 @@ func TestExtractSpecifiers_WarnsOnTheFirstAndEveryThousandthCall(t *testing.T) {
 		t.Fatalf("warn %d debug %d other %d, want 251 / %d / 0", lc.warn.Load(), lc.debug.Load(), lc.other.Load(), 250_000-251)
 	}
 }
+
+// The period is exactly 1000: over 2000 sequential calls the warnings are
+// calls 1, 1000 and 2000.
+func TestExtractSpecifiers_PeriodIsExactlyOneThousand(t *testing.T) {
+	var warned []int
+	call := 0
+	h := levelFunc(func(l slog.Level) {
+		if l == slog.LevelWarn {
+			warned = append(warned, call)
+		}
+	})
+	mf := NewMarketFactory(nil, nil, false, log.New(slog.New(h)))
+	in := "a=1|broken"
+	for call = 1; call <= 2000; call++ {
+		mf.extractSpecifiers(&in)
+	}
+	if want := []int{1, 1000, 2000}; !slices.Equal(warned, want) {
+		t.Fatalf("warnings at calls %v, want %v", warned, want)
+	}
+}
+
+type levelFunc func(slog.Level)
+
+func (f levelFunc) Enabled(context.Context, slog.Level) bool { return true }
+func (f levelFunc) Handle(_ context.Context, r slog.Record) error {
+	f(r.Level)
+	return nil
+}
+func (f levelFunc) WithAttrs([]slog.Attr) slog.Handler { return f }
+func (f levelFunc) WithGroup(string) slog.Handler      { return f }

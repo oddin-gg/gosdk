@@ -611,3 +611,26 @@ func TestProcessDelivery_Gzip_DecodedBodyLogIsThePlainTwinLine(t *testing.T) {
 		t.Errorf("decoded over the limit: fragment of the compressed bytes as %s", f)
 	}
 }
+
+// A valid gzip member that decodes to zero bytes, and an empty body labelled
+// gzip, both take the empty-body path: one warning naming the route, an
+// unparsable envelope, and an empty raw message for the client.
+func TestProcessDelivery_Gzip_EmptyBodies(t *testing.T) {
+	for name, body := range map[string][]byte{
+		"member decoding to zero bytes": gzipBytes(t, nil),
+		"empty body labelled gzip":      nil,
+	} {
+		var recs []logRecord
+		c := newConsumerForProcessDelivery()
+		c.logger = log.New(slog.New(recordHandler{recs: &recs}))
+		qm := process(t, c, gzipDelivery(gzipBadRoute, "gzip", body))
+		wantUnparsable(t, qm, nil)
+		if got := qm.UnparsableMessage.RawMessage(); len(got) != 0 {
+			t.Errorf("%s: raw message is %d bytes, want none", name, len(got))
+		}
+		want := "received message without proper body from " + utils.RoutePreview(gzipBadRoute)
+		if len(recs) != 1 || recs[0].level != slog.LevelWarn || recs[0].msg != want || len(recs[0].attrs) != 0 {
+			t.Errorf("%s: log = %+v, want exactly one warning %q", name, recs, want)
+		}
+	}
+}
