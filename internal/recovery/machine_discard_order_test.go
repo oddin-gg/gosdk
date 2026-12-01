@@ -57,6 +57,22 @@ func TestDiscardOrder_ReplacementGoesOutOnlyWithTheProducerDown(t *testing.T) {
 	}
 }
 
+// The same producer's alive comes first after it is enabled, while the dropped recovery, which
+// awaits nobody, waits for the API's answer, so nothing can be asked yet: the alive puts the
+// producer down, not the next tick.
+func TestDiscardOrder_AliveAfterTheEnablingPutsTheProducerDownForTheDroppedRecovery(t *testing.T) {
+	f := netWithResetPending(t)
+	r := f.lastSnapshot(live)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	delete(f.cat.disabled, live)
+	expectDown(t, f.feed, live, false, "the live producer before its alive")
+	f.alive(live)
+	expect(t, f.inFlight(live), r.requestID, "the recovery in flight, unanswered")
+	expectDown(t, f.feed, live, true, "the live producer at its alive")
+	expect(t, f.lastStatus(live).cause, causeRecoveryDiscarded, "the cause")
+}
+
 // A producer that has not recovered yet falls silent: its recovery covers that outage and the
 // lanes' seed gaps. The only session drops it, so the outage is the session's own gap now. A
 // start the client sets later than the outage began replaces the seed, as it does with no drop,
