@@ -982,6 +982,7 @@ func (m *machine) takeOutOfRecovery(t *track, a *active, s *session) {
 	mono := m.mono()
 	m.retryWhatWasDropped(t, a, s)
 	delete(a.awaited, s.id)
+	a.dropped = true
 	if p := s.pending; p != nil && p.asked[t.id] == a {
 		m.cancelResetQuietly(s, mono)
 	}
@@ -989,10 +990,6 @@ func (m *machine) takeOutOfRecovery(t *track, a *active, s *session) {
 	m.log.Infof("Recovery %d of producer %d did not reach session %s: the producer was disabled while it arrived; its gap stays open and it is asked for again once the producer is enabled",
 		a.requestID, t.id, s.id)
 	if t.active == a && a.allSeen() && (a.accepted || len(a.seen) > 0) {
-		// what the recovery sent may still be on its way to the session, ahead of the
-		// snapshot_complete of the recovery that replaces it: it is remembered as one that
-		// ended without reaching it
-		t.remember(ended{requestID: a.requestID, seq: a.seq})
 		m.complete(t, a, mono)
 	}
 }
@@ -1525,6 +1522,12 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	t.active = nil
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
+	if a.dropped {
+		// what it sent may still be on its way to a session that dropped it, ahead of the
+		// snapshot_complete of the recovery that replaces it, whatever completed it: it is
+		// remembered as one that ended without reaching that session
+		t.remember(ended{requestID: a.requestID, seq: a.seq})
+	}
 	if t.gap != nil && t.gap.seq <= a.covers {
 		t.gap = nil
 	}
@@ -1914,6 +1917,11 @@ func (m *machine) eventAnswered(e *eventActive, err error, mono time.Duration) {
 // snapshot_complete.
 func (m *machine) eventCompleted(e *eventActive) {
 	m.log.Infof("Event recovery %d of %s completed", e.requestID, e.eventID.ToString())
+	if t := m.byID[e.producerID]; t != nil && len(e.discarded) > 0 {
+		// what it sent may still be on its way to a session that dropped it, ahead of a
+		// recovery asked for later: it is remembered as one that did not reach that session
+		t.rememberEvent(ended{requestID: e.requestID, seq: e.seq})
+	}
 	m.endEvent(e, types.RecoveryStatusCompleted, nil)
 }
 
@@ -2833,12 +2841,14 @@ type track struct {
 	published *time.Time
 
 	active *active
-	// ended are the recoveries that failed or were given up, newest first, at
-	// most endedRemembered: what they sent may still be ahead of the one in flight.
+	// ended are the recoveries that failed or were given up, or completed after a
+	// session dropped them, newest first, at most endedRemembered: what they sent may
+	// still be ahead of the one in flight.
 	ended []ended
 	// endedEvents are the event recoveries that failed, expired or were given
-	// up, newest first, at most endedRemembered: what they sent may still be
-	// ahead of a recovery or an event recovery asked for later.
+	// up, or completed after a session dropped them, newest first, at most
+	// endedRemembered: what they sent may still be ahead of a recovery or an event
+	// recovery asked for later.
 	endedEvents []ended
 
 	// failures is how many recoveries failed in a row; retryAt is the monotonic
@@ -2858,13 +2868,13 @@ func (t *track) rearm() {
 	t.retryAt = 0
 }
 
-// remember keeps the recovery among the last that ended without completing.
+// remember keeps the recovery among the last that ended without reaching every session.
 func (t *track) remember(e ended) {
 	t.ended = remembered(t.ended, e)
 }
 
 // rememberEvent keeps the event recovery among the last that ended without
-// completing.
+// reaching every session.
 func (t *track) rememberEvent(e ended) {
 	t.endedEvents = remembered(t.endedEvents, e)
 }
@@ -3000,6 +3010,8 @@ type active struct {
 	seen    map[uuid.UUID]bool
 	// causes are why it was asked for, and what joined it since.
 	causes []statusCause
+	// dropped says a session was taken out of it because it dropped what it sent.
+	dropped bool
 
 	accepted bool
 	// acceptedAt is when the API accepted it, or a snapshot_complete said so, on

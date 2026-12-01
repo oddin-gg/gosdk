@@ -3,6 +3,8 @@ package recovery
 import (
 	"testing"
 	"time"
+
+	"github.com/oddin-gg/gosdk/types"
 )
 
 // What a recovery dropped for a disabled producer leaves does not depend on the order in which
@@ -97,4 +99,70 @@ func TestDiscardOrder_StartSetAfterTheDropKeepsTheOutageOfAProducerNotRecoveredY
 			}
 		})
 	}
+}
+
+// A recovery a session dropped may still have messages on their way to it, queued ahead of the
+// replacement's snapshot_complete: they put off the replacement's deadline whatever ended the
+// dropped recovery, the drop itself, the API's acceptance with nobody left awaited, or the
+// marker of another session.
+func TestDiscardOrder_LateMessagesOfADroppedRecoveryPutOffTheReplacementWhateverEndedIt(t *testing.T) {
+	for _, ending := range []string{"the drop", "the acceptance", "another session's marker"} {
+		t.Run(ending, func(t *testing.T) {
+			f := newFeed(t)
+			f.open(1, all)
+			f.open(2, all)
+			f.startFeed()
+			f.bothUp(1, 2)
+			f.advance(5 * time.Second)
+			f.m.channelLost(sid(1))
+			f.m.channelReopened(sid(1))
+			f.alive(live)
+			r := f.lastSnapshot(live)
+			if ending == "the drop" {
+				f.snapshotComplete(2, live, r.requestID)
+				f.accept(r)
+			}
+			f.cat.disabled[live] = true
+			f.m.recoveryDiscarded(sid(1), live, r.requestID)
+			switch ending {
+			case "the acceptance":
+				f.close(2)
+				f.accept(r)
+			case "another session's marker":
+				f.accept(r)
+				f.snapshotComplete(2, live, r.requestID)
+			}
+			expect(t, f.inFlight(live), 0, "the dropped recovery in flight")
+			delete(f.cat.disabled, live)
+			if s := f.untilReasked(r, time.Minute); s < 0 {
+				t.Fatal("the recovery was not asked again")
+			}
+			second := f.lastSnapshot(live)
+			f.accept(second)
+			f.runWithAlives(f.m.settings.snapshotCompleteTimeout - 30*time.Second)
+			// what the dropped recovery sent arrives late, ahead of the replacement's own
+			f.processed(1, live, f.now(), r.requestID)
+			f.runWithAlives(time.Minute)
+			expect(t, f.inFlight(live), second.requestID, "the replacement in flight after the dropped recovery's message")
+		})
+	}
+}
+
+// The same for an event recovery a session dropped and another completed: what it sent to the
+// session that dropped it is still ahead of a recovery asked for after it.
+func TestDiscardOrder_LateMessagesOfADroppedEventRecoveryThatCompletedPutOffALaterRecovery(t *testing.T) {
+	f, id := twoSessionsWithAnEventRecovery(t, true)
+	f.m.recoveryDiscarded(sid(1), live, id)
+	delete(f.cat.disabled, live)
+	f.snapshotComplete(2, live, id)
+	f.expectEnded(id, types.RecoveryStatusCompleted)
+	f.m.channelLost(sid(2))
+	f.m.channelReopened(sid(2))
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.accept(r)
+	f.runWithAlives(f.m.settings.snapshotCompleteTimeout - 30*time.Second)
+	f.processed(1, live, f.now(), id)
+	f.runWithAlives(time.Minute)
+	expect(t, f.inFlight(live), r.requestID, "the recovery in flight after the event recovery's late message")
 }
