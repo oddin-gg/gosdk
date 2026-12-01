@@ -1065,6 +1065,21 @@ completes once every session that receives the producer has taken its
 seconds, then every 60 seconds, with the producer down. The oldest gap or
 checkpoint is the producer's resume point (`Producer.TimestampForRecovery`).
 
+Every point (a checkpoint, a message's or an alive's mark, the time a completed
+recovery moves a checkpoint to, a recovery's start, the resume point) is placed no
+later than `track.pointNow`: the earliest of the producer's clock as each alive of the
+last minute (`offsetWindow`) shows it, each with a clock ahead of the SDK's taken as the
+SDK's (`clockOffset.notAhead`). One alive stamped ahead moves no point forward, and a
+producer's clock that runs ahead and then steps back leaves nothing uncovered; the cost
+is a recovery that repeats up to the lead of a producer whose clock really is ahead.
+Ages, lateness, the safety net and the order of messages against a request read
+`producerNow`, the last alive's offset, as before. A lane takes the client's start
+capped at `pointNow` (`seed`), and `request` lowers whatever a lane holds after it
+(`holdLanesAt`), so a start in the producer's future is never kept once its clock is
+known. An event recovery no session awaits and none saw ends failed with
+`errNotAwaited`, on the API's acceptance or when its last awaited session closes, never
+completed: nothing says its snapshot reached the client.
+
 ### Staying quiet for API-only clients
 
 There is no per-actor "dormant/armed" lifecycle and no `arm` event. Quietness
