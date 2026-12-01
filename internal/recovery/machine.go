@@ -354,12 +354,19 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		if !e.awaited[id] {
 			continue
 		}
+		if e.seen[id] {
+			e.delivered = true
+		}
 		delete(e.awaited, id)
 		delete(e.seen, id)
 		// as for a recovery: with no snapshot_complete seen, and none left to wait
 		// for, the API's answer decides (a snapshot_complete seen has accepted it)
 		if e.allSeen() && e.accepted {
-			m.eventCompleted(e)
+			if len(e.awaited) == 0 {
+				m.eventNoneAwaited(e)
+			} else {
+				m.eventCompleted(e)
+			}
 		}
 	}
 }
@@ -977,12 +984,17 @@ func (m *machine) takeOutOfRecovery(t *track, a *active, s *session) {
 	}
 }
 
-// takeOutOfEventRecovery ends the event recovery for the session as not delivered. The
-// sessions still awaited go on; with none left it ends as failed, with the reason.
+// takeOutOfEventRecovery takes the session out of the event recovery as not delivered, and
+// keeps that it was. The sessions still awaited go on; with none left, and none that had it
+// and closed, it ends as failed, with the reason, as a close that empties it after a drop does.
 func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 	delete(e.awaited, s.id)
+	if e.discarded == nil {
+		e.discarded = make(map[uuid.UUID]bool)
+	}
+	e.discarded[s.id] = true
 	switch {
-	case len(e.awaited) == 0:
+	case len(e.awaited) == 0 && !e.delivered:
 		m.log.Infof("Event recovery %d of %s did not reach session %s: the producer was disabled while it arrived",
 			e.requestID, e.eventID.ToString(), s.id)
 		m.counters.eventAbandoned++
@@ -990,6 +1002,18 @@ func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 	case e.allSeen():
 		m.eventCompleted(e)
 	}
+}
+
+// eventNoneAwaited ends an accepted event recovery that no session is awaited for: as
+// completed when nothing was dropped or a session that had it closed, else as failed, for
+// the sessions took it out of it.
+func (m *machine) eventNoneAwaited(e *eventActive) {
+	if len(e.discarded) > 0 && !e.delivered {
+		m.counters.eventAbandoned++
+		m.failEvent(e, types.RecoveryStatusFailed, errDiscarded)
+		return
+	}
+	m.eventCompleted(e)
 }
 
 // markDownForGaps puts an enabled producer down that has a gap that keeps it down while
@@ -1066,6 +1090,14 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int) {
 				m.eventCompleted(e)
 			case first:
 				e.heardAt = m.mono()
+			}
+		} else if e.discarded[id] && !e.accepted {
+			// a session taken out of the recovery (it dropped it) is no delivery, but its
+			// marker still says the API took the request, whatever it answers later
+			e.accepted = true
+			e.heardAt = m.mono()
+			if len(e.awaited) == 0 {
+				m.eventNoneAwaited(e)
 			}
 		}
 		return
@@ -1837,7 +1869,7 @@ func (m *machine) eventAnswered(e *eventActive, err error, mono time.Duration) {
 		e.heardAt = mono
 		if len(e.awaited) == 0 {
 			// no session takes snapshot_completes: nothing would ever complete it
-			m.eventCompleted(e)
+			m.eventNoneAwaited(e)
 		}
 	default:
 		m.counters.eventRefused++
@@ -2979,6 +3011,12 @@ type eventActive struct {
 	// awaited are the sessions whose snapshot_complete it waits for.
 	awaited map[uuid.UUID]bool
 	seen    map[uuid.UUID]bool
+	// discarded are the sessions taken out of it because they dropped its messages, kept
+	// after they left awaited: that nobody received it is told the same whichever of a
+	// drop and a close comes first. delivered says a session that saw its snapshot_complete
+	// has closed since.
+	discarded map[uuid.UUID]bool
+	delivered bool
 	// accepted says the API took it, or a snapshot_complete said so.
 	accepted bool
 	// heardAt is when the API accepted it, or a session that awaits it last took

@@ -618,3 +618,115 @@ func TestDiscard_ReportOfASessionBeingResetChangesNothing(t *testing.T) {
 	f.m.recoveryDiscarded(sid(1), live, r.requestID)
 	expect(t, f.m.byID[live].active.awaited[sid(1)], true, "the session still awaited")
 }
+
+// twoSessionsWithAnEventRecovery is two sessions with an event recovery of the live producer
+// in flight, accepted or not.
+func twoSessionsWithAnEventRecovery(t *testing.T, accepted bool) (*feed, int) {
+	t.Helper()
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	id := f.recoverEvent(live)
+	if accepted {
+		f.acceptEvent(id)
+	}
+	f.cat.disabled[live] = true
+	return f, id
+}
+
+// An event recovery that no session received is told the same whichever of a drop and a close
+// the machine handles first: a session dropped it and the other closed before its marker.
+func TestDiscard_EventRecoveryNobodyReceivedFailsWhicheverOfTheDropAndTheCloseComesFirst(t *testing.T) {
+	for _, dropFirst := range []bool{true, false} {
+		for _, accepted := range []bool{true, false} {
+			f, id := twoSessionsWithAnEventRecovery(t, accepted)
+			if dropFirst {
+				f.m.recoveryDiscarded(sid(1), live, id)
+				f.close(2)
+			} else {
+				f.close(2)
+				f.m.recoveryDiscarded(sid(1), live, id)
+			}
+			if len(f.endsOf(id)) == 0 {
+				// the API's answer is what ends it, when nothing awaited is left and it has not answered
+				f.acceptEvent(id)
+			}
+			end := f.expectEnded(id, types.RecoveryStatusFailed)
+			expect(t, errors.Is(end.err, errDiscarded), true, "the reason")
+		}
+	}
+}
+
+// A session that had the event recovery and closed delivered it: a drop of the other session
+// does not fail it, whichever comes first.
+func TestDiscard_EventRecoveryOneSessionHadAndClosedCompletesWhicheverOfTheDropAndTheCloseComesFirst(t *testing.T) {
+	for _, dropFirst := range []bool{true, false} {
+		f, id := twoSessionsWithAnEventRecovery(t, true)
+		delete(f.cat.disabled, live)
+		f.snapshotComplete(2, live, id)
+		f.cat.disabled[live] = true
+		if dropFirst {
+			f.m.recoveryDiscarded(sid(1), live, id)
+			f.close(2)
+		} else {
+			f.close(2)
+			f.m.recoveryDiscarded(sid(1), live, id)
+		}
+		f.expectEnded(id, types.RecoveryStatusCompleted)
+	}
+}
+
+// The marker of a session that dropped an event recovery says the API took the request: a
+// refusal that comes after it does not end the recovery for the session that has it.
+func TestDiscard_MarkerOfASessionThatDroppedAnEventRecoveryIsTheApiAcceptingIt(t *testing.T) {
+	f, id := twoSessionsWithAnEventRecovery(t, false)
+	f.m.recoveryDiscarded(sid(1), live, id)
+	f.snapshotComplete(1, live, id)
+	f.refuseEvent(id)
+	f.expectNotEnded(id)
+	delete(f.cat.disabled, live)
+	f.snapshotComplete(2, live, id)
+	f.expectEnded(id, types.RecoveryStatusCompleted)
+}
+
+// The only session awaited dropped a recovery the API has not answered yet: its marker is still
+// what says the API took the request, so the recovery, which awaits nobody, ends then, with
+// no failure and the gap still open, instead of waiting for its deadline.
+func TestDiscard_MarkerOfTheOnlySessionThatDroppedANotYetAcceptedRecoveryEndsIt(t *testing.T) {
+	f, r := liveRecoveryInFlight(t)
+	checkpoint, _ := f.checkpoint(1, live)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	expect(t, f.inFlight(live), r.requestID, "the recovery in flight before its marker")
+	f.snapshotComplete(1, live, r.requestID)
+	f.expectNotDelivered(checkpoint)
+	expect(t, f.m.counters.timedOut, 0, "recoveries timed out")
+}
+
+// With two sessions, the one that dropped a recovery sends its marker before the API has
+// answered, and the API then refuses: the marker said it took the request, so the refusal
+// ends nothing, and the other session's marker completes the recovery.
+func TestDiscard_MarkerOfASessionThatDroppedARecoveryIsTheApiAcceptingIt(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.advance(5 * time.Second)
+	f.m.channelLost(sid(1))
+	f.m.channelReopened(sid(1))
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(2), live, r.requestID)
+	f.snapshotComplete(2, live, r.requestID)
+	f.refuse(r)
+	expect(t, f.inFlight(live), r.requestID, "the recovery in flight after the refusal")
+	f.snapshotComplete(1, live, r.requestID)
+	expect(t, f.inFlight(live), 0, "the recovery in flight once the other session has it")
+	expect(t, f.m.counters.failed, 0, "recoveries counted as failed")
+	expect(t, f.laneGap(1, live), false, "session 1's gap")
+	expect(t, f.laneGap(2, live), true, "session 2's gap")
+}
