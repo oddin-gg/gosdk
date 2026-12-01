@@ -305,7 +305,8 @@ func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, open
 // asked for. A lane of a producer that has recovered starts at the producer's
 // now, with no gap: it has nothing from before it, and misses nothing a
 // recovery could bring; its checkpoint is that reading of the producer's clock
-// at openedAt, the reading taken before the session's queue was bound.
+// at openedAt, as a point may be placed at it (pointNow), the reading taken
+// before the session's queue was bound.
 func (m *machine) addLane(s *session, t *track, openedAt Stamp) {
 	l := &lane{producer: t.id}
 	s.lanes = append(s.lanes, l)
@@ -319,7 +320,7 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) {
 		m.markDown(t, causeSessionOpened)
 		return
 	}
-	l.checkpoint = t.producerNow(openedAt)
+	l.checkpoint = t.pointNow(openedAt)
 }
 
 // sessionClosed removes a session: it leaves the checkpoints and the
@@ -877,8 +878,9 @@ func (m *machine) notSeen(s *session, mono time.Duration) {
 // the epoch, and every recovery and resume point capped at it with it.
 //
 // markAt is what the safe point is taken from: generatedAt, or the producer's now
-// at receipt when the alive is stamped ahead of it. The offset is measured from
-// generatedAt as it is: it is the producer's clock. received is when the SDK
+// at receipt when the alive is stamped ahead of it, and no later than pointNow at
+// receipt. The offset is measured from generatedAt as it is: it is the producer's
+// clock, which ages are judged by. received is when the SDK
 // received it: the wall reading is compared with the producer's clock and
 // published, the monotonic one measures the alive interval and orders it against
 // the recovery's acceptance.
@@ -914,8 +916,12 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	}
 	t.hasAlive = true
 	t.lastAliveAt = received.mono
-	t.lastAliveMark = markAt
 	t.offset = measureOffset(generatedAt, received)
+	t.recentOffsets = recentOffsets(t.recentOffsets, t.offset, received.mono)
+	// the mark is a point: no later than the producer's now as the SDK has evidence
+	// for it, which this alive alone does not move forward
+	markAt = earlierOf(markAt, t.pointNow(received))
+	t.lastAliveMark = markAt
 	if t.inactive {
 		// an alive after a gap re-arms the cap at once
 		t.inactive = false
@@ -1490,6 +1496,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 		issuedMono:  mono,
 		seq:         m.nextSeq(),
 		requestedAt: t.producerNow(now),
+		asOf:        t.pointNow(now),
 		covers:      m.gapSeq,
 		awaited:     m.awaited(t),
 		seen:        make(map[uuid.UUID]bool),
@@ -1688,16 +1695,16 @@ func (m *machine) windowStart(t *track) (time.Time, bool) {
 	return t.producerNow(m.clock.Now()).Add(-window), true
 }
 
-// capped is point, but no later than the producer's now (the SDK's, corrected
-// by the offset of the producer's last alive): a timestamp from the producer's
-// future, a component's fast clock or a bad value, moves neither a recovery nor a
+// capped is point, but no later than the producer's now as a point may be placed
+// at it (pointNow): a timestamp from the producer's future, a component's fast
+// clock, an alive stamped ahead or a bad value, moves neither a recovery nor a
 // resume point past what the producer has sent. The zero time, a full snapshot,
 // stays as it is.
 func (m *machine) capped(t *track, point time.Time) time.Time {
 	if point.IsZero() {
 		return point
 	}
-	return earlierOf(point, t.producerNow(m.clock.Now()))
+	return earlierOf(point, t.pointNow(m.clock.Now()))
 }
 
 // accepted says the API took the request; arrived is when it did, on the monotonic
@@ -1890,7 +1897,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		if a.seen[s.id] {
 			// the snapshot is as of the request, and what came after was in the queue before it
 			l.jump(mono)
-			l.checkpoint = laterOf(l.checkpoint, a.requestedAt)
+			l.checkpoint = laterOf(l.checkpoint, a.asOf)
 		}
 	}
 	t.rearm()
@@ -3151,16 +3158,16 @@ func aliveMark(generatedAt time.Time, received Stamp) time.Time {
 
 // markOf is the mark of a message of the producer generated at generatedAt and
 // taken by a session at the reading at: generatedAt, but no later than the
-// producer's now at that reading, by its last alive. The checkpoint is a running
-// maximum, so a timestamp ahead of the producer's clock would hold it ahead of
-// everything the producer sends for good, and a loss would start its gap there.
-// Before the producer's first alive it is aliveMark's bound.
+// producer's now at that reading as a point may be placed at it (pointNow). The
+// checkpoint is a running maximum, so a timestamp ahead of the producer's clock
+// would hold it ahead of everything the producer sends for good, and a loss would
+// start its gap there. A producer the machine does not know has aliveMark's bound.
 func (m *machine) markOf(producerID int, generatedAt time.Time, at Stamp) time.Time {
 	t := m.byID[producerID]
-	if t == nil || !t.hasAlive {
+	if t == nil {
 		return aliveMark(generatedAt, at)
 	}
-	return earlierOf(generatedAt, t.producerNow(at))
+	return earlierOf(generatedAt, t.pointNow(at))
 }
 
 func laterOf(a, b time.Time) time.Time {
@@ -3211,6 +3218,9 @@ type track struct {
 	subscribedEpoch uint64
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset
+	// recentOffsets are the offsets measured on the alives of the last offsetWindow,
+	// the last one always among them, oldest first: what pointNow reads.
+	recentOffsets []measuredOffset
 	// aliveInterval is how often the producer sends an alive, a moving average.
 	aliveInterval time.Duration
 	// inactive says the producer went too long without an alive, and no alive has
@@ -3312,6 +3322,55 @@ func remembered(list []ended, e ended) []ended {
 // correct, and the producer's clock reads as the SDK's.
 func (t *track) producerNow(at Stamp) time.Time {
 	return at.wall.Add(-t.offsetAt(at))
+}
+
+// pointNow is the producer's clock at a reading as far as the SDK has evidence
+// for it: what a request's time, a checkpoint and a resume point are placed at,
+// never producerNow when that runs ahead. It is the earliest of the producer's
+// clock as each alive of the last offsetWindow shows it, the last alive's always
+// among them, each with a producer's clock ahead of the SDK's taken as the SDK's
+// (clockOffset.notAhead). So an alive stamped ahead moves no point forward by
+// itself, the alives before it hold it, and a producer's clock that runs ahead of
+// the SDK's places no point there, which a step back of that clock would leave
+// uncovered. Ages and lateness are judged by producerNow, the producer's clock as
+// its last alive shows it, not by this: they compare two readings of that one
+// clock. Before the first alive it is the SDK's wall clock.
+func (t *track) pointNow(at Stamp) time.Time {
+	if !t.hasAlive {
+		return at.wall
+	}
+	offset := t.offset.notAhead(at)
+	for _, o := range t.recentOffsets {
+		if at.mono-o.at <= offsetWindow {
+			offset = max(offset, o.offset.notAhead(at))
+		}
+	}
+	return at.wall.Add(-offset)
+}
+
+// offsetWindow is how long an offset measured on an alive holds the producer's now
+// back for the points (pointNow).
+const offsetWindow = time.Minute
+
+// maxRecentOffsets bounds the offsets kept for offsetWindow. Beyond it the oldest go:
+// a producer sends an alive every few seconds, far fewer than this in the window.
+const maxRecentOffsets = 64
+
+// measuredOffset is an offset and when its alive was received, on the monotonic clock.
+type measuredOffset struct {
+	at     time.Duration
+	offset clockOffset
+}
+
+// recentOffsets is list with the offset measured at at, and without those measured
+// more than offsetWindow before it or beyond maxRecentOffsets.
+func recentOffsets(list []measuredOffset, offset clockOffset, at time.Duration) []measuredOffset {
+	list = slices.DeleteFunc(list, func(o measuredOffset) bool { return at-o.at > offsetWindow })
+	list = append(list, measuredOffset{at: at, offset: offset})
+	if len(list) > maxRecentOffsets {
+		list = slices.Delete(list, 0, len(list)-maxRecentOffsets)
+	}
+	return list
 }
 
 // offsetAt is the offset of the producer's clock as of a reading.
@@ -3541,8 +3600,12 @@ type active struct {
 	issuedMono time.Duration
 	// seq is its sequence number: what orders it among the requests sent.
 	seq uint64
-	// requestedAt is when it was asked for, by the producer's clock.
+	// requestedAt is when it was asked for, by the producer's clock: what orders the
+	// messages a session takes against it.
 	requestedAt time.Time
+	// asOf is when it was asked for, by the producer's clock as a point may be placed
+	// at it (pointNow): what the checkpoint of a session that saw it moves to.
+	asOf time.Time
 	// covers is the number of the last gap it covers.
 	covers uint64
 	// earlier says, for each session that awaits it, why it asked for history from

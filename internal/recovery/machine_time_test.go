@@ -1428,3 +1428,121 @@ func TestMachineTime_TimeBetweenMakingTheMachineAndStartingItIsNotInactivity(t *
 	expect(t, f.m.byID[pre].inactive, true, "inactive once the limit has passed since the start")
 	expect(t, f.lastStatus(pre).cause, causeAliveIntervalViolation, "cause")
 }
+
+// ---- the producer's now a point is placed at
+
+// aliveOffBy is an alive of the producer on the alive channel, stamped by a producer's
+// clock off from the SDK's by off: ahead for a positive one.
+func (f *feed) aliveOffBy(p int, off time.Duration, subscribed bool) {
+	at := f.now().Add(off)
+	f.m.alive(p, at, aliveMark(at, f.stamp()), f.stamp(), subscribed)
+}
+
+// An alive stamped an hour ahead, and a recovery asked for and completed while its offset is
+// the last: neither the session's checkpoint nor the resume point passes the request, and a
+// recovery after a later loss, the producer's alives on time again and nothing processed,
+// starts no later than the request.
+func TestMachineTime_AliveStampedAheadMovesNoCheckpointNorResumePointPastTheRequest(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(5 * time.Second)
+	f.live(1, pre, 0)
+	f.clock.advance(5 * time.Second)
+
+	f.aliveOffBy(pre, time.Hour, true)
+	f.clock.advance(2 * time.Second)
+	f.m.connectionDown()
+	before := len(f.snapshots(pre))
+	f.m.connectionUp()
+	expect(t, len(f.snapshots(pre)), before+1, "a recovery at the connection up")
+	request := f.lastSnapshot(pre)
+	requestedAt := f.now()
+	f.complete(request, 1)
+
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(requestedAt), false, "the checkpoint "+fmtTime(cp)+" after the request "+fmtTime(requestedAt))
+	got, _ := f.resume(pre)
+	expect(t, got.After(requestedAt), false, "the resume point "+fmtTime(got)+" after the request "+fmtTime(requestedAt))
+
+	f.clock.advance(30 * time.Second)
+	f.alive(pre)
+	f.clock.advance(30 * time.Second)
+	before = len(f.snapshots(pre))
+	f.lost(1)
+	f.reopened(1)
+	f.alive(pre)
+	expect(t, len(f.snapshots(pre)), before+1, "a recovery after the lost queue")
+	after := f.lastSnapshot(pre).after
+	expect(t, after.After(requestedAt), false, "the recovery after the lost queue starts at "+fmtTime(after)+", after the request "+fmtTime(requestedAt))
+}
+
+// A producer's clock that runs ahead of the SDK's, longer than the offsets are kept for,
+// places no point ahead of the SDK's clock: after it steps back to the SDK's, a recovery
+// after a loss still covers what came after the last request.
+func TestMachineTime_ProducerClockAheadOfTheSDKsThatStepsBackLeavesNothingUncovered(t *testing.T) {
+	f := upWith(t, all)
+	for range 12 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, 30*time.Second, true)
+	}
+	f.clock.advance(time.Second)
+	f.lost(1)
+	f.reopened(1)
+	f.aliveOffBy(pre, 30*time.Second, true)
+	request := f.lastSnapshot(pre)
+	requestedAt := f.now()
+	f.complete(request, 1)
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(requestedAt), false, "the checkpoint "+fmtTime(cp)+" after the SDK's clock at the request "+fmtTime(requestedAt))
+
+	// the producer's clock steps back to the SDK's; the session processes nothing
+	f.clock.advance(5 * time.Second)
+	f.alive(pre)
+	f.clock.advance(5 * time.Second)
+	before := len(f.snapshots(pre))
+	f.lost(1)
+	f.reopened(1)
+	f.alive(pre)
+	expect(t, len(f.snapshots(pre)), before+1, "a recovery after the lost queue")
+	after := f.lastSnapshot(pre).after
+	expect(t, after.After(requestedAt), false, "the recovery after the step back starts at "+fmtTime(after)+", after the request "+fmtTime(requestedAt))
+}
+
+// A producer's clock behind the SDK's, and one alive stamped ahead of the SDK's, within the
+// skew a fast clock may have: the alives of the last minute hold the producer's now where
+// they put it, so neither the checkpoint a recovery completed meanwhile moves to, nor the
+// safe point, passes the producer's clock as the other alives show it.
+func TestMachineTime_OneAliveStampedAheadOfAProducerBehindMovesNoPointForward(t *testing.T) {
+	const behind = -10 * time.Second
+	f := upWith(t, all)
+	for range 3 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, behind, true)
+	}
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, 30*time.Second, true)
+	producerAtTheAhead := f.now().Add(behind)
+	expect(t, f.m.byID[pre].safePoint.After(producerAtTheAhead), false,
+		"the safe point "+fmtTime(f.m.byID[pre].safePoint)+" after the producer's clock "+fmtTime(producerAtTheAhead))
+
+	f.clock.advance(time.Second)
+	f.m.connectionDown()
+	f.m.connectionUp()
+	request := f.lastSnapshot(pre)
+	producerAtTheRequest := f.now().Add(behind)
+	f.complete(request, 1)
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(producerAtTheRequest), false, "the checkpoint "+fmtTime(cp)+" after the producer's clock at the request "+fmtTime(producerAtTheRequest))
+}
+
+// A session opened once the producer has recovered starts at the producer's now, as a point
+// is placed at it: a producer's clock ahead of the SDK's puts it at the SDK's.
+func TestMachineTime_SessionOpenedLaterStartsNoLaterThanTheSDKsClock(t *testing.T) {
+	f := upWith(t, all)
+	for range 3 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, 10*time.Minute, true)
+	}
+	f.open(2, all)
+	cp, _ := f.checkpoint(2, pre)
+	expectTime(t, cp, f.now(), "the checkpoint of the session opened later")
+}

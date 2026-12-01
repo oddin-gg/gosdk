@@ -186,6 +186,9 @@ func TestMachine_WindowIsCountedBackByTheProducersClockWhicheverWayItIsOff(t *te
 }
 
 // RecoveryMachineTest: aMessageFromTheProducersFutureMovesNeitherTheResumePointNorTheRecoveryPastItsNow
+//
+// A producer's clock ahead of the SDK's places no point ahead of the SDK's clock: a step
+// back of that clock would leave what lies between uncovered.
 func TestMachine_MessageFromTheProducersFutureMovesNeitherResumePointNorRecoveryPastItsNow(t *testing.T) {
 	for _, offset := range []time.Duration{0, 10 * time.Minute, -10 * time.Minute} {
 		f := upWith(t, all)
@@ -199,20 +202,23 @@ func TestMachine_MessageFromTheProducersFutureMovesNeitherResumePointNorRecovery
 		cp, _ := f.checkpoint(1, pre)
 		expectTime(t, cp, ahead, "the checkpoint keeps it")
 		got, _ := f.resume(pre)
-		expectTime(t, got, producerNow, "the resume point, with an offset of "+offset.String())
+		expectTime(t, got, earlierOf(producerNow, f.now()), "the resume point, with an offset of "+offset.String())
 
 		f.connectionDown()
 		f.clock.advance(10 * time.Second)
 		f.m.connectionUp()
 		producerNow = f.now().Add(-offset)
 		f.m.alive(pre, producerNow, producerNow, f.stamp(), true)
-		expectTime(t, f.lastSnapshot(pre).after, producerNow, "the recovery, with an offset of "+offset.String())
+		expectTime(t, f.lastSnapshot(pre).after, earlierOf(producerNow, f.now()), "the recovery, with an offset of "+offset.String())
 		got, _ = f.resume(pre)
-		expectTime(t, got, producerNow, "the resume point after it")
+		expectTime(t, got, earlierOf(producerNow, f.now()), "the resume point after it")
 	}
 }
 
 // RecoveryMachineTest: anAliveFromTheProducersFutureMovesNoRecoveryPastItsNow
+//
+// Nor does it move the safe point: the producer's gap starts at the last subscribed alive
+// on time.
 func TestMachine_AliveFromTheProducersFutureMovesNoRecoveryPastItsNow(t *testing.T) {
 	f := upWith(t, all)
 	f.clock.advance(5 * time.Second)
@@ -221,12 +227,13 @@ func TestMachine_AliveFromTheProducersFutureMovesNoRecoveryPastItsNow(t *testing
 	// the next alive is on time again: the offset is back to none
 	f.clock.advance(10 * time.Second)
 	f.alive(pre)
+	onTime := f.now()
 	f.clock.advance(time.Second)
 	// the producer stopped sending: every session misses what came after its last subscribed alive
 	before := len(f.snapshots(pre))
 	f.unsubscribed(pre)
 	expect(t, len(f.snapshots(pre)), before+1, "recoveries after the unsubscribed alive")
-	expectTime(t, f.lastSnapshot(pre).after, f.now(), "not the alive an hour ahead")
+	expectTime(t, f.lastSnapshot(pre).after, onTime, "the alive on time, not the one an hour ahead")
 }
 
 // RecoveryMachineTest: anAliveWithoutAPositiveTimestampMovesNeitherTheResumePointNorTheRecovery

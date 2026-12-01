@@ -100,11 +100,26 @@ func wallMinusMono(s Stamp) time.Duration {
 // clock not having moved with it. Less than that is the jitter of reading
 // two clocks, or a slew, and leaves it.
 func (o clockOffset) at(reading Stamp) time.Duration {
+	return o.offset + o.step(reading)
+}
+
+// notAhead is the offset as of a reading, with a producer's clock that was
+// ahead of the SDK's wall clock taken as the SDK's: what a point may be placed
+// at never runs ahead of the SDK's clock as it read when the offset was
+// measured, moved by any step of it since, as at moves it.
+func (o clockOffset) notAhead(reading Stamp) time.Duration {
+	return max(o.offset, 0) + o.step(reading)
+}
+
+// step is how far the wall clock stepped between the measure and the reading:
+// zero for less than wallStep, which is the jitter of reading two clocks, or a
+// slew.
+func (o clockOffset) step(reading Stamp) time.Duration {
 	step := wallMinusMono(reading) - o.skew
 	if step > wallStep || step < -wallStep {
-		return o.offset + step
+		return step
 	}
-	return o.offset
+	return 0
 }
 
 // producerNow is the producer's clock now: the SDK's wall clock at the
