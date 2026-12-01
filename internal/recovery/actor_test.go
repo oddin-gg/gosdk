@@ -412,6 +412,35 @@ func TestActor_EachAliveCountsOnceAmongTheOffsetsOfTheLastMinute(t *testing.T) {
 	}
 }
 
+// The clocks a slot keeps are the newest maxRecentOffsets of the alives joined in it.
+func TestAliveSlot_KeepsTheClocksOfTheNewestAlivesUpToTheCap(t *testing.T) {
+	var s aliveSlot
+	for i := range maxRecentOffsets + 6 {
+		s.add(aliveSeen{generatedAt: time.Unix(int64(i+1), 0), subscribed: true})
+	}
+	expect(t, len(s.clocks), maxRecentOffsets, "clocks kept")
+	expect(t, s.clocks[len(s.clocks)-1].generatedAt.Unix(), int64(maxRecentOffsets+6), "the newest kept")
+	expect(t, s.clocks[0].generatedAt.Unix(), int64(7), "the oldest kept")
+}
+
+// An alive with no positive timestamp joined in a slot with a valid one stays out of the
+// clocks the points read, as an alive handled on its own does.
+func TestActor_AliveWithoutAPositiveStampJoinedInASlotStaysOutOfTheClocks(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	now := r.stamp()
+	r.a.onAlive(liveID, time.UnixMilli(0), now, true)
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	tr := r.a.machine.byID[liveID]
+	if got := len(tr.recentOffsets); got != 1 {
+		t.Fatalf("offsets kept = %d, want the valid alive's alone", got)
+	}
+	now = r.stamp()
+	expectTime(t, tr.pointNow(now), now.Wall(), "the producer's now for the points")
+}
+
 // An alive is never dropped for want of room: the sample queue full changes
 // nothing for it.
 func TestActor_AliveIsNeverDroppedForWantOfRoom(t *testing.T) {

@@ -1560,3 +1560,43 @@ func TestMachineTime_StartTakenBeforeTheFirstAliveGoesBackWithItWhileNothingCanB
 	got, _ = f.resume(pre)
 	expectTime(t, got, known, "the resume point five minutes on")
 }
+
+// ---- the offsets of the last minute
+
+// An alive of a producer ten seconds behind holds the points back for a minute, and no
+// longer: past it, between two alives, the producer's now a point is placed at is the one
+// the alives since show.
+func TestMachineTime_OffsetHoldsThePointsBackForAMinuteOnly(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, -10*time.Second, true)
+	f.clock.advance(10 * time.Second)
+	f.alive(pre)
+	tr := f.m.byID[pre]
+	expectTime(t, tr.pointNow(f.stamp()), f.now().Add(-10*time.Second), "within the minute")
+	f.clock.advance(51 * time.Second)
+	expectTime(t, tr.pointNow(f.stamp()), f.now(), "past the minute, no alive since")
+}
+
+// The offsets kept are those of the last minute: older ones go at the next alive.
+func TestMachineTime_OffsetsOlderThanAMinuteAreNotKept(t *testing.T) {
+	f := upWith(t, all)
+	for range 12 {
+		f.clock.advance(10 * time.Second)
+		f.alive(pre)
+	}
+	if got := len(f.m.byID[pre].recentOffsets); got != 7 {
+		t.Fatalf("offsets kept = %d, want the 7 of the last minute", got)
+	}
+}
+
+// At most maxRecentOffsets offsets are kept, the newest.
+func TestRecentOffsets_KeepsTheNewestUpToTheCap(t *testing.T) {
+	var list []measuredOffset
+	for i := range maxRecentOffsets + 6 {
+		list = recentOffsets(list, clockOffset{offset: time.Duration(i) * time.Millisecond}, time.Duration(i)*time.Millisecond)
+	}
+	expect(t, len(list), maxRecentOffsets, "offsets kept")
+	expect(t, list[len(list)-1].offset.offset, time.Duration(maxRecentOffsets+5)*time.Millisecond, "the newest kept")
+	expect(t, list[0].offset.offset, 6*time.Millisecond, "the oldest kept")
+}
