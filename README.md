@@ -391,9 +391,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   `snapshot_complete` has what it sent, and a duplicate dropped later changes nothing.
   An event recovery that arrived so ends for that subscription at once, and as
   failed when no subscription is left to wait for it. A producer that was left down when the client disabled it, a session
-  closing or a request refused, comes up at the first tick after it is enabled
-  again, if nothing is missing and the last alive the SDK read from it did not say it
-  is unsubscribed. A
+  closing or a request refused, comes up once it is enabled again, if nothing is
+  missing, at the tick after the first alive read since then says it is subscribed: the
+  alives of a disabled producer are not read. No producer is told up, by that tick or by
+  a recovery that completes, while the last alive read of it said unsubscribed. A
   subscription of the `SystemAliveOnly` interest has no lane and is not waited
   for. A producer no subscription receives has nothing to recover: it comes up
   on a fresh alive.
