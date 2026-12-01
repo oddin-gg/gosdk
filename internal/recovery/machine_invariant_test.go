@@ -102,6 +102,7 @@ func TestInvariant_RegressionRuns(t *testing.T) {
 		{"two steps of a producer's clock between two alives left a low point no alive shows", 112161, worldOptions{clocks: true}},
 		{"two steps of a producer's clock between two alives, the eager net", 3806, worldOptions{eagerNet: true, clocks: true}},
 		{"the model counted a replayed message followed by a stall as replay time without bound", 5861, worldOptions{clocks: true}},
+		{"a step back seen after the last genuine lateness took a lane's delay gap back, and it was asked for once more", 140117, worldOptions{clocks: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, c.opts) })
 	}
@@ -310,6 +311,10 @@ type world struct {
 	// alive of it: it steps once at most between two, as two steps there, back and forward,
 	// would leave a low point no alive shows, which the machine cannot know of.
 	stepped map[int]bool
+	// fallsSeen are, by producer, when the machine learned of a step back of its clock: the
+	// alive that showed it took the gaps back, and one taken back while its recovery was in
+	// flight is asked for once more (rule 11 allows it).
+	fallsSeen map[int][]time.Duration
 }
 
 type resetTodo struct {
@@ -336,7 +341,7 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 		lastDelayOnly: map[int]time.Duration{}, lastGenuine: map[laneKey]time.Duration{},
 		calmDelay: map[laneKey][]time.Duration{}, prevLanes: map[laneKey]laneSnap{}, broken: map[string]string{},
 		statusCount: map[int]int{}, statusAt: map[int]time.Duration{},
-		skew: map[int]time.Duration{}, steppedBack: map[int]bool{}, stepped: map[int]bool{},
+		skew: map[int]time.Duration{}, steppedBack: map[int]bool{}, stepped: map[int]bool{}, fallsSeen: map[int][]time.Duration{},
 	}
 	if opts.clocks {
 		w.clockRnd = rand.New(rand.NewSource(seed ^ 0x5eed))
@@ -787,6 +792,10 @@ func (w *world) aliveOf(p int, subscribed bool) {
 	at := w.producerClock(p)
 	w.f.m.alive(p, at, aliveMark(at, w.f.stamp()), w.f.stamp(), subscribed)
 	if w.f.m.catalog.enabled(p) {
+		if w.steppedBack[p] {
+			// the machine learns of the step back now
+			w.fallsSeen[p] = append(w.fallsSeen[p], w.mono())
+		}
 		w.steppedBack[p], w.stepped[p] = false, false
 	}
 }
@@ -1230,7 +1239,15 @@ func (w *world) checkLiveness() {
 					after++
 				}
 			}
-			if after > 1 {
+			// one, and one more for each step back of the producer's clock the machine learned of
+			// since: it takes the gap back, and asks for it again from there
+			allowed := 1
+			for _, at := range w.fallsSeen[p] {
+				if at > w.lastGenuine[k] {
+					allowed++
+				}
+			}
+			if after > allowed {
 				w.fail("11 no loop", "loop: %d recoveries of delay gaps of session %d's lane of %d in the calm end after its last genuine lateness", after, s.n, p)
 			}
 		}
