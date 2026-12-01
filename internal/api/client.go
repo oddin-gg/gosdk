@@ -1045,6 +1045,15 @@ func wellFormedXML(body []byte) bool {
 	}
 }
 
+// isInvalidHeaderError reports whether err is net/http refusing to send a
+// request because a header name or value is malformed. The standard library
+// returns these as plain errors without a type, so the text is matched; the
+// message names the header only, never its value.
+func isInvalidHeaderError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "net/http: invalid header field")
+}
+
 // do executes an HTTP request against the API host with retry on transient
 // failures. Successful responses are returned with an open Body that the
 // caller MUST close. 4xx responses are decoded as API error payloads and
@@ -1158,6 +1167,12 @@ func (c *Client) do(ctx context.Context, method, path string, locale *types.Loca
 			if ctx.Err() != nil {
 				c.emitEvent(req, 0, time.Since(started), attempts, locale, reqBody, reqTruncated, ctx.Err())
 				return nil, backoff.Permanent(fmt.Errorf("api: %s %s attempt=%d: %w", method, path, attempts, ctx.Err()))
+			}
+			// A header value net/http refuses to send can never succeed on a
+			// retry, and says nothing about the API's health.
+			if isInvalidHeaderError(err) {
+				c.emitEvent(req, 0, time.Since(started), attempts, locale, reqBody, reqTruncated, err)
+				return nil, backoff.Permanent(fmt.Errorf("api: %s %s attempt=%d: %w", method, path, attempts, err))
 			}
 			// The request ctx is alive, so this is the API or the path to it
 			// failing (a refused or reset connection, http.Client.Timeout),
