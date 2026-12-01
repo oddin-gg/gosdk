@@ -628,13 +628,17 @@ func TestDiscard_EnabledProducerIsPutDownAtTheReport(t *testing.T) {
 	expect(t, f.m.session(sid(1)).nextResetAt > f.m.mono(), true, "the net's backoff after the cancellation")
 }
 
-// A session whose channel is being reset has its recoveries given up and asked for again: a
-// report from it changes nothing.
-func TestDiscard_ReportOfASessionBeingResetChangesNothing(t *testing.T) {
+// A session whose channel is being reset has its recoveries given up and asked for again from
+// the reset's gap; a report from it still counts: it is taken out of the recovery and left a gap
+// from where the recovery began, which the reset's gap merges with.
+func TestDiscard_ReportOfASessionBeingResetStillCounts(t *testing.T) {
 	f, r := liveRecoveryInFlight(t)
 	f.m.session(sid(1)).underway = 1
 	f.m.recoveryDiscarded(sid(1), live, r.requestID)
-	expect(t, f.m.byID[live].active.awaited[sid(1)], true, "the session still awaited")
+	if a := f.m.byID[live].active; a != nil {
+		expect(t, a.awaited[sid(1)], false, "the session still awaited")
+	}
+	expect(t, !f.laneGapFrom(1, live).After(r.after), true, "the session's gap starts no later than the recovery")
 }
 
 // twoSessionsWithAnEventRecovery is two sessions with an event recovery of the live producer

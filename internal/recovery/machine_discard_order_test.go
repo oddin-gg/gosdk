@@ -303,3 +303,37 @@ func TestDiscardOrder_DropOfASessionBeingResetLeavesTheResetsGapWhenItIsHandled(
 		})
 	}
 }
+
+// Session 1's older gap starts the live recovery; session 1 closes, so it waits for session 2
+// alone. The live producer is disabled, and session 2's safety net resets it for the prematch
+// producer. Session 2 drops the live recovery while the reset is under way: the gap that asks
+// for it again goes back to where the recovery began, and the reset's gap, from session 2's
+// newer checkpoint, merges with it; the replacement asks from there once the producer is enabled.
+func TestDiscardOrder_DropWhileTheSessionsResetIsUnderWayKeepsTheRecoverysStart(t *testing.T) {
+	f, r := olderGapClosedNewerSessionAwaited(t)
+	f.complete(f.lastSnapshot(pre), 2)
+	f.cat.setDisabled(live, true)
+	n := &netFeed{feed: f}
+	before := n.calls()
+	if n.stale(2, oldAge, 5*time.Minute, n.untilAsked(before)) < 0 {
+		t.Fatal("the safety net asked for nothing")
+	}
+	f.accept(f.lastSnapshot(pre))
+	if len(f.out.resets) != 1 || f.m.session(sid(2)).underway == 0 {
+		t.Fatal("session 2's reset is not under way")
+	}
+	cp, _ := f.checkpoint(2, live)
+	if !r.after.Before(cp) {
+		t.Fatal("session 2's checkpoint is no later than where the live recovery starts")
+	}
+	f.m.recoveryDiscarded(sid(2), live, r.requestID)
+	f.resetDone()
+	expectTime(t, f.laneGapFrom(2, live), r.after, "where session 2's gap starts once the reset is done")
+	f.cat.setDisabled(live, false)
+	f.runWithAlives(time.Minute)
+	again := f.lastSnapshot(live)
+	if again.requestID == r.requestID {
+		t.Fatal("the live recovery was not asked again")
+	}
+	expectTime(t, again.after, r.after, "where the replacement starts")
+}

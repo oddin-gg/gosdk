@@ -959,14 +959,18 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 // still remembered, and the session gets the same gap from it as from one in flight. So
 // the outcome does not depend on whether the report or the end came first.
 //
+// A session whose reset is under way is no exception: the reset gives its recoveries
+// up and asks again from the gap it opens at the session's checkpoint, which may be
+// later than where the dropped recovery began. The gap of the drop, from there, and the
+// reset's merge into one, from the earlier start.
+//
 // A session that has supplied its marker already has what the request sent, and a
-// duplicate dropped later says nothing against it; a session that is being reset, whose
-// recoveries are given up and asked for again, is left to that, as is a request that is
-// neither in flight nor remembered, or not awaited from the session.
+// duplicate dropped later says nothing against it; a request that is neither in flight
+// nor remembered, or not awaited from the session, is left as it is.
 func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 	t := m.byID[producerID]
 	s := m.session(id)
-	if t == nil || s == nil || requestID == 0 || s.underway != 0 || s.lane(producerID) == nil {
+	if t == nil || s == nil || requestID == 0 || s.lane(producerID) == nil {
 		return
 	}
 	if a := t.active; a != nil && a.requestID == requestID {
@@ -1548,9 +1552,10 @@ func (m *machine) publishInfo(t *track, a *active, successful bool) {
 // cancelled only by its own snapshot_complete, the one evidence that its backlog
 // was replaced; a recovery cannot complete before that session has seen it, so a
 // reset that waited for it is cancelled by then. A session whose reset is under way is awaited too, and its
-// snapshot_completes are ignored, so no recovery of a producer it receives
-// completes while it is: the gap the reset opened stays until the recovery asked
-// for after it.
+// snapshot_completes are ignored, so no recovery of a producer it receives completes
+// for it while it is; one it dropped, and is taken out of, may complete for the others.
+// Either way the gap the reset opened has a number later than the recovery covers, and
+// stays until the recovery asked for after it.
 func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	t.active = nil
 	t.pausedUntil = mono
