@@ -49,18 +49,42 @@ func TestUpAfterDisabled_UnsubscribedProducerSubscribedWhileDisabledIsUpOnceEnab
 	expectDown(t, f, live, false, "the live producer enabled with nothing missing")
 }
 
-// Still unsubscribed when enabled, it is not up.
+// Still unsubscribed when enabled, it is not up: its last alive the machine read said
+// unsubscribed, and none it read since said otherwise, so it is never told up, not even at the
+// first tick, before its next alive.
 func TestUpAfterDisabled_UnsubscribedProducerStillUnsubscribedOnceEnabledStaysDown(t *testing.T) {
 	f, r := unsubscribedWithItsRecoveryInFlight(t)
 	f.cat.disabled[live] = true
 	f.complete(r, 1)
 	f.runWithAlives(5 * time.Second)
 	delete(f.cat.disabled, live)
+	told := len(f.statusesOf(live))
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer at the first tick once enabled, its last alive unsubscribed")
 	for range 60 {
 		f.advance(time.Second)
 		f.unsubscribed(live)
 		expectDown(t, f, live, true, "the live producer that says it is unsubscribed")
 	}
+	for _, c := range f.statusesOf(live)[told:] {
+		if !c.down {
+			t.Fatalf("the live producer was told up (%s) while its alives said unsubscribed", c.cause)
+		}
+	}
+}
+
+// The first subscribed alive after it was enabled is what brings it up.
+func TestUpAfterDisabled_UnsubscribedProducerIsUpAtTheTickAfterItsFirstSubscribedAlive(t *testing.T) {
+	f, r := unsubscribedWithItsRecoveryInFlight(t)
+	f.cat.disabled[live] = true
+	f.complete(r, 1)
+	f.advance(5 * time.Second)
+	delete(f.cat.disabled, live)
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer before a subscribed alive")
+	f.alive(live)
+	f.advance(time.Second)
+	expectDown(t, f, live, false, "the live producer after a subscribed alive, with nothing missing")
 }
 
 // silentWithItsRecoveryInFlight is the live producer, up, that fell silent, then sent an

@@ -797,6 +797,7 @@ func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received 
 		t.inactive = false
 		t.rearm()
 	}
+	t.unsubscribed = !subscribed
 	if subscribed {
 		t.safePoint = laterOf(t.safePoint, markAt)
 	} else {
@@ -2501,11 +2502,16 @@ func (m *machine) underwayFor(t *track) bool {
 // the client had it disabled, and the status of a disabled producer is left alone.
 // Enabling is no event of the machine's, so the tick, which walks the enabled
 // producers, is where it is seen.
+//
+// Not while the last alive it read said the producer is unsubscribed: nothing has
+// said since that it sends again. A disabled producer's alives are not read, so one
+// enabled again waits for its next alive.
 func (m *machine) upIfNothingMissing(t *track) {
 	if t.down &&
 		m.connected &&
 		!m.closing &&
 		t.everRecovered &&
+		!t.unsubscribed &&
 		t.active == nil &&
 		t.cause != causeProcessingDelay &&
 		!m.hasDownGaps(t) {
@@ -2771,6 +2777,8 @@ type track struct {
 	// safePoint is the last subscribed alive's mark: the producer has sent
 	// everything before it.
 	safePoint time.Time
+	// unsubscribed says the last alive read said the producer is unsubscribed.
+	unsubscribed bool
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset
 	// aliveInterval is how often the producer sends an alive, a moving average.
