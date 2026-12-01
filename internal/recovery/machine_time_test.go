@@ -1564,7 +1564,8 @@ func TestMachineTime_RetryOfAProducerGapCappedAtTheProducersNowStartsWhereTheFir
 	f.clock.advance(time.Second)
 	f.aliveOffBy(pre, -30*time.Second, false)
 	first := f.lastSnapshot(pre)
-	expectTime(t, first.after, f.now().Add(-30*time.Second), "the first recovery, at the producer's now")
+	// the producer's clock at the alive before the step, as the offset after it places it
+	expectTime(t, first.after, f.now().Add(-time.Second-30*time.Second), "the first recovery, at the producer's clock before the step")
 	f.refuse(first)
 	f.clock.advance(6 * time.Second)
 	f.aliveOffBy(pre, -30*time.Second, true)
@@ -1577,8 +1578,8 @@ func TestMachineTime_RetryOfAProducerGapCappedAtTheProducersNowStartsWhereTheFir
 }
 
 // The producer's clock steps back while a recovery is in flight: its completion moves the
-// checkpoint no further than the producer's now when it completes, not to the time it was
-// asked at, which the producer's clock has fallen behind since.
+// checkpoint no further than the time it was asked at as the offset the producer's clock
+// shows now places it, not to the time it was asked at by the clock before the step.
 func TestMachineTime_CompletionMovesNoCheckpointPastAStepBackSeenWhileInFlight(t *testing.T) {
 	f := upWith(t, all)
 	f.clock.advance(time.Minute)
@@ -1589,10 +1590,11 @@ func TestMachineTime_CompletionMovesNoCheckpointPastAStepBackSeenWhileInFlight(t
 	request := f.lastSnapshot(pre)
 	f.clock.advance(time.Second)
 	f.aliveOffBy(pre, -30*time.Second, true)
-	producerNow := f.now().Add(-30 * time.Second)
+	// the request, a second ago, as the offset the producer's clock now shows places it
+	atTheRequest := f.now().Add(-time.Second - 30*time.Second)
 	f.complete(request, 1)
 	cp, _ := f.checkpoint(1, pre)
-	expectTime(t, cp, producerNow, "the checkpoint after the completion")
+	expectTime(t, cp, atTheRequest, "the checkpoint after the completion")
 }
 
 // A producer's clock ahead of the SDK's is taken as the SDK's as it read when the offset was
@@ -1613,4 +1615,104 @@ func TestMachineClock_StepOfTheWallClockMovesNoPointOfAProducerAhead(t *testing.
 		f.clock.advanceMono(5 * time.Second)
 		expectTime(t, tr.pointNow(f.stamp()), before.Add(5*time.Second), "five seconds on the monotonic clock later, after a step of "+step.String())
 	}
+}
+
+// ---- no stored point after the producer's clock
+
+// A lane's checkpoint at noon, a recovery in flight, and the producer's clock falls back
+// half a minute before it completes: the checkpoint goes back with it, and a loss after
+// the producer's clock has passed noon again asks from no later than where it fell to.
+func TestMachineTime_CheckpointGoesBackWithAProducerClockThatFallsBackWhileARecoveryIsInFlight(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	noon := f.now()
+	f.processed(1, pre, noon, 0)
+	f.lost(1)
+	f.reopened(1)
+	f.alive(pre)
+	request := f.lastSnapshot(pre)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	fellTo := noon.Add(-30 * time.Second)
+	f.complete(request, 1)
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(fellTo), false, "the checkpoint "+fmtTime(cp)+" after where the producer's clock fell to "+fmtTime(fellTo))
+
+	for range 6 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, -30*time.Second, true)
+	}
+	before := len(f.snapshots(pre))
+	f.lost(1)
+	f.reopened(1)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	expect(t, len(f.snapshots(pre)), before+1, "a recovery after the loss")
+	after := f.lastSnapshot(pre).after
+	expect(t, after.After(fellTo), false, "the recovery after the loss starts at "+fmtTime(after)+", after "+fmtTime(fellTo))
+}
+
+// The safe point at noon, a subscribed alive stamped 11:59:35, an unsubscribed one stamped
+// 11:59:40: the producer's gap starts no later than the subscribed alive that showed the
+// clock fallen back.
+func TestMachineTime_ProducerGapStartsNoLaterThanASubscribedAliveThatShowedTheClockFallenBack(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	f.aliveOffBy(pre, -25*time.Second, true)
+	subscribedAt := f.now().Add(-25 * time.Second)
+	f.clock.advance(5 * time.Second)
+	f.aliveOffBy(pre, -25*time.Second, false)
+	expect(t, f.m.byID[pre].gap != nil, true, "a producer gap")
+	from := f.m.byID[pre].gap.from
+	expect(t, from.After(subscribedAt), false, "the producer gap from "+fmtTime(from)+", after the subscribed alive "+fmtTime(subscribedAt))
+	after := f.lastSnapshot(pre).after
+	expect(t, after.After(subscribedAt), false, "the recovery from "+fmtTime(after)+", after the subscribed alive "+fmtTime(subscribedAt))
+}
+
+// A client's start ahead, taken at the SDK's clock before the producer's first alive; that
+// alive shows the producer's clock an hour behind while the session's queue is not bound, so
+// nothing can be asked for: the resume point is the producer's now at that alive, and stays
+// there while nothing is received.
+func TestMachineTime_StartTakenBeforeTheFirstAliveGoesBackWithItWhileNothingCanBeAsked(t *testing.T) {
+	f := newFeed(t)
+	f.cat.from[pre] = f.now().Add(time.Hour)
+	f.open(1, all)
+	f.startFeed()
+	f.lost(1)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -time.Hour, true)
+	known := f.now().Add(-time.Hour)
+	got, _ := f.resume(pre)
+	expectTime(t, got, known, "the resume point at the first alive")
+	for range 30 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, -time.Hour, true)
+	}
+	expect(t, len(f.snapshots(pre)), 0, "recoveries while the queue is not bound")
+	got, _ = f.resume(pre)
+	expectTime(t, got, known, "the resume point five minutes on")
+}
+
+// The producer's clock steps back half a minute between two alives: what it sent in between
+// is stamped from its clock at the alive before, as the offset after the step places it, and
+// the checkpoint goes back there, so a loss asks for it too.
+func TestMachineTime_StepBackBetweenTwoAlivesTakesThePointsBackToTheAliveBefore(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(time.Minute)
+	f.alive(pre)
+	before := f.now()
+	f.processed(1, pre, before, 0)
+	// the step, five seconds on: the producer stamps what it sends half a minute back
+	sentAfterTheStep := before.Add(5*time.Second - 30*time.Second)
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(sentAfterTheStep), false, "the checkpoint "+fmtTime(cp)+" after a message sent after the step "+fmtTime(sentAfterTheStep))
+	n := len(f.snapshots(pre))
+	f.lost(1)
+	f.reopened(1)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	expect(t, len(f.snapshots(pre)), n+1, "a recovery after the loss")
+	after := f.lastSnapshot(pre).after
+	expect(t, after.After(sentAfterTheStep), false, "the recovery from "+fmtTime(after)+", after a message sent after the step "+fmtTime(sentAfterTheStep))
 }
