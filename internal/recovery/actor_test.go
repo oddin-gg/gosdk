@@ -417,9 +417,10 @@ func TestAliveSlot_KeepsWhatTheMachineNeedsInOrder(t *testing.T) {
 
 // ---- stray snapshot_completes
 
-// A flood of snapshot_completes of requests this feed never asked for queues
-// nothing, is counted, and is told once at info, never at warn.
-func TestActor_FloodOfStraySnapshotCompletesQueuesNothingAndLogsNothingAtWarn(t *testing.T) {
+// A flood of snapshot_completes of requests this feed never asked for queues no
+// essential fact, is counted, and is told once at info, never at warn. Each is a sample
+// of when the session took it, which a full sample queue drops.
+func TestActor_FloodOfStraySnapshotCompletesQueuesNothingEssentialAndLogsNothingAtWarn(t *testing.T) {
 	r := newActorRig(t)
 	sink := &lockedBuffer{}
 	r.a.logger = debugLogger(sink)
@@ -435,7 +436,10 @@ func TestActor_FloodOfStraySnapshotCompletesQueuesNothingAndLogsNothingAtWarn(t 
 	queued := len(r.a.essential)
 	r.a.essentialMu.Unlock()
 	if queued != 0 {
-		t.Fatalf("%d facts queued for strays", queued)
+		t.Fatalf("%d essential facts queued for strays", queued)
+	}
+	if got := len(r.a.samples); got != 1000 {
+		t.Fatalf("%d samples queued for strays, want their takes", got)
 	}
 	out := sink.String()
 	if strings.Contains(out, "level=WARN") || strings.Contains(out, "level=ERROR") {
@@ -2547,4 +2551,53 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses bool
 	if got := r.timestampForRecovery(preID); got.After(finished) {
 		t.Fatalf("resume point %s, past session 1's checkpoint %s before its late message", fmtTime(got), fmtTime(finished))
 	}
+}
+
+// ---- another client's replay
+
+// The snapshot_complete of a request another client asked for, routed to this feed too, is
+// no completion of the machine's; but the session took it, and its take ends the time of
+// the replayed message before it.
+func TestActor_MarkerOfAnotherClientsRequestEndsTheTimeOfTheReplayedMessageBeforeIt(t *testing.T) {
+	r := newActorRig(t)
+	blockRecoveryPosts(r)
+	r.startWith(types.AllMessageInterest, 1)
+	m := r.a.machine
+	producers := []int{liveID, preID, 3}
+	for _, p := range producers {
+		r.postAlive(p, true)
+	}
+	r.drainAll()
+	for _, tr := range m.tracks {
+		if a := tr.active; a != nil {
+			r.a.postAnswer(a.requestID, nil)
+			r.a.postEssential(factSnapshotComplete{session: sid(1), producer: tr.id, requestID: a.requestID, taken: r.stamp()})
+		}
+	}
+	r.drainAll()
+	alives := func() {
+		for _, p := range producers {
+			r.postAlive(p, true)
+		}
+		r.drainAll()
+	}
+	now := r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall(), taken: now})
+	r.clock.advance(time.Second)
+	now = r.stamp() // another client's replayed message
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall().Add(-time.Hour), taken: now, requestID: 99999})
+	r.clock.advance(100 * time.Millisecond)
+	if err := r.a.onSnapshotComplete(sid(1), liveID, 99999, r.stamp()); err != nil { // its marker
+		t.Fatal(err)
+	}
+	r.drainAll()
+	for range 19 {
+		r.clock.advance(time.Second)
+		alives()
+	}
+	now = r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-20500 * time.Millisecond), taken: now})
+	r.drainAll()
+	l := m.session(sid(1)).lane(preID)
+	expect(t, l.lateSet && l.genuine, true, "0.1 s of replay excuses no 20.5 s wait")
 }

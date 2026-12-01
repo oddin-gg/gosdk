@@ -69,8 +69,9 @@ func TestInvariant_RandomRuns(t *testing.T) {
 // delivery went by the life of the requests the session awaited, the next when one replayed
 // message could count without bound, the next when a delay gap could be asked for between
 // two ticks into a lane quiet since the first, the last two when a reset not made dropped
-// the late start its gap had taken in, and then gave it back as a gap to a lane late again.
-// Each must hold its rules now.
+// the late start its gap had taken in, and then gave it back as a gap to a lane late again,
+// the last when another client's marker did not end the replayed message's time. Each must
+// hold its rules now.
 func TestInvariant_RegressionRuns(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -86,6 +87,7 @@ func TestInvariant_RegressionRuns(t *testing.T) {
 		{"a waiting delay gap went out between two ticks into a lane that had just turned quiet", 6207, worldOptions{}},
 		{"a refused preflight of the net dropped the genuine late start its gap had taken in", 1464, worldOptions{eagerNet: true}},
 		{"a reset not made gave a lane late again its start back as a gap, which went out into the backlog", 60829, worldOptions{eagerNet: true}},
+		{"another client's marker was dropped, and one replayed message excused a lateness its second did not", 201692, worldOptions{eagerNet: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, c.opts) })
 	}
@@ -542,6 +544,19 @@ func (w *world) disruptions() {
 			w.note("event recovery %d of %d", id, p)
 		}
 	}
+	if w.connDownAt == 0 && w.rnd.Intn(200) == 0 {
+		// another client's replay, routed to one session's queue too, with its marker
+		s := w.sess[w.rnd.Intn(len(w.sess))]
+		w.events++
+		id := 900000 + w.events
+		p := []int{pre, live}[w.rnd.Intn(2)]
+		n := 1 + w.rnd.Intn(4)
+		for range n {
+			w.enqueue(s, qItem{kind: kindReplay, producer: p, gen: w.f.now().Add(-time.Hour), request: id})
+		}
+		w.enqueue(s, qItem{kind: kindMarker, producer: p, request: id})
+		w.note("s%d: another client's replay %d of %d, %d messages", s.n, id, p, n)
+	}
 	if w.connDownAt == 0 && w.rnd.Intn(300) == 0 {
 		// a client that asks for many events at once
 		p := []int{pre, live}[w.rnd.Intn(2)]
@@ -891,6 +906,12 @@ func (w *world) take(s *mSession, it qItem) {
 		pf.held = s.pump != nil
 		w.post(pf)
 	case kindMarker:
+		if it.request >= 900000 {
+			// another client's: the actor posts its take as a sample
+			pf.held = false
+			w.post(pf)
+			break
+		}
 		s.markers[it.request] = true
 		w.call(func() { w.f.m.snapshotComplete(sid(s.n), it.producer, it.request, stamp) })
 	default:
@@ -952,12 +973,13 @@ func (w *world) handleSample(pf postedFact) {
 	case kindReplay:
 		w.call(func() { m.processed(sid(s.n), pf.gen, it.producer, it.gen, it.gen, pf.taken, it.request) })
 	case kindMarker:
-		// a marker is no sample: it is handled as it is taken
+		// another client's: only its take
+		w.call(func() { foreignMarker(m, sid(s.n), pf.taken) })
 	}
 	if it.kind == kindLive || (it.kind == kindAlive && !pf.held) {
 		s.settledTake = max(s.settledTake, pf.taken.mono)
 	}
-	if it.kind == kindReplay || (it.kind == kindAlive && pf.held) || !current || !fresh {
+	if it.kind == kindReplay || it.kind == kindMarker || (it.kind == kindAlive && pf.held) || !current || !fresh {
 		w.markDue(s)
 		return
 	}
@@ -1138,6 +1160,7 @@ func (w *world) queuedFacts() []fact {
 		case kindReplay:
 			out = append(out, factProcessed{session: sid(pf.s.n), producer: pf.item.producer, generatedAt: pf.item.gen, taken: pf.taken, gen: pf.gen, requestID: pf.item.request})
 		case kindMarker:
+			out = append(out, factForeignMarker{session: sid(pf.s.n), taken: pf.taken})
 		}
 	}
 	return out

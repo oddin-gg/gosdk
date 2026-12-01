@@ -1,5 +1,7 @@
 package recovery
 
+import "github.com/google/uuid"
+
 // What the randomized invariant test reads of the machine's state.
 
 // laneGenuine reports whether the lane's late start was proved by a delivery that waited
@@ -25,3 +27,7 @@ func closeWithSamplesQueued(m *machine, facts []fact, closing []func()) {
 		fn()
 	}
 }
+
+// foreignMarker is what the actor does with a snapshot_complete of a request another
+// client asked for.
+func foreignMarker(m *machine, id uuid.UUID, taken Stamp) { m.foreignMarker(id, taken) }

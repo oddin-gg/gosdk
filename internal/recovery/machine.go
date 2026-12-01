@@ -1284,6 +1284,15 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 	m.log.Debugf("Snapshot complete of producer %d for request %d, which is not in flight", producerID, requestID)
 }
 
+// foreignMarker says a session took the snapshot_complete of a request another client
+// asked for: it completes nothing here, but it is a take, which may end the time of the
+// replayed message before it.
+func (m *machine) foreignMarker(id uuid.UUID, taken Stamp) {
+	if s := m.session(id); s != nil {
+		s.replayed.marker(taken.mono)
+	}
+}
+
 // ---- the REST workers
 
 // answered is a request's outcome: accepted when err is nil.

@@ -48,6 +48,13 @@ type factAlives struct {
 }
 
 // factSnapshotComplete is a snapshot_complete a session took.
+// factForeignMarker is a snapshot_complete a session took of a request this feed did not
+// ask for: no completion, only a take that may end a replayed message's time.
+type factForeignMarker struct {
+	session uuid.UUID
+	taken   Stamp
+}
+
 type factSnapshotComplete struct {
 	session   uuid.UUID
 	producer  int
@@ -161,6 +168,7 @@ type factTick struct{}
 
 func (factOpened) isFact()           {}
 func (factClosed) isFact()           {}
+func (factForeignMarker) isFact()    {}
 func (factStart) isFact()            {}
 func (factAlives) isFact()           {}
 func (factSnapshotComplete) isFact() {}

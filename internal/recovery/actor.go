@@ -436,6 +436,9 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 		return ErrManagerClosed
 	}
 	if !a.wasIssued(requestID) {
+		// not a completion of this feed's, but the session took it: its take may end the
+		// time of a replayed message before it (another client's replay), a sample like any
+		a.postSample(factForeignMarker{session: session, taken: taken})
 		n := a.counters.strayCompletions.Add(1)
 		a.logger.Debugf("A snapshot complete of request %d, which this feed did not ask for, is dropped, %d so far", requestID, n)
 		if a.strayTold.CompareAndSwap(false, true) {
@@ -765,6 +768,8 @@ func (a *recoveryActor) handle(f fact) {
 		a.takeAlives(f)
 	case factProcessed:
 		m.processed(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.requestID)
+	case factForeignMarker:
+		m.foreignMarker(f.session, f.taken)
 	case factSessionAlive:
 		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
 	case factSnapshotComplete:
