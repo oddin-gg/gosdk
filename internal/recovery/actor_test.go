@@ -2449,16 +2449,22 @@ func TestActor_SamplesOfOneSessionAreHandledInTheOrderItPostedThemUnderLoad(t *t
 // recovery that started later and that the session took after the sample, moved its
 // checkpoint past that.
 func TestActor_LateSampleQueuedAtTheCloseTakesTheResumePointBack(t *testing.T) {
-	lateSampleAtTheClose(t, false)
+	lateSampleAtTheClose(t, false, false)
 }
 
 // So does one the actor took off its queue just as the close was signalled: it is the
 // close's, as the samples still queued are.
 func TestActor_LateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(t *testing.T) {
-	lateSampleAtTheClose(t, true)
+	lateSampleAtTheClose(t, true, false)
 }
 
-func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes bool) {
+// So does one queued while the session's closure waits among the essential facts the close
+// handles: the closure takes the session's lane, and the samples are read before it.
+func TestActor_LateSampleQueuedBehindItsSessionsClosureAtTheCloseTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, true)
+}
+
+func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses bool) {
 	t.Helper()
 	r := newActorRig(t)
 	blockRecoveryPosts(r)
@@ -2533,6 +2539,9 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes bool) {
 		r.a.drainSamples()
 		r.a.beforeEssential = nil
 		expect(t, len(r.a.samples), 0, "the sample is off the queue")
+	}
+	if sessionCloses {
+		r.a.postEssential(factClosed{session: sid(1)})
 	}
 	r.closeBeforeRunning()
 	if got := r.timestampForRecovery(preID); got.After(finished) {

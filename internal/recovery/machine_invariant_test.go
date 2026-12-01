@@ -1101,7 +1101,13 @@ func (w *world) shutdown() {
 	w.note("shutdown with %d samples queued", len(w.samples))
 	m := w.f.m
 	m.beginClosing()
-	closeWithSamplesQueued(m, w.queuedFacts())
+	// as the actor closes: the samples it holds, and the sessions' closures among the last
+	// essential facts
+	closing := make([]func(), 0, len(w.sess))
+	for _, s := range w.sess {
+		closing = append(closing, func() { m.sessionClosed(sid(s.n)) })
+	}
+	closeWithSamplesQueued(m, w.queuedFacts(), closing)
 	w.samples = nil
 	m.close()
 	m.publishResumePoints()

@@ -868,6 +868,9 @@ func (a *recoveryActor) finish() {
 	a.closing.Store(true)
 
 	a.machine.beginClosing()
+	// the samples first: a session's closure among the essential facts below takes its
+	// lane, and with it the checkpoint a late sample of it would take the point back to
+	a.readSamplesAtClose()
 	if left := a.finishEssential(pending); len(left) > 0 {
 		a.counters.unhandledAtClose.Add(1)
 		backTo := make(map[int]time.Time)
@@ -923,14 +926,7 @@ func (a *recoveryActor) closeMachine() {
 	for len(a.commands) > 0 {
 		(<-a.commands).reply <- recoverEventReply{err: ErrManagerClosed}
 	}
-	for _, f := range a.takenAtClose {
-		a.guard(func() { a.machine.sampleAtClose(f) })
-	}
-	a.takenAtClose = nil
-	for len(a.samples) > 0 {
-		f := <-a.samples
-		a.guard(func() { a.machine.sampleAtClose(f) })
-	}
+	a.readSamplesAtClose()
 	a.essentialMu.Lock()
 	clear(a.openAlives)
 	a.essentialMu.Unlock()
@@ -942,6 +938,21 @@ func (a *recoveryActor) closeMachine() {
 	for _, cancel := range a.eventCancels {
 		cancel()
 	}
+}
+
+// readSamplesAtClose reads the samples the actor holds as it closes, the one it took off
+// the queue as the close was signalled and those still queued, for a late delivery that
+// takes a resume point back (machine.sampleAtClose), and publishes the points.
+func (a *recoveryActor) readSamplesAtClose() {
+	for _, f := range a.takenAtClose {
+		a.guard(func() { a.machine.sampleAtClose(f) })
+	}
+	a.takenAtClose = nil
+	for len(a.samples) > 0 {
+		f := <-a.samples
+		a.guard(func() { a.machine.sampleAtClose(f) })
+	}
+	a.guard(a.machine.publishResumePoints)
 }
 
 // guard runs fn, counting a panic as a failed fact instead of ending the actor.

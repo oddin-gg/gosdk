@@ -16,8 +16,12 @@ func sessionStateSize(s *session) int {
 }
 
 // closeWithSamplesQueued is what the actor does with the samples it holds as it closes.
-func closeWithSamplesQueued(m *machine, facts []fact) {
+// closing are the essential facts handled at the close, the sessions' closures.
+func closeWithSamplesQueued(m *machine, facts []fact, closing []func()) {
 	for _, f := range facts {
 		m.sampleAtClose(f)
+	}
+	for _, fn := range closing {
+		fn()
 	}
 }
