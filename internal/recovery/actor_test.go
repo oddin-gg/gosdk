@@ -1498,6 +1498,64 @@ func TestActor_ChannelLossLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapW
 	}
 }
 
+// The same with a reset of session 1's queue that replaced it, done as the close comes: left
+// unhandled, it takes the point back to where the reset's loss would open the lane's gap, as
+// handling it does. A reset that replaced nothing drops nothing, and takes nothing back.
+func TestActor_ReplacedResetLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapWouldStart(t *testing.T) {
+	run := func(finishWait time.Duration, replaced bool) (point, want time.Time) {
+		r := newActorRig(t)
+		blockRecoveryPosts(r)
+		r.startWith(types.AllMessageInterest, 1, 2)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		first := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.clock.advance(5 * time.Second)
+		taken := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.drainAll()
+		want = taken.Wall()
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		r.clock.advance(time.Second)
+		r.a.handle(factChannelLost{session: sid(2), gen: 1})
+		r.a.handle(factChannelReopened{session: sid(2), gen: 2})
+		r.a.drain()
+		second := r.a.machine.byID[liveID].active.requestID
+		r.clock.advance(time.Second)
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		// the net's reset of session 1 is with the transport (made as by the net)
+		const number = 7
+		r.a.machine.session(sid(1)).underway = number
+		r.a.finishWait = finishWait
+		r.a.postEssential(factResetDone{session: sid(1), number: number, replaced: replaced, ended: 1, gen: 2})
+		r.closeBeforeRunning()
+		return r.timestampForRecovery(liveID), want
+	}
+	for _, c := range []struct {
+		name       string
+		finishWait time.Duration
+	}{
+		{"handled", 2 * time.Second},
+		{"left unhandled", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if point, want := run(c.finishWait, true); point.After(want) {
+				t.Fatalf("the point = %v, want no later than %v", point, want)
+			}
+		})
+	}
+	t.Run("left unhandled, nothing replaced", func(t *testing.T) {
+		if point, want := run(0, false); !point.After(want) {
+			t.Fatalf("the point = %v, want past %v: a reset that replaced nothing takes nothing back", point, want)
+		}
+	})
+}
+
 // Session 1 takes its last message, a recovery of session 2's lost queue completes and moves
 // session 1's checkpoint past that take, and the actor then handles nothing for longer than
 // the maximum inactivity: the last alive it handled is stale, and a fresh one waits in its
