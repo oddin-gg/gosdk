@@ -337,3 +337,32 @@ func TestDiscardOrder_DropWhileTheSessionsResetIsUnderWayKeepsTheRecoverysStart(
 	}
 	expectTime(t, again.after, r.after, "where the replacement starts")
 }
+
+// A recovery times out without reaching the session; its replacement reaches the session and
+// completes. A message of the first recovery the session drops only after that, while the client
+// has the producer disabled, says nothing against what the session has: the replacement gave it
+// the same state, later. The session is left no gap, the producer stays up once it is enabled,
+// and nothing is asked again.
+func TestDiscardOrder_DropOfAnEndedRecoveryAfterItsReplacementReachedTheSessionCountsNothing(t *testing.T) {
+	f, r := liveRecoveryInFlight(t)
+	f.accept(r)
+	f.runWithAlives(f.m.settings.snapshotCompleteTimeout + 10*time.Second)
+	if f.inFlight(live) == r.requestID {
+		t.Fatal("the recovery did not time out")
+	}
+	if s := f.untilReasked(r, 2*time.Minute); s < 0 {
+		t.Fatal("no replacement was asked for")
+	}
+	second := f.lastSnapshot(live)
+	f.complete(second, 1)
+	expectDown(t, f, live, false, "the live producer once the replacement completed")
+	asked := len(f.snapshots(live))
+
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	expect(t, f.laneGap(1, live), false, "session 1's gap after the late drop of the ended recovery")
+	delete(f.cat.disabled, live)
+	f.runWithAlives(time.Minute)
+	expectDown(t, f, live, false, "the live producer once enabled again")
+	expect(t, len(f.snapshots(live)), asked, "recoveries of the live producer asked for")
+}

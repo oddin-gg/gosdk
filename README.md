@@ -385,7 +385,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   no later than the recovery did (and no later than any older start it still needed)
   and the recovery stops waiting for it, so however that recovery ends nothing has to
   remember the drop; a report handled after the recovery already ended without reaching
-  the subscription leaves the same gap. Its checkpoint does not move, the producer is
+  the subscription leaves the same gap, unless a later recovery of the producer has
+  reached the subscription since, which gave it the same state. Its checkpoint does not move, the producer is
   down for the gap once it is enabled, before anything is asked for again, and it is
   asked for again then (no failure, no backoff); it is up when that one completes. A subscription that already took the recovery's
   `snapshot_complete` has what it sent, and a duplicate dropped later changes nothing.

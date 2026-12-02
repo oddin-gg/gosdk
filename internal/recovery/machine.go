@@ -1105,7 +1105,9 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 // The report counts whatever the machine handled before it: a recovery that ended
 // meanwhile without reaching the session (its channel lost, its deadline, a refusal) is
 // still remembered, and the session gets the same gap from it as from one in flight. So
-// the outcome does not depend on whether the report or the end came first.
+// the outcome does not depend on whether the report or the end came first. Once a later
+// recovery of the producer has reached the session, a drop of one that ended before it
+// counts nothing: the session has the later state already.
 //
 // A session whose reset is under way is no exception: the reset gives its recoveries
 // up and asks again from the gap it opens at the session's checkpoint, which may be
@@ -1138,6 +1140,18 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 			delete(e.undelivered, id)
 			m.droppedAfterTheEnd(t, e, s)
 			return
+		}
+	}
+}
+
+// reachedBy says the recovery reached the session: it has what the recovery sent, as of a
+// time later than every recovery of the producer that ended before it was asked for. A
+// message of one of those the session drops later says nothing against that, so the
+// session is no longer among those they did not reach.
+func (m *machine) reachedBy(t *track, a *active, id uuid.UUID) {
+	for _, e := range t.ended {
+		if e.seq < a.seq {
+			delete(e.undelivered, id)
 		}
 	}
 }
@@ -1298,6 +1312,7 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 	if a := t.active; a != nil && a.requestID == requestID {
 		if a.awaited[id] {
 			a.seen[id] = true
+			m.reachedBy(t, a, id)
 			if s != nil && s.pending != nil && s.pending.asked[producerID] == a {
 				// the session has what the recovery sent: a reset now would drop it; no
 				// failure of the net's, so it is reported only for a producer disabled meanwhile
@@ -3570,7 +3585,8 @@ func allSeen(awaited, seen map[uuid.UUID]bool) bool {
 // ended is a recovery that ended without reaching every session: its id, and its
 // sequence number. For a recovery of the producer's, also what a session that drops it
 // asks for again, and the sessions it still awaited when it ended that had not seen its
-// snapshot_complete: a report that one of them dropped it still counts.
+// snapshot_complete: a report that one of them dropped it still counts, until a later
+// recovery of the producer reaches that session.
 type ended struct {
 	requestID   int
 	seq         uint64
