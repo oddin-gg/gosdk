@@ -866,3 +866,25 @@ func TestPartialEchoBoundary(t *testing.T) {
 		t.Errorf("text = %q", other.Error())
 	}
 }
+
+// A token short enough to appear in the fixed text of a broker error (its prefix, its
+// code) is kept out of that text too: the *BrokerError a caller reaches with errors.As
+// says nothing of the token, as the error around it does not, and keeps the code.
+func TestBrokerErrorTextHoldsNoShortToken(t *testing.T) {
+	for _, tok := range []string{"g", "gosdk", "D", "e", "403", "gosdk: broker error (code 403)"} {
+		for name, reason := range map[string]string{"clean reason": "refused", "reason with the token": "user " + tok} {
+			t.Run(tok+"/"+name, func(t *testing.T) {
+				err := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: reason, Server: true}, tok)
+				var be *sdkerr.BrokerError
+				if !errors.As(err, &be) || be.Code != amqp.AccessRefused || !be.Server {
+					t.Fatalf("the reply is not reachable as *BrokerError: %v", err)
+				}
+				for _, e := range walkErrors(err) {
+					if text := e.Error(); text == "" || strings.Contains(text, tok) {
+						t.Errorf("%T text %q: empty, or holds the token %q", e, text, tok)
+					}
+				}
+			})
+		}
+	}
+}

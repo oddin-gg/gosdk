@@ -87,15 +87,23 @@ func newSafeError(err error, token string) error {
 	var ae *amqp.Error
 	if errors.As(err, &ae) && ae != amqp.ErrClosed {
 		be := &sdkerr.BrokerError{Code: ae.Code, Server: ae.Server, Recover: ae.Recover}
-		var shown string
-		if reason, ok := safeReason(ae.Reason, token); ok {
+		reason, reasonOK := safeReason(ae.Reason, token)
+		if reasonOK {
 			be.Reason = reason
-			shown = be.Error()
-		} else {
+		}
+		if !cleanText(be.Error(), token) {
+			// a token short enough to appear in the fixed prefix or the code: the
+			// text is checked against it as the reason is
+			sdkerr.WithText(be, neutralText(token,
+				fmt.Sprintf("broker error (code %d)", ae.Code),
+				"broker error"))
+		}
+		shown := be.Error()
+		if !reasonOK {
 			shown = neutralText(token,
 				fmt.Sprintf("gosdk: broker error (code %d): reason withheld", ae.Code),
 				fmt.Sprintf("gosdk: broker error (code %d): reason not shown", ae.Code),
-				fmt.Sprintf("gosdk: broker error (code %d)", ae.Code))
+				be.Error())
 		}
 		msg = strings.ReplaceAll(msg, ae.Error(), shown)
 		chain = append(chain, be)
