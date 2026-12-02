@@ -210,7 +210,7 @@ func TestDiscard_ClientRecoveryStartIsTakenIntoTheSessionsGapWhenTheRecoveryWasD
 		f := upWith(t, all)
 		f.runWithAlives(30 * time.Second)
 		start := f.now().Add(-time.Hour)
-		f.m.rewind(live, start)
+		f.m.rewind(live, start, f.stamp())
 		if f.m.byID[live].rewind == nil {
 			t.Fatal("no recovery start of the client is pending")
 		}
@@ -386,7 +386,7 @@ func TestDiscard_ClosedSessionThatDroppedLeavesNoRewindPending(t *testing.T) {
 	f.startFeed()
 	f.bothUp(1, 2)
 	f.runWithAlives(30 * time.Second)
-	f.m.rewind(live, f.now().Add(-time.Hour))
+	f.m.rewind(live, f.now().Add(-time.Hour), f.stamp())
 	if f.m.byID[live].rewind == nil {
 		t.Fatal("no recovery start of the client is pending")
 	}

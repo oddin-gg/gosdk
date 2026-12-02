@@ -614,7 +614,11 @@ func fmtResume(point time.Time) string {
 //
 // Before the start the client's value is the seed, which the actor reads as the feed
 // opens.
-func (m *machine) rewind(producerID int, to time.Time) {
+//
+// at is the reading of the clock the client's goroutine took as it set the value, before
+// the machine reads anything for it: the producer's now then is where reseed caps the
+// value, not the now at which the machine moves the lanes (reseed).
+func (m *machine) rewind(producerID int, to time.Time, at Stamp) {
 	if !m.started {
 		return
 	}
@@ -626,7 +630,7 @@ func (m *machine) rewind(producerID int, to time.Time) {
 	// read: a disable since the last reading starts no later than where the lanes are now
 	m.seeEnabling(t)
 	if !t.everRecovered {
-		m.reseed(t, to)
+		m.reseed(t, to, at)
 		return
 	}
 	current := m.currentPoint(t)
@@ -645,14 +649,23 @@ func (m *machine) rewind(producerID int, to time.Time) {
 
 // reseed replaces the seed of a producer that has not completed a first recovery: what
 // its lanes got from the old one (the gap, and the checkpoint that no message moved)
-// becomes the new one, capped at the producer's now as every lane takes it (seed). A
-// value the client set already does nothing.
-func (m *machine) reseed(t *track, to time.Time) {
+// becomes the new one, capped at the producer's now as the client set it, at (pointNow),
+// not as the machine handles it. A value the client set already does nothing.
+//
+// The cap is that early because the session may drop what the producer sends from the
+// reading of its enabled state that rewind took on: a client may disable the producer
+// right after it, before the lanes move. What the producer sent after at the client
+// cannot have had, whatever value it set, a value up to a minute ahead of its clock
+// included: the lanes start no later than that, and so do their disabled starts, and the
+// enable asks for it. What it sent before at and the value covers, the client set the
+// value past: a session that drops it then misses nothing the client asked for, as for a
+// disable read after the lanes moved.
+func (m *machine) reseed(t *track, to time.Time, at Stamp) {
 	if m.clientStart(t).Equal(to) {
 		return
 	}
 	t.seeded = &to
-	seed := m.seed(t)
+	seed := earlierOf(to, t.pointNow(at))
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil || l.gap == nil {

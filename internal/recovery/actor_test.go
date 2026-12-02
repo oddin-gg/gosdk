@@ -1658,7 +1658,7 @@ func TestActor_StartTheClientSetAndLeftUnhandledAtTheCloseTakesThePointBackToIt(
 		r.drainAll()
 		to = r.stamp().Wall().Add(-10 * time.Minute)
 		r.a.finishWait = finishWait
-		r.a.postEssential(factRewind{producer: liveID, to: to})
+		r.a.postEssential(factRewind{producer: liveID, to: to, at: r.stamp()})
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), to
 	}
@@ -2097,8 +2097,8 @@ func TestActor_StartSetBeforeTheFeedStartsIsTheSeedAndTheLastOfThemWins(t *testi
 	r := newActorRig(t)
 	first := r.clock.Now().Wall().Add(-20 * time.Minute)
 	last := r.clock.Now().Wall().Add(-10 * time.Minute)
-	r.a.postEssential(factRewind{producer: liveID, to: first})
-	r.a.postEssential(factRewind{producer: liveID, to: last})
+	r.a.postEssential(factRewind{producer: liveID, to: first, at: r.stamp()})
+	r.a.postEssential(factRewind{producer: liveID, to: last, at: r.stamp()})
 	r.a.postEssential(factRewind{producer: liveID, to: time.Time{}}) // the zero time does nothing
 	r.a.postEssential(factStart{})
 	r.a.postEssential(factOpened{session: sid(1), interest: types.AllMessageInterest, at: r.stamp()})
@@ -2117,7 +2117,7 @@ func TestActor_StartSetAfterTheFeedStartsIsHandledByTheMachine(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	to := r.clock.Now().Wall().Add(-10 * time.Minute)
-	r.a.postEssential(factRewind{producer: liveID, to: to})
+	r.a.postEssential(factRewind{producer: liveID, to: to, at: r.stamp()})
 	r.a.drain()
 	r.postAlive(liveID, true)
 	r.a.drain()
@@ -2132,7 +2132,7 @@ func TestActor_StartSetAfterTheFeedStartsIsHandledByTheMachine(t *testing.T) {
 func TestStartRelay_HoldsStartsUntilTheActorIsAttachedAndKeepsTheirOrder(t *testing.T) {
 	r := newActorRig(t)
 	h := r.record()
-	relay := &startRelay{}
+	relay := &startRelay{clock: r.clock}
 	first := r.clock.Now().Wall().Add(-20 * time.Minute)
 	second := r.clock.Now().Wall().Add(-10 * time.Minute)
 	relay.tell(liveID, first)
@@ -2142,6 +2142,8 @@ func TestStartRelay_HoldsStartsUntilTheActorIsAttachedAndKeepsTheirOrder(t *test
 		t.Fatal("the relay posted before the actor was attached")
 	}
 	relay.attach(r.a)
+	r.clock.advance(time.Second)
+	told := r.stamp()
 	relay.tell(liveID, second)
 	r.a.drain()
 	posted := h.all()
@@ -2151,6 +2153,9 @@ func TestStartRelay_HoldsStartsUntilTheActorIsAttachedAndKeepsTheirOrder(t *test
 	}
 	if len(got) != 3 || got[0].to != first || got[1].producer != preID || got[2].to != second || got[2].producer != liveID {
 		t.Fatalf("starts posted = %+v, want the two held in order and then the one told after", got)
+	}
+	if got[2].at != told {
+		t.Fatalf("the start told after was read at %v, want the clock as it was told, %v", got[2].at, told)
 	}
 }
 
@@ -2215,9 +2220,9 @@ func TestActor_EarliestOfTheStartsAndAlivesLeftUnhandledTakesThePointBack(t *tes
 	}
 	// several starts: the earliest, not the first or the last
 	point, base := run(func(r *actorRig, base time.Time) {
-		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-20 * time.Minute)})
-		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-30 * time.Minute)})
-		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-10 * time.Minute)})
+		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-20 * time.Minute), at: r.stamp()})
+		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-30 * time.Minute), at: r.stamp()})
+		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-10 * time.Minute), at: r.stamp()})
 	})
 	if want := base.Add(-30 * time.Minute); !point.Equal(want) {
 		t.Fatalf("several starts left: the point = %v, want the earliest, %v", point, want)

@@ -112,10 +112,13 @@ type factAnswered struct {
 }
 
 // factRewind is the client setting the producer's recovery start after the feed
-// opened; the zero time does nothing. Before the feed starts it is the seed.
+// opened; the zero time does nothing. Before the feed starts it is the seed. at is the
+// reading of the clock the setter's goroutine took as it told the start, before the
+// actor read anything for it.
 type factRewind struct {
 	producer int
 	to       time.Time
+	at       Stamp
 }
 
 // ---- commands

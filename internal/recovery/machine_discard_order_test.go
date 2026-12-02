@@ -109,7 +109,7 @@ func TestDiscardOrder_StartSetAfterTheDropKeepsTheOutageOfAProducerNotRecoveredY
 				f.refuse(r)
 			}
 			expect(t, tr.everRecovered, false, "the live producer recovered")
-			f.m.rewind(live, outage.Add(10*time.Second))
+			f.m.rewind(live, outage.Add(10*time.Second), f.stamp())
 			delete(f.cat.disabled, live)
 			if got := f.m.oldestGap(tr); got.After(outage) {
 				t.Fatalf("the next recovery starts at %s, after the outage began at %s", fmtTime(got), fmtTime(outage))

@@ -73,16 +73,20 @@ type lifecycleSession struct {
 // when the actor is attached.
 type startRelay struct {
 	mu      sync.Mutex
+	clock   Clock
 	actor   *recoveryActor
 	pending []factRewind
 }
 
-// tell is the producer manager's hook.
+// tell is the producer manager's hook. It reads the clock as the client sets the start:
+// what the producer sends after that reading the client cannot have had, whatever start
+// it set (rewind).
 func (r *startRelay) tell(id int, at time.Time) {
+	now := r.clock.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// wall time only, as every time the machine compares (stampOf)
-	f := factRewind{producer: id, to: at.Round(0)}
+	f := factRewind{producer: id, to: at.Round(0), at: now}
 	if r.actor == nil {
 		r.pending = append(r.pending, f)
 		return
@@ -270,7 +274,7 @@ func (m *Manager) Open(ctx context.Context) (<-chan types.RecoveryMessage, error
 	// A start the client sets from here on reaches the actor: it is told before the
 	// seeds are read, held until the actor exists, and handled before the feed starts,
 	// where the last of them is the seed.
-	relay := &startRelay{}
+	relay := &startRelay{clock: m.clock()}
 	release := m.producerManager.SetRecoveryFromHook(relay.tell)
 	actor := newRecoveryActor(mgrCtx, m.cfg, m.apiClient, m.producerManager, m, m.logger, m.clk, producers, m.initialSnapshotTime)
 	if m.afterSeedsRead != nil {

@@ -1366,7 +1366,7 @@ func TestMachineTime_LateTrackLearnedByAMessageIsNotInactiveAtOnce(t *testing.T)
 	f.alive(pre)
 	f.alive(live)
 	f.cat.list = append(f.cat.list, fakeProducer{id: 9, name: "late", window: statefulWindow})
-	f.m.rewind(9, f.now()) // a first fact that is not an alive
+	f.m.rewind(9, f.now(), f.stamp()) // a first fact that is not an alive
 	f.m.tick()
 	if f.m.byID[9] == nil || f.m.byID[9].inactive {
 		t.Fatal("producer 9 was learned a moment ago and is already inactive")
