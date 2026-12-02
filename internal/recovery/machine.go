@@ -2822,8 +2822,8 @@ func (m *machine) producerDisabled(t *track) {
 // out without the gap it has to cover, by every bring-up (markUp), so that the producer is not
 // told up with a disabled period not recovered, by an alive of the alive channel, before it
 // tells the status of the gaps, so that the producer is told down once for them, by the safety
-// net's last acceptance, so that the gap of a disabled period vetoes the reset as any open gap
-// does, by a session's open, whose
+// net's trigger and its last acceptance, so that the gap of a disabled period holds the net back
+// and vetoes the reset as any open gap does, by a session's open, whose
 // new lanes it judges against the reading taken as the session registered (missedToggle), and
 // by the tick, at least once a second. So the lanes' starts at a change are where they were when
 // the client made it, or earlier: whatever moved them since the last reading was taken before
@@ -2978,8 +2978,18 @@ func (m *machine) enabledAgain(t *track) {
 // that has moved on, and repeat nothing of it. So the net waits, with no request,
 // gap, lagging or backoff, and tries again at a later stale sample. Not once the
 // feed is closing: a reset then drops what the shutdown is about to settle.
+//
+// It decides on one reading of each producer the session receives, which reconciles its enable
+// epoch first (seeEnabling): a disable and an enable since the last reading give the lane the gap
+// of the disabled period, which holds the net back as any open gap does, rather than being opened
+// by the net's own request after the selection and vetoing the reset at its last acceptance.
 func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Duration) {
-	if !m.catalog.enabled(t.id) {
+	enabledAt := make(map[int]bool, len(s.lanes))
+	for _, l := range s.lanes {
+		enabledAt[l.producer] = m.seeEnabling(m.byID[l.producer])
+	}
+	enabled := func(id int) bool { return enabledAt[id] }
+	if !enabled(t.id) {
 		// a client callback disabled it on this very sample: nothing of it counts
 		return
 	}
@@ -2998,7 +3008,7 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 	}
 	var asked []*track
 	for _, l := range s.lanes {
-		if other := m.byID[l.producer]; m.catalog.enabled(other.id) {
+		if other := m.byID[l.producer]; enabled(other.id) {
 			if !m.canRequest(other, mono) || !m.offsetFresh(other, mono) || m.hasGaps(other) {
 				return
 			}
@@ -3008,12 +3018,12 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 	if len(asked) == 0 {
 		return
 	}
-	if _, ahead := m.checkpointAhead(s, m.catalog.enabled); ahead {
+	if _, ahead := m.checkpointAhead(s, enabled); ahead {
 		// the producer's clock stepped back: a recovery capped at its now would skip
 		// what the reset drops between; the net waits for the clock to catch up
 		return
 	}
-	if id, outside := m.producerOutsideWindow(s, m.catalog.enabled); outside {
+	if id, outside := m.producerOutsideWindow(s, enabled); outside {
 		if !s.lagging {
 			s.lagging = true
 			m.counters.lagging++
