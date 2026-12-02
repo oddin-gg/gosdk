@@ -468,7 +468,8 @@ func (m *machine) quietAtClose(s *session, mono time.Duration) {
 		if t == nil || !m.catalog.enabled(t.id) || !m.quiet(t, l, mono) {
 			continue
 		}
-		genuine := mono-l.lastAt-s.replayed.until(l.lastAt, mono) > m.settings.maxInactivity
+		since := l.silentSince(t)
+		genuine := mono-since-s.replayed.until(since, mono) > m.settings.maxInactivity
 		m.lateFound(t, s, l, l.checkpointAt(l.lastAt), mono, genuine)
 	}
 }
@@ -495,7 +496,7 @@ func (m *machine) quietStartsWithAlive(producerID int, received time.Duration, e
 		return
 	}
 	for _, s := range m.sessions {
-		if l := s.lane(producerID); l != nil && m.bound(s) && l.taken && mono-l.lastAt > limit {
+		if l := s.lane(producerID); l != nil && m.bound(s) && l.taken && mono-l.silentSince(t) > limit {
 			earliest(producerID, l.checkpointAt(l.lastAt))
 		}
 	}

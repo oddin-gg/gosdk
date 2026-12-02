@@ -868,3 +868,51 @@ func TestDisabledPeriod_ACompletionWhoseReadingFailsIsUpAtTheNextGoodReading(t *
 	expectDown(t, f, live, false, "the live producer at the tick after a good reading")
 	expectCalls(t, f, live, 2, "after the good reading")
 }
+
+// After a disable longer than the maximum inactivity, the first alive since the enable asks for
+// the disabled period, and a tick runs before the session handles an alive of its own: the
+// session is not silent for the alives it dropped while the producer was disabled, so the tick
+// finds it on time, and its first sample opens no gap of a processing delay beside the one of
+// the disabled period. That recovery brings the producer up.
+func TestDisabledPeriod_ATickBeforeTheSessionsFirstAliveAfterALongDisableFindsItOnTime(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(2*time.Minute, pre)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.alive(live)
+	expectCalls(t, f, live, 2, "at the first alive since the enable")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts")
+	f.advance(time.Second)
+	if l := f.m.session(sid(1)).lane(live); l.lateSet || l.late {
+		t.Fatalf("the session is late (start set %v, late %v) before it took anything since the enable", l.lateSet, l.late)
+	}
+	f.sessionAlive(1, live)
+	f.advance(time.Second)
+	f.complete(f.lastSnapshot(live), 1)
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 2, "a minute later: the recovery of the disabled period covered the session")
+	expectDown(t, f, live, false, "the live producer")
+}
+
+// A session late at the disable keeps its late start through a long disable: measured from the
+// enable, its silence no longer says it is late, but where it was late from stays and is asked for.
+func TestDisabledPeriod_ALateStartSetBeforeALongDisableIsKept(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.clock.advance(28 * time.Second)
+	f.alive(live)
+	f.live(1, live, 25*time.Second)
+	if l := f.m.session(sid(1)).lane(live); !l.lateSet || !l.lateFrom.Equal(cp) {
+		t.Fatal("the lane is not late from the checkpoint before the late message")
+	}
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(2*time.Minute, pre)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.alive(live)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "at the first alive since the enable")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts: where the session was late from")
+}
