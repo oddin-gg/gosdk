@@ -353,6 +353,33 @@ func TestMachine_LaterAliveBeforeTheFirstRecoveryTakesTheStartBackToTheFirstAliv
 	expectTime(t, got, first.Add(-30*time.Second), "the resume point a minute on")
 }
 
+// A client's start ahead, and the first recovery asked for at the producer's first alive,
+// which shows the producer five seconds behind: an alive ten seconds later that shows it a
+// minute behind takes nothing back while the recovery is in flight, so the session's
+// checkpoint and the gap stay where the request started.
+func TestMachine_LaterAliveWithTheFirstRecoveryInFlightTakesNothingBack(t *testing.T) {
+	f := newFeed(t)
+	f.cat.from[pre] = f.now().Add(59 * time.Second)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(time.Second)
+	first := f.now()
+	f.aliveOffBy(pre, -5*time.Second, true)
+	expect(t, len(f.snapshots(pre)), 1, "the first recovery")
+	asked := first.Add(-5 * time.Second)
+	expectTime(t, f.lastSnapshot(pre).after, asked, "the first recovery")
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, -time.Minute, true)
+	expect(t, len(f.snapshots(pre)), 1, "recoveries")
+	cp, _ := f.checkpoint(1, pre)
+	expectTime(t, cp, asked, "the session's checkpoint")
+	g := f.m.session(sid(1)).lane(pre).gap
+	if g == nil {
+		t.Fatal("the session's gap is not open")
+	}
+	expectTime(t, g.from, asked, "the session's gap start")
+}
+
 // A session opened before the producer's first alive, no start set, an initial snapshot
 // interval: its start counts the interval back from the SDK's clock, the producer's being
 // unknown, and the first alive, showing the producer an hour behind, counts it back from the

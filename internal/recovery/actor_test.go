@@ -497,6 +497,70 @@ func TestActor_FirstAlivesJoinedInASlotTakeTheStartBackToTheFirstAsTheLowestPlac
 	expectTime(t, r.a.machine.session(sid(1)).lane(liveID).checkpoint, want, "the session's checkpoint")
 }
 
+// A client's start ahead, the session's queue not bound, so nothing is asked for: the first
+// two alives of a producer half a minute behind, half a minute apart, joined in one slot,
+// then an alive in a fact of its own showing the producer a minute behind. The slot's first
+// alive is the first the producer's clock is known at, so the later alive takes the
+// session's start back to the producer's clock at its receipt, a minute behind it.
+func TestActor_LaterAliveTakesTheStartBackToTheFirstAliveOfASlot(t *testing.T) {
+	r := newActorRigAs(t, func(pm *producer.Manager, clock *fakeClock) {
+		if err := pm.SetProducerRecoveryFromTimestamp(t.Context(), liveID, clock.Now().Wall().Add(59*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	r.startWith(types.AllMessageInterest, 1)
+	r.a.handle(factChannelLost{session: sid(1), gen: 1})
+	r.a.drain()
+	first := r.stamp()
+	r.a.onAlive(liveID, first.Wall().Add(-30*time.Second), first, true, 0)
+	r.clock.advance(30 * time.Second)
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-30*time.Second), now, true, 0)
+	r.a.drain()
+	r.clock.advance(10 * time.Second)
+	now = r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-time.Minute), now, true, 0)
+	r.a.drain()
+	if r.a.machine.byID[liveID].active != nil {
+		t.Fatal("a recovery was asked for while the session's queue is not bound")
+	}
+	expectTime(t, r.a.machine.session(sid(1)).lane(liveID).checkpoint, first.Wall().Add(-time.Minute), "the session's checkpoint")
+}
+
+// An initial snapshot interval, a producer up, and a slot of two alives: the clocks of the
+// slot take nothing back once the machine has handled an alive of the producer, so the
+// session's checkpoint and the resume point stay where the processed message put them, not
+// the interval back.
+func TestActor_SlotOfAlivesOfAProducerUpTakesNothingBack(t *testing.T) {
+	r := newActorRig(t)
+	r.a.machine.settings.initialSnapshot = 30 * time.Minute
+	r.startWith(types.AllMessageInterest, 1)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	id := r.a.machine.byID[liveID].active.requestID
+	r.a.postAnswer(id, nil)
+	r.clock.advance(time.Second)
+	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: id, taken: r.stamp()})
+	r.a.drain()
+	if r.a.machine.byID[liveID].down {
+		t.Fatal("the producer is not up after its first recovery")
+	}
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	taken := r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+	r.drainAll()
+	cp := r.a.machine.session(sid(1)).lane(liveID).checkpoint
+	expectTime(t, cp, taken.Wall(), "the session's checkpoint before the slot")
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	expectTime(t, r.a.machine.session(sid(1)).lane(liveID).checkpoint, cp, "the session's checkpoint after the slot")
+	expectTime(t, r.timestampForRecovery(liveID), cp, "the resume point after the slot")
+}
+
 // An alive is never dropped for want of room: the sample queue full changes
 // nothing for it.
 func TestActor_AliveIsNeverDroppedForWantOfRoom(t *testing.T) {
