@@ -1649,7 +1649,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 	}
 	m.log.Infof("Recovery %d of producer %d %s", requestID, t.id, fromWhere(after))
 	if after.After(gapStart) {
-		m.clamped(t, requestID, gapStart, after)
+		m.clamped(t, requestID, gapStart, judged, after)
 	}
 	m.out.request(snapshotRequest{
 		producerID: t.id,
@@ -1742,15 +1742,26 @@ func fromWhere(after time.Time) string {
 	return "from " + after.UTC().Format(time.RFC3339Nano)
 }
 
-// clamped logs a recovery asked for from after, after the producer's stateful
-// recovery window, not from gapStart, where its oldest gap began: what the
-// producer sent between them is not recovered. A warning the first time for that
-// gap; the re-issues of the same request, with the window moving on, are debug.
-func (m *machine) clamped(t *track, requestID int, gapStart, after time.Time) {
-	msg := fmt.Sprintf("Recovery %d of producer %d: the gap began at %s, before the producer's stateful recovery window of %d minutes;"+
-		" asking from %s, so %s of what the producer sent cannot be recovered",
-		requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(),
-		after.UTC().Format(time.RFC3339Nano), after.Sub(gapStart))
+// clamped logs a recovery asked for from after, the producer's stateful recovery
+// window's start plus windowEdgeMargin, not from gapStart, where its oldest gap began:
+// what the producer sent between them is not recovered. judged is the gap's start
+// clamped to the window's start alone (after): later than gapStart when the gap began
+// before the window, where the API keeps nothing; otherwise the gap began inside the
+// window, and only the margin moved the start. A warning the first time for that gap;
+// the re-issues of the same request, with the window moving on, are debug.
+func (m *machine) clamped(t *track, requestID int, gapStart, judged, after time.Time) {
+	var msg string
+	if judged.After(gapStart) {
+		msg = fmt.Sprintf("Recovery %d of producer %d: the gap began at %s, before the producer's stateful recovery window of %d minutes;"+
+			" asking from %s, the window's start plus a margin, so %s of what the producer sent is not recovered, %s of it from before the window",
+			requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(),
+			after.UTC().Format(time.RFC3339Nano), after.Sub(gapStart), judged.Sub(gapStart))
+	} else {
+		msg = fmt.Sprintf("Recovery %d of producer %d: the gap began at %s, inside the producer's stateful recovery window of %d minutes by less than %s;"+
+			" asking from %s, the window's start plus that margin, so %s of what the producer sent is not recovered",
+			requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(), windowEdgeMargin,
+			after.UTC().Format(time.RFC3339Nano), after.Sub(gapStart))
+	}
 	if !t.clampWarnedFrom.Equal(gapStart) {
 		t.clampWarnedFrom = gapStart
 		m.log.Warnf("%s", msg)

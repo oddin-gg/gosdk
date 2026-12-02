@@ -99,12 +99,31 @@ func TestMachine_ClampToTheStatefulRecoveryWindowIsAWarningWithWhatIsDropped(t *
 	expectLine(t, f.logs.take(), clampLine("WARN", r, from))
 }
 
-// clampLine is what a recovery clamped to the stateful window of 4320 minutes
-// logs, at the level.
+// clampLine is what a recovery of a gap older than the stateful window of 4320 minutes,
+// clamped to the window's start plus windowEdgeMargin, logs, at the level.
 func clampLine(level string, r snapshotRequest, gapStart time.Time) string {
 	return level + " Recovery " + strconv.Itoa(r.requestID) + " of producer 1: the gap began at " + fmtTime(gapStart) +
 		", before the producer's stateful recovery window of 4320 minutes; asking from " + fmtTime(r.after) +
-		", so " + r.after.Sub(gapStart).String() + " of what the producer sent cannot be recovered"
+		", the window's start plus a margin, so " + r.after.Sub(gapStart).String() + " of what the producer sent is not recovered, " +
+		r.after.Add(-windowEdgeMargin).Sub(gapStart).String() + " of it from before the window"
+}
+
+// A start inside the window by less than windowEdgeMargin, 30 seconds, with alives on time,
+// is asked for from the window's start plus the margin: the warning says so, and does not
+// claim that the start lies before the window, past what the API keeps.
+func TestMachine_StartInsideTheEdgeMarginIsAWarningThatItIsInsideTheWindow(t *testing.T) {
+	f := newFeed(t)
+	from := f.now().Add(-3*24*time.Hour + 30*time.Second)
+	f.cat.from[pre] = from
+	f.open(1, all)
+	f.startFeed()
+	f.logs.take()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	expectTime(t, r.after, f.now().Add(-3*24*time.Hour+windowEdgeMargin), "the start")
+	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(r.requestID)+" of producer 1: the gap began at "+fmtTime(from)+
+		", inside the producer's stateful recovery window of 4320 minutes by less than 1m0s; asking from "+fmtTime(r.after)+
+		", the window's start plus that margin, so 30s of what the producer sent is not recovered")
 }
 
 // RecoveryMachineTest: aRecoveryInsideTheStatefulRecoveryWindowIsNoWarning

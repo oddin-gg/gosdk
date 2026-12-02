@@ -1115,7 +1115,8 @@ checks less cautious; and both window checks (`producerOutsideWindow`,
 recovery after a reset starts there. A client's rewind earlier than the session's
 checkpoint at the request is named over the session's own late start, before or after
 the start as it went out (`active.after`), so the late start's exemption at the last
-acceptance never covers a rewind the recovery replays. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+acceptance never covers a rewind the recovery replays. A start the margin alone moved,
+inside the window, is warned as such, not as one before the window. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
 recovery of the producer is asked for, an alive that places the producer's clock at the
