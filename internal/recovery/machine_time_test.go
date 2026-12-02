@@ -454,8 +454,8 @@ func TestMachineTime_ProducerBroughtUpWithNothingMissingHasItsCapReArmed(t *test
 	f.startFeed()
 	f.bothUp(1)
 	f.open(2, prematch)
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	f.alive(pre)
 	for range 4 {
 		f.refuse(f.lastSnapshot(pre))
@@ -545,7 +545,7 @@ func TestMachineTime_AliveSentBeforeTheRequestPutsOffTheDeadlineForItsSnapshotCo
 	requestedAt := f.now()
 	// a slow session takes nothing but alives from before the request
 	f.minutes(6, func() {
-		f.m.sessionAlive(sid(1), pre, requestedAt.Add(-time.Second), requestedAt.Add(-time.Second), f.stamp(), true, false)
+		f.m.sessionAlive(sid(1), f.gen(1), pre, requestedAt.Add(-time.Second), requestedAt.Add(-time.Second), f.stamp(), true, false)
 	})
 	expect(t, f.m.counters.timedOut, 0, "six minutes in, still coming")
 	f.runWithAlives(5 * time.Minute)
@@ -562,8 +562,8 @@ func TestMachineTime_SessionAliveWithoutAPositiveStampDoesNotPutOffTheDeadline(t
 	f.alive(pre)
 	f.accept(f.lastSnapshot(pre))
 	f.minutes(4, func() {
-		f.m.sessionAlive(sid(1), pre, time.UnixMilli(0), time.UnixMilli(0), f.stamp(), true, false)
-		f.m.sessionAlive(sid(1), pre, time.UnixMilli(-3_600_000), time.UnixMilli(-3_600_000), f.stamp(), true, false)
+		f.m.sessionAlive(sid(1), f.gen(1), pre, time.UnixMilli(0), time.UnixMilli(0), f.stamp(), true, false)
+		f.m.sessionAlive(sid(1), f.gen(1), pre, time.UnixMilli(-3_600_000), time.UnixMilli(-3_600_000), f.stamp(), true, false)
 	})
 	expect(t, f.m.counters.timedOut, 0, "four minutes in")
 	f.runWithAlives(defaultSettings().snapshotCompleteTimeout - 4*time.Minute + time.Second)
@@ -710,7 +710,7 @@ func TestMachineTime_SnapshotMessageStampedNoPositiveTimeStillPutsOffTheDeadline
 		if n%2 == 0 {
 			stamp = time.UnixMilli(0)
 		}
-		f.m.processed(sid(1), pre, stamp, stamp, f.stamp(), r.requestID)
+		f.m.processed(sid(1), f.gen(1), pre, stamp, stamp, f.stamp(), r.requestID)
 	})
 	expect(t, f.m.counters.timedOut, 0, "six minutes in, still coming")
 	f.runWithAlives(5 * time.Minute)
@@ -734,7 +734,7 @@ func TestMachineTime_LiveMessageStampedNoPositiveTimeDoesNotPutOffTheDeadline(t 
 		if n%2 == 0 {
 			stamp = time.UnixMilli(0)
 		}
-		f.m.processed(sid(1), pre, stamp, stamp, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, stamp, stamp, f.stamp(), 0)
 	})
 	expect(t, f.m.counters.timedOut, 0, "five minutes in, still within it")
 	f.runWithAlives(time.Second)
@@ -768,11 +768,13 @@ func TestMachineTime_OnlyASessionStillAwaitingTheSnapshotCompletePutsOffTheDeadl
 // ---- the session that processes late, per session (Q12)
 
 // RecoveryMachineTest: aSessionThatProcessesLateTakesTheProducerDownWithoutARecoveryUntilItCatchesUp
+// The lateness is the replay's: the session spent the wait on an event recovery's replay.
 func TestMachineTime_SessionThatProcessesLateTakesTheProducerDownWithoutARecoveryUntilItCatchesUp(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
+	takeReplay(f, 1, live, f.recoverEvent(live), 25*time.Second)
 	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
 	late := f.lastStatus(pre)
@@ -807,7 +809,9 @@ func TestMachineTime_LatenessIsMeasuredPerSession(t *testing.T) {
 	expectDown(t, f, pre, true, "the fast session's message does not bring it back")
 	f.live(2, pre, 0)
 	f.advance(10 * time.Millisecond)
-	expectDown(t, f, pre, false, "once the slow session is on time")
+	expectDown(t, f, pre, true, "the slow session on time asks for what its lateness may have dropped")
+	f.complete(f.lastSnapshot(pre), 1, 2)
+	expectDown(t, f, pre, false, "once that recovery completes")
 }
 
 // RecoveryMachineTest: aSessionThatTakesNothingWhileAlivesFlowIsLate
@@ -838,7 +842,9 @@ func TestMachineTime_RecoveryThatCompletesWhileASessionProcessesTheProducerLateK
 	f.bothUp(1)
 	f.unsubscribed(pre)
 	r := f.lastSnapshot(pre)
-	f.live(1, pre, 25*time.Second)
+	f.accept(r)
+	takeReplay(f, 1, pre, r.requestID, 25*time.Second)
+	f.live(1, pre, 25*time.Second) // queued behind the replay
 	f.advance(10 * time.Millisecond)
 	f.complete(r, 1)
 	late := f.lastStatus(pre)
@@ -860,7 +866,9 @@ func TestMachineTime_ProducerLateAtItsFirstRecoveryIsUpForItsFirstRecoveryOnceOn
 	f.startFeed()
 	f.alive(pre)
 	first := f.lastSnapshot(pre)
-	f.live(1, pre, 25*time.Second)
+	f.accept(first)
+	takeReplay(f, 1, pre, first.requestID, 25*time.Second)
+	f.live(1, pre, 25*time.Second) // queued behind the replay
 	f.advance(10 * time.Millisecond)
 	f.complete(first, 1)
 	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "cause")
@@ -892,7 +900,7 @@ func TestMachineTime_MessageStampedNoPositiveTimeIsNoAge(t *testing.T) {
 		if second%2 == 0 {
 			stamp = time.UnixMilli(0)
 		}
-		f.m.processed(sid(1), pre, stamp, stamp, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, stamp, stamp, f.stamp(), 0)
 		if second%10 == 0 {
 			f.alive(pre)
 			f.alive(live)
@@ -999,8 +1007,8 @@ func TestMachineClock_MessageTakenAfterAStepIsNotAgedByTheStepBeforeTheNextAlive
 		// the producer's clock did not move: its message, taken now, is as old as it was sent. A
 		// session's copy of an alive is handled before the alive channel's copy measures the offset anew
 		producerNow := f.now().Add(-step)
-		f.m.sessionAlive(sid(1), pre, producerNow, producerNow, f.stamp(), true, false)
-		f.m.processed(sid(1), live, producerNow, producerNow, f.stamp(), 0)
+		f.m.sessionAlive(sid(1), f.gen(1), pre, producerNow, producerNow, f.stamp(), true, false)
+		f.m.processed(sid(1), f.gen(1), live, producerNow, producerNow, f.stamp(), 0)
 		f.m.tick()
 
 		expectDown(t, f, pre, false, "producer 1 after an alive")
@@ -1021,7 +1029,7 @@ func TestMachineClock_MessageThatIsReallyLateIsLateAfterAStepToo(t *testing.T) {
 		f.stepWall(step)
 		producerNow := f.now().Add(-step)
 		at := producerNow.Add(-25 * time.Second)
-		f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
 		f.m.tick()
 		expectDown(t, f, pre, true, "25 s old, over the 20 s limit")
 		expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "cause")
@@ -1042,7 +1050,7 @@ func TestMachineClock_MovementOfTheWallClockUnderASecondIsNotAStepAndOneOverItIs
 		// 19.5 s old by the producer's clock: 20.4 s as the unmoved offset reads it, over the limit
 		producerNow := f.now().Add(-tc.move)
 		at := producerNow.Add(-19500 * time.Millisecond)
-		f.m.processed(sid(1), pre, at, at, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
 		f.m.tick()
 		expectDown(t, f, pre, tc.delayed, "after a movement of "+tc.move.String())
 	}
@@ -1058,8 +1066,8 @@ func TestMachineClock_ResumePointIsCappedAtTheProducersNowWhateverTheWallClockSt
 		f.stepWall(step)
 		producerNow := f.now().Add(-step)
 		ahead := producerNow.Add(10 * time.Second)
-		f.m.processed(sid(1), pre, ahead, ahead, f.stamp(), 0)
-		f.m.processed(sid(1), live, ahead, ahead, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, ahead, ahead, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), live, ahead, ahead, f.stamp(), 0)
 		got, _ := f.resume(pre)
 		expectTime(t, got, producerNow, "the resume point after a step of "+step.String())
 	}
@@ -1236,9 +1244,9 @@ func TestMachineClock_MessageGeneratedBeforeARequestPutsOffItsDeadlineAndOneGene
 					generatedAt = requestedAt.Add(-time.Millisecond)
 				}
 				if liveMessage {
-					f.m.processed(sid(1), pre, generatedAt, generatedAt, f.stamp(), 0)
+					f.m.processed(sid(1), f.gen(1), pre, generatedAt, generatedAt, f.stamp(), 0)
 				} else {
-					f.m.sessionAlive(sid(1), pre, generatedAt, generatedAt, f.stamp(), true, false)
+					f.m.sessionAlive(sid(1), f.gen(1), pre, generatedAt, generatedAt, f.stamp(), true, false)
 				}
 				f.monoSeconds(290)
 				expect(t, f.m.counters.timedOut, 0, "at the deadline of its request")
@@ -1332,7 +1340,7 @@ func TestMachineClock_WhatIsPublishedFollowsTheWallClockWhateverTheMonotonicOneD
 		later := f.now()
 		// the producer's clock did not step with the SDK's: its now is where the step left it
 		producerNow := later.Add(-abs)
-		f.m.processed(sid(1), pre, producerNow, producerNow, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, producerNow, producerNow, f.stamp(), 0)
 		got, _ := f.resume(pre)
 		expectTime(t, got, producerNow, "the resume point")
 

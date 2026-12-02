@@ -42,7 +42,8 @@ import (
 //
 // The actor looks at the clock once a second, whatever else it is doing: the
 // ticker counts on the monotonic clock, so a step of the wall clock neither
-// stops the ticks nor makes them come in a burst.
+// stops the ticks nor makes them come in a burst. It handles the samples already
+// queued first, a turn of them at most, so that the look sees a late one that waits.
 //
 // The REST requests run on goroutines of their own, bounded by the actor's
 // lifetime, never here, and their outcomes come back as facts.
@@ -77,6 +78,10 @@ type recoveryActor struct {
 	wake     chan struct{}
 	commands chan *recoverEventCommand
 	samples  chan fact
+	// takenAtClose are the samples the actor took off their queue just as the close was
+	// signalled, before it handled them: the close reads them with those still queued.
+	// Only the actor's goroutine touches it.
+	takenAtClose []fact
 
 	// openAlives is, per producer, the last alives fact queued for it, and otherSeq
 	// counts the essential facts that are not alives: an alive joins its producer's
@@ -426,11 +431,14 @@ func (a *recoveryActor) onDiscarded(session uuid.UUID, producerID, requestID int
 // it was taken in, or is of a request this feed never asked for, which completes
 // nothing; the delivery may be acked either way. ErrManagerClosed says it was
 // not: the delivery must stay unacked for the broker to redeliver.
-func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, requestID int) error {
+func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, requestID int, taken Stamp) error {
 	if a.isClosed() {
 		return ErrManagerClosed
 	}
 	if !a.wasIssued(requestID) {
+		// not a completion of this feed's, but the session took it: its take may end the
+		// time of a replayed message before it (another client's replay), a sample like any
+		a.postSample(factForeignMarker{session: session, taken: taken})
 		n := a.counters.strayCompletions.Add(1)
 		a.logger.Debugf("A snapshot complete of request %d, which this feed did not ask for, is dropped, %d so far", requestID, n)
 		if a.strayTold.CompareAndSwap(false, true) {
@@ -440,7 +448,7 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 		}
 		return nil
 	}
-	if !a.postEssential(factSnapshotComplete{session: session, producer: producerID, requestID: requestID}) {
+	if !a.postEssential(factSnapshotComplete{session: session, producer: producerID, requestID: requestID, taken: taken}) {
 		return ErrManagerClosed
 	}
 	return nil
@@ -544,8 +552,18 @@ func (a *recoveryActor) run() {
 // back. The tick waits for at most the facts queued when it fired, which the drain after it
 // would have handled at once anyway. A close signalled meanwhile stops that drain, and the
 // tick is not handled: the facts left are the close's, and no deadline is judged without them.
+//
+// The samples already queued are handled next, before the look at the clock: a late one that
+// is queued must not let a delay recovery go out into the backlog it shows. They yield to an
+// essential fact as everywhere, so none is handled before one posted earlier and none when an
+// essential fact waits, and a turn bounds them, so a flood of samples cannot hold the tick
+// back. A sample posted after this look at the queue is the machine's to meet after the tick.
 func (a *recoveryActor) tickTurn() {
 	a.drainEssentialUpTo(a.essentialQueued())
+	if a.stopping() {
+		return
+	}
+	a.drainSamples()
 	if a.stopping() {
 		return
 	}
@@ -702,7 +720,8 @@ func (a *recoveryActor) drainSamples() bool {
 		case f := <-a.samples:
 			a.drainEssential()
 			if a.stopping() {
-				// dropped, as the close drops the samples still queued
+				// the close's, as the samples still queued are
+				a.takenAtClose = append(a.takenAtClose, f)
 				return false
 			}
 			a.handle(f)
@@ -748,19 +767,21 @@ func (a *recoveryActor) handle(f fact) {
 	case *factAlives:
 		a.takeAlives(f)
 	case factProcessed:
-		m.processed(f.session, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.requestID)
+		m.processed(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.requestID)
+	case factForeignMarker:
+		m.foreignMarker(f.session, f.taken)
 	case factSessionAlive:
-		m.sessionAlive(f.session, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
+		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
 	case factSnapshotComplete:
-		m.snapshotComplete(f.session, f.producer, f.requestID)
+		m.snapshotComplete(f.session, f.producer, f.requestID, f.taken)
 	case factDiscarded:
 		m.recoveryDiscarded(f.session, f.producer, f.requestID)
 	case factChannelLost:
-		m.channelLost(f.session)
+		m.channelLost(f.session, f.gen)
 	case factChannelReopened:
-		m.channelReopened(f.session)
+		m.channelReopened(f.session, f.gen)
 	case factResetDone:
-		m.resetDone(f.session, f.number, f.replaced)
+		m.resetDone(f.session, f.number, f.replaced, f.ended, f.gen)
 	case factAnswered:
 		m.answeredAt(f.requestID, f.err, f.at.mono)
 	case factRewind:
@@ -840,9 +861,17 @@ func (a *recoveryActor) publishResumePoints(f fact) {
 // resume points they move published (a session's close among them moves none
 // forward; one of them can open a gap that takes a point back, and the client
 // reads the point at shutdown to resume from), within finishWait and the
-// close's deadline. What is left takes the points back to where it could have
-// taken them at the furthest. The requests nobody has answered yet are refused,
-// the machine is closed, and nothing posted after is taken.
+// close's deadline. The lanes that have turned quiet are looked at as the close begins and
+// again after each fact handled (machine.quietLanesAtClose). What is left takes the points
+// back to where it could have taken them at the furthest: a start the client set, an
+// alive's mark and where a lane it makes quiet was late from, and where a queue's loss would
+// open its lanes' gaps. The requests nobody has answered yet are refused, the machine is
+// closed, and nothing posted after is taken.
+//
+// Every way out of the close passes the looks: with all the facts handled, the last look
+// follows the last fact; with facts left, the ones handled were each followed by one, and an
+// alive left takes the point back as handling it and the look after it would have; with the
+// deadline past before the first, the look at the start is the one.
 func (a *recoveryActor) finish() {
 	a.essentialMu.Lock()
 	a.closed = true
@@ -852,6 +881,9 @@ func (a *recoveryActor) finish() {
 	a.closing.Store(true)
 
 	a.machine.beginClosing()
+	// the samples first: a session's closure among the essential facts below takes its
+	// lane, and with it the checkpoint a late sample of it would take the point back to
+	a.readSamplesAtClose()
 	if left := a.finishEssential(pending); len(left) > 0 {
 		a.counters.unhandledAtClose.Add(1)
 		backTo := make(map[int]time.Time)
@@ -870,6 +902,13 @@ func (a *recoveryActor) finish() {
 			case *factAlives:
 				for _, alive := range f.slot.inOrder() {
 					earliest(f.producer, aliveMark(alive.generatedAt, alive.received))
+					a.machine.quietStartsWithAlive(f.producer, alive.received.mono, earliest)
+				}
+			case factChannelLost:
+				a.lossStartsOf(f.session, earliest)
+			case factResetDone:
+				if f.replaced {
+					a.lossStartsOf(f.session, earliest)
 				}
 			}
 		}
@@ -881,8 +920,23 @@ func (a *recoveryActor) finish() {
 	a.closeMachine()
 }
 
-// finishEssential handles the queued essential facts until the deadline; it
-// returns the ones it did not get to.
+// lossStartsOf tells earliest where a loss of the session's queue would open each of its
+// lanes' gaps (machine.lossStart): a loss left unhandled at the close takes the point back
+// there, as handling it would, before the published point and the last subscribed alive
+// when a completion has moved the checkpoint past a delivery not reported yet.
+func (a *recoveryActor) lossStartsOf(session uuid.UUID, earliest func(int, time.Time)) {
+	s := a.machine.session(session)
+	if s == nil {
+		return
+	}
+	for _, l := range s.lanes {
+		earliest(l.producer, a.machine.lossStart(s, l))
+	}
+}
+
+// finishEssential handles the queued essential facts until the deadline, each followed by a
+// look at the lanes that have turned quiet, whose points are published before the next fact
+// can close their session; it returns the ones it did not get to.
 func (a *recoveryActor) finishEssential(pending []fact) []fact {
 	deadline := time.Now().Add(a.finishWait)
 	if by := a.closeBy.Load(); by != nil && by.Before(deadline) {
@@ -894,22 +948,28 @@ func (a *recoveryActor) finishEssential(pending []fact) []fact {
 		}
 		a.handle(f)
 		pending[i] = nil
+		a.guard(func() {
+			a.machine.quietLanesAtClose()
+			a.machine.publishResumePoints()
+		})
 	}
 	return nil
 }
 
 // closeMachine ends the machine: whoever waits for an event recovery is refused,
-// the event recoveries in flight have failed, and what is queued is dropped.
+// the event recoveries in flight have failed, and what is queued is dropped. A sample
+// still queued is not handled, but a late one takes the resume point back before what its
+// session's queue may have dropped (machine.sampleAtClose): an essential fact handled
+// ahead of it, a completion, may have moved the point past that.
 func (a *recoveryActor) closeMachine() {
 	for len(a.commands) > 0 {
 		(<-a.commands).reply <- recoverEventReply{err: ErrManagerClosed}
 	}
-	for len(a.samples) > 0 {
-		<-a.samples
-	}
+	a.readSamplesAtClose()
 	a.essentialMu.Lock()
 	clear(a.openAlives)
 	a.essentialMu.Unlock()
+	a.guard(a.machine.publishResumePoints)
 	a.guard(a.machine.close)
 	for _, cancel := range a.snapshotCancels {
 		cancel()
@@ -917,6 +977,21 @@ func (a *recoveryActor) closeMachine() {
 	for _, cancel := range a.eventCancels {
 		cancel()
 	}
+}
+
+// readSamplesAtClose reads the samples the actor holds as it closes, the one it took off
+// the queue as the close was signalled and those still queued, for a late delivery that
+// takes a resume point back (machine.sampleAtClose), and publishes the points.
+func (a *recoveryActor) readSamplesAtClose() {
+	for _, f := range a.takenAtClose {
+		a.guard(func() { a.machine.sampleAtClose(f) })
+	}
+	a.takenAtClose = nil
+	for len(a.samples) > 0 {
+		f := <-a.samples
+		a.guard(func() { a.machine.sampleAtClose(f) })
+	}
+	a.guard(a.machine.publishResumePoints)
 }
 
 // guard runs fn, counting a panic as a failed fact instead of ending the actor.

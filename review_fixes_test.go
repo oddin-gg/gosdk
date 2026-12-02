@@ -345,15 +345,16 @@ func (r *recordingRecoveryProcessor) OnMessageProcessingEnded(_ uuid.UUID, _ int
 }
 func (r *recordingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
-func (r *recordingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (r *recordingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }
 
-func (r *recordingRecoveryProcessor) OnFeedChannelLost(uuid.UUID)                          {}
-func (r *recordingRecoveryProcessor) OnFeedChannelRestored(uuid.UUID)                      {}
+func (r *recordingRecoveryProcessor) OnFeedChannelLost(uuid.UUID, uint64)                  {}
+func (r *recordingRecoveryProcessor) OnFeedChannelRestored(uuid.UUID, uint64)              {}
 func (r *recordingRecoveryProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter) {}
-func (r *recordingRecoveryProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool)       {}
-func (r *recordingRecoveryProcessor) OnFeedSessionGone(uuid.UUID)                          {}
+func (r *recordingRecoveryProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool, uint64, uint64) {
+}
+func (r *recordingRecoveryProcessor) OnFeedSessionGone(uuid.UUID) {}
 func (r *recordingRecoveryProcessor) OnClientSessionOpened(uuid.UUID, types.MessageInterest, recovery.Stamp) {
 }
 
@@ -451,7 +452,7 @@ func TestSession_ProcessFeedMessage_AdvancesRecoveryCursorForAllTypes(t *testing
 			// switch (Alive/SnapshotComplete) won't match.
 			fm.Message = &feedXML.FixtureChange{ProductID: 1, EventID: "od:match:1"}
 
-			o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil, 0)
+			o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil, 0, 1)
 
 			got := rec.endedTimestamp.Load()
 			if got == nil {
@@ -493,7 +494,7 @@ func TestSession_ProcessFeedMessage_CanceledSendDoesNotAdvanceCursor(t *testing.
 	// ctx.Done() ready, so it deterministically returns false (not admitted).
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	o.processFeedMessage(ctx, fm, types.AllMessageInterest, func() {}, false, nil, 0)
+	o.processFeedMessage(ctx, fm, types.AllMessageInterest, func() {}, false, nil, 0, 1)
 
 	got := rec.endedTimestamp.Load()
 	if got == nil {
@@ -533,15 +534,15 @@ func (noopRecoveryProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery
 func (noopRecoveryProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (noopRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
-func (noopRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (noopRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }
 
-func (noopRecoveryProcessor) OnFeedChannelLost(uuid.UUID)                          {}
-func (noopRecoveryProcessor) OnFeedChannelRestored(uuid.UUID)                      {}
-func (noopRecoveryProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter) {}
-func (noopRecoveryProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool)       {}
-func (noopRecoveryProcessor) OnFeedSessionGone(uuid.UUID)                          {}
+func (noopRecoveryProcessor) OnFeedChannelLost(uuid.UUID, uint64)                            {}
+func (noopRecoveryProcessor) OnFeedChannelRestored(uuid.UUID, uint64)                        {}
+func (noopRecoveryProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter)           {}
+func (noopRecoveryProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool, uint64, uint64) {}
+func (noopRecoveryProcessor) OnFeedSessionGone(uuid.UUID)                                    {}
 func (noopRecoveryProcessor) OnClientSessionOpened(uuid.UUID, types.MessageInterest, recovery.Stamp) {
 }
 
@@ -565,7 +566,7 @@ func TestSession_ProcessFeedMessage_ReplayDoesNotNotifyCache(t *testing.T) {
 				sessionID:                uuid.New(),
 			}
 			fm := &types.FeedMessage{Message: &feedXML.Alive{ProductID: 1}}
-			o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil, 0)
+			o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil, 0, 1)
 
 			if got := spy.calls.Load(); got != tc.wantCalls {
 				t.Errorf("OnFeedMessageReceived calls = %d, want %d", got, tc.wantCalls)
@@ -1774,15 +1775,15 @@ func (c *countingRecoveryProcessor) OnMessageProcessingEnded(uuid.UUID, int, tim
 }
 func (c *countingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
-func (c *countingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (c *countingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }
 
-func (c *countingRecoveryProcessor) OnFeedChannelLost(uuid.UUID)                          {}
-func (c *countingRecoveryProcessor) OnFeedChannelRestored(uuid.UUID)                      {}
-func (c *countingRecoveryProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter) {}
-func (c *countingRecoveryProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool)       {}
-func (c *countingRecoveryProcessor) OnFeedSessionGone(uuid.UUID)                          {}
+func (c *countingRecoveryProcessor) OnFeedChannelLost(uuid.UUID, uint64)                            {}
+func (c *countingRecoveryProcessor) OnFeedChannelRestored(uuid.UUID, uint64)                        {}
+func (c *countingRecoveryProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter)           {}
+func (c *countingRecoveryProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool, uint64, uint64) {}
+func (c *countingRecoveryProcessor) OnFeedSessionGone(uuid.UUID)                                    {}
 func (c *countingRecoveryProcessor) OnClientSessionOpened(uuid.UUID, types.MessageInterest, recovery.Stamp) {
 }
 
@@ -1829,7 +1830,7 @@ func TestSession_ProcessFeedMessage_BuildErrorEndsProcessing(t *testing.T) {
 		Message: &feedXML.FixtureChange{ProductID: 1, EventID: "od:match:1"},
 	}
 
-	o.processFeedMessage(t.Context(), fm, types.AllMessageInterest, nil, false, nil, 0)
+	o.processFeedMessage(t.Context(), fm, types.AllMessageInterest, nil, false, nil, 0, 1)
 
 	if got := rec.started.Load(); got != 1 {
 		t.Errorf("Started count = %d, want 1", got)
@@ -1860,7 +1861,7 @@ func TestSession_ProcessFeedMessage_UnrecognizedTypeEndsProcessing(t *testing.T)
 		Message: &feedXML.FixtureChange{ProductID: 1, EventID: "od:match:1"},
 	}
 
-	o.processFeedMessage(t.Context(), fm, types.AllMessageInterest, nil, false, nil, 0)
+	o.processFeedMessage(t.Context(), fm, types.AllMessageInterest, nil, false, nil, 0, 1)
 
 	if got := rec.started.Load(); got != 1 {
 		t.Errorf("Started count = %d, want 1", got)

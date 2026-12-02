@@ -146,7 +146,7 @@ func TestMachineHold_SessionOpeningHoldsTheRequestsOfItsProducersUntilItsQueueIs
 	f.alive(pre)
 	expectCalls(t, f, pre, 0, "an alive does not release it")
 
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	expectCalls(t, f, pre, 1, "asked for once the queue is bound")
 	expectTime(t, f.lastSnapshot(pre).after, time.Time{}, "a producer that never recovered asks from the client's start")
 }
@@ -160,7 +160,7 @@ func TestMachineHold_EventRecoveryAskedForWhileASessionIsOpeningWaitsForItsQueue
 
 	id := f.event(live, 1)
 	expect(t, len(f.eventsAsked()), 0, "sent while a session awaits its queue")
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	expect(t, len(f.eventsAsked()), 1, "sent once the queue is bound")
 	expect(t, f.lastEventAsked().requestID, id, "under the id the caller got")
 }
@@ -219,8 +219,8 @@ func TestMachineDelayed_FlagFlippingWhileTheProducerIsDownForAnotherCauseIsToldO
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	down := f.lastStatus(pre)
 	expect(t, down.down, true, "down")
 	expect(t, down.delayed, false, "delayed")
@@ -408,13 +408,13 @@ func TestMachineHold_RecoveryWaitsForEverySessionThatLostItsChannel(t *testing.T
 	calls := len(f.snapshots(live))
 
 	// a connection drop loses several channels at once
-	f.m.channelLost(sid(2))
-	f.m.channelLost(sid(3))
+	f.lost(2)
+	f.lost(3)
 	f.alive(live)
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	f.alive(live)
 	expect(t, len(f.snapshots(live)), calls, "recoveries asked for while session 3 awaits its queue")
-	f.m.channelReopened(sid(3))
+	f.reopened(3)
 	expect(t, len(f.snapshots(live)), calls+1, "recoveries asked for once the last queue is bound")
 }
 
@@ -510,8 +510,8 @@ func TestMachineSeed_FullSnapshotIsAskedForAgainAsOneWhateverMadeItAskAgain(t *t
 		}},
 		{"queue lost", func(f *feed, r snapshotRequest) {
 			f.accept(r)
-			f.m.channelLost(sid(1))
-			f.m.channelReopened(sid(1))
+			f.lost(1)
+			f.reopened(1)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -547,10 +547,10 @@ func TestMachineHold_DisabledProducerIsLeftAloneByALostChannelASnapshotCompleteA
 	calls := len(f.snapshots(pre))
 	f.cat.disabled[pre] = true
 
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(pre)
-	f.m.snapshotComplete(sid(1), pre, 12345)
+	f.m.snapshotComplete(sid(1), pre, 12345, f.stamp())
 	f.live(1, pre, 25*time.Second)
 	f.advance(10 * time.Millisecond)
 	expect(t, len(f.statusesOf(pre)), statuses, "statuses of the disabled producer")
@@ -688,7 +688,7 @@ func TestMachineClose_NothingLeftUnhandledMakesThePointLaterThanHandlingItWould(
 	cases := map[string]step{
 		"channel lost": func(f *feed, handle bool, _ map[int]time.Time) {
 			if handle {
-				f.m.channelLost(sid(1))
+				f.lost(1)
 			}
 		},
 		"session closed": func(f *feed, handle bool, _ map[int]time.Time) {
@@ -774,10 +774,10 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	f.clock.advance(time.Second)
 	f.live(1, pre, 0)
 	c, _ := f.checkpoint(1, pre)
-	f.m.channelLost(sid(1)) // the queue is lost at c
+	f.lost(1) // the queue is lost at c
 	f.clock.advance(2 * time.Minute)
 	f.m.rewind(pre, c.Add(time.Minute)) // later than the checkpoint, not in the future
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	f.clock.advance(10 * time.Second)
 	f.alive(pre)
 	f.m.tick()
@@ -792,9 +792,9 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	g.clock.advance(time.Second)
 	g.live(1, pre, 0)
 	c2, _ := g.checkpoint(1, pre)
-	g.m.channelLost(sid(1))
+	g.lost(1)
 	g.m.rewind(pre, c2.Add(-30*time.Minute))
-	g.m.channelReopened(sid(1))
+	g.reopened(1)
 	g.clock.advance(10 * time.Second)
 	g.alive(pre)
 	g.m.tick()

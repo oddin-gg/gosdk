@@ -151,7 +151,7 @@ func (r *actorRig) startWith(interest types.MessageInterest, sessions ...int) {
 	r.t.Helper()
 	for _, n := range sessions {
 		r.a.handle(factOpened{session: sid(n), interest: interest, at: r.stamp()})
-		r.a.handle(factChannelReopened{session: sid(n)})
+		r.a.handle(factChannelReopened{session: sid(n), gen: 1})
 	}
 	r.a.handle(factStart{})
 }
@@ -180,7 +180,7 @@ func TestActor_EssentialFactsAreNeverDropped(t *testing.T) {
 	h := r.record()
 	const n = sampleCapacity + commandCapacity + 5000
 	for i := range n {
-		if !r.a.postEssential(factChannelReopened{session: sid(i % 7)}) {
+		if !r.a.postEssential(factChannelReopened{session: sid(i % 7), gen: 2}) {
 			t.Fatalf("essential fact %d refused", i)
 		}
 	}
@@ -200,12 +200,12 @@ func TestActor_SamplesAreLossyAndEssentialFactsAreNot(t *testing.T) {
 	h.facts = nil
 	h.mu.Unlock()
 	for i := 0; i < sampleCapacity+10; i++ {
-		r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: r.clock.Now().Wall(), taken: r.stamp()})
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: r.clock.Now().Wall(), taken: r.stamp()})
 	}
 	if got := r.a.counters.samplesDropped.Load(); got != 10 {
 		t.Fatalf("samples dropped = %d, want 10", got)
 	}
-	if !r.a.postEssential(factChannelLost{session: sid(1)}) {
+	if !r.a.postEssential(factChannelLost{session: sid(1), gen: 1}) {
 		t.Fatal("an essential fact was refused beside a full sample queue")
 	}
 	r.drainAll()
@@ -224,9 +224,9 @@ func TestActor_SamplesAreLossyAndEssentialFactsAreNot(t *testing.T) {
 func TestActor_SamplePostedAfterAnEssentialFactIsNotHandledBeforeIt(t *testing.T) {
 	r := newActorRig(t)
 	h := r.record()
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, taken: r.stamp()})
-	r.a.postEssential(factChannelLost{session: sid(1)})
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, taken: r.stamp()})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
 	r.a.drain()
 	got := kinds(h.all())
 	want := []string{"factChannelLost", "factProcessed", "factProcessed"}
@@ -247,8 +247,8 @@ func TestActor_SampleTakenAfterAnEssentialFactWasPostedIsHandledAfterIt(t *testi
 		// fact and the sample arrive now, in that order
 		if !posted {
 			posted = true
-			r.a.postEssential(factChannelLost{session: sid(1)})
-			r.a.postSample(factProcessed{session: sid(1), producer: liveID, taken: r.stamp()})
+			r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+			r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
 		}
 	}
 	r.a.drain()
@@ -279,7 +279,7 @@ func TestActor_CommandsAreBoundedAndYieldToEssentialFacts(t *testing.T) {
 	if got := r.a.counters.commandsRefused.Load(); got != 1 {
 		t.Fatalf("requests refused = %d, want 1", got)
 	}
-	r.a.postEssential(factChannelLost{session: sid(1)})
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
 	r.drainAll()
 	got := kinds(h.all())
 	if got[0] != "factChannelLost" {
@@ -341,7 +341,7 @@ func TestActor_AlivesInARowTakeOneSlotAndAnUnsubscribedOneInItStillOpensTheGap(t
 		r.postAlive(liveID, true)
 		// an alive of a session is a sample of its own, and takes no slot
 		now := r.stamp()
-		r.a.postSample(factSessionAlive{session: sid(1), producer: liveID, generatedAt: now.Wall(), taken: now, subscribed: true})
+		r.a.postSample(factSessionAlive{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall(), taken: now, subscribed: true})
 	}
 	r.postAlive(preID, true)
 	r.a.essentialMu.Lock()
@@ -373,7 +373,7 @@ func TestActor_AliveIsNeverDroppedForWantOfRoom(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	for range sampleCapacity + 50 {
-		r.a.postSample(factProcessed{session: sid(1), producer: liveID, taken: r.stamp()})
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
 	}
 	r.postAlive(liveID, true)
 	r.a.drain()
@@ -417,14 +417,15 @@ func TestAliveSlot_KeepsWhatTheMachineNeedsInOrder(t *testing.T) {
 
 // ---- stray snapshot_completes
 
-// A flood of snapshot_completes of requests this feed never asked for queues
-// nothing, is counted, and is told once at info, never at warn.
-func TestActor_FloodOfStraySnapshotCompletesQueuesNothingAndLogsNothingAtWarn(t *testing.T) {
+// A flood of snapshot_completes of requests this feed never asked for queues no
+// essential fact, is counted, and is told once at info, never at warn. Each is a sample
+// of when the session took it, which a full sample queue drops.
+func TestActor_FloodOfStraySnapshotCompletesQueuesNothingEssentialAndLogsNothingAtWarn(t *testing.T) {
 	r := newActorRig(t)
 	sink := &lockedBuffer{}
 	r.a.logger = debugLogger(sink)
 	for i := range 1000 {
-		if err := r.a.onSnapshotComplete(sid(1), liveID, 1000+i); err != nil {
+		if err := r.a.onSnapshotComplete(sid(1), liveID, 1000+i, r.stamp()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -435,7 +436,10 @@ func TestActor_FloodOfStraySnapshotCompletesQueuesNothingAndLogsNothingAtWarn(t 
 	queued := len(r.a.essential)
 	r.a.essentialMu.Unlock()
 	if queued != 0 {
-		t.Fatalf("%d facts queued for strays", queued)
+		t.Fatalf("%d essential facts queued for strays", queued)
+	}
+	if got := len(r.a.samples); got != 1000 {
+		t.Fatalf("%d samples queued for strays, want their takes", got)
 	}
 	out := sink.String()
 	if strings.Contains(out, "level=WARN") || strings.Contains(out, "level=ERROR") {
@@ -463,7 +467,7 @@ func TestActor_AskedForRequestsAreRememberedUpToTheCap(t *testing.T) {
 			t.Errorf("wasIssued(%d) = %v, want %v", id, got, want)
 		}
 	}
-	if err := r.a.onSnapshotComplete(sid(1), liveID, 4); err != nil {
+	if err := r.a.onSnapshotComplete(sid(1), liveID, 4, r.stamp()); err != nil {
 		t.Fatal(err)
 	}
 	r.a.essentialMu.Lock()
@@ -485,7 +489,7 @@ func TestActor_RequestInFlightIsRememberedWhileLaterOnesEnd(t *testing.T) {
 		r.a.remember(id, liveID)
 		r.a.eventEnded(eventOutcome{producerID: liveID, requestID: id, status: types.RecoveryStatusFailed})
 	}
-	if err := r.a.onSnapshotComplete(sid(1), liveID, inFlight); err != nil {
+	if err := r.a.onSnapshotComplete(sid(1), liveID, inFlight, r.stamp()); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.a.counters.strayCompletions.Load(); got != 0 {
@@ -536,7 +540,7 @@ func TestActor_SessionFactIsHandledWithTheStampItWasPostedWith(t *testing.T) {
 	r.postAlive(liveID, true)
 	r.a.drain()
 	taken := r.stamp()
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
 	r.clock.advance(time.Hour)
 	r.a.drain()
 	l := r.a.machine.session(sid(1)).lane(liveID)
@@ -570,8 +574,8 @@ func TestActor_CheckpointIsTakenFromTheMarkOfAMessageStampedAhead(t *testing.T) 
 	r.a.drain()
 	now := r.stamp()
 	ahead := now.Wall().Add(10 * time.Minute)
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: ahead, taken: now})
-	r.a.postSample(factSessionAlive{session: sid(1), producer: liveID, generatedAt: ahead, taken: now, subscribed: true})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: ahead, taken: now})
+	r.a.postSample(factSessionAlive{gen: 1, session: sid(1), producer: liveID, generatedAt: ahead, taken: now, subscribed: true})
 	r.a.drain()
 	if got := r.a.machine.session(sid(1)).lane(liveID).checkpoint; !got.Equal(now.Wall()) {
 		t.Fatalf("checkpoint %v, want the producer's now %v", got, now.Wall())
@@ -605,8 +609,8 @@ func TestActor_FactThatFailsIsCountedAndTheActorGoesOn(t *testing.T) {
 			panic("a fact that cannot be handled")
 		}
 	})
-	r.a.postEssential(factChannelLost{session: sid(1)})
-	r.a.postEssential(factChannelReopened{session: sid(1)})
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+	r.a.postEssential(factChannelReopened{session: sid(1), gen: 2})
 	r.a.drain()
 	if got := r.a.counters.factsFailed.Load(); got != 1 {
 		t.Fatalf("facts failed = %d, want 1", got)
@@ -634,7 +638,7 @@ func TestActor_ResumePointIsPublishedAsTheFactsMoveIt(t *testing.T) {
 	r.clock.advance(time.Minute)
 	taken := r.stamp()
 	r.postAlive(liveID, true)
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
 	r.drainAll()
 	// the gap of the first recovery is still open: the point does not move past it
 	if got := r.timestampForRecovery(liveID); !got.Equal(seed) {
@@ -735,8 +739,8 @@ func TestActor_EssentialFactsQueuedWhenTheCloseComesAreHandledBeforeTheActorEnds
 		r := newActorRig(t)
 		h := r.record()
 		r.startWith(types.AllMessageInterest, 1)
-		r.a.postEssential(factChannelLost{session: sid(1)})
-		r.a.postEssential(factChannelReopened{session: sid(1)})
+		r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+		r.a.postEssential(factChannelReopened{session: sid(1), gen: 2})
 		go r.a.run()
 		if !r.stop() {
 			t.Fatal("the actor did not stop")
@@ -755,17 +759,17 @@ func TestActor_FactsPostedAfterTheCloseAreRefused(t *testing.T) {
 	r := newActorRig(t)
 	r.run()
 	r.stop()
-	if r.a.postEssential(factChannelLost{session: sid(1)}) {
+	if r.a.postEssential(factChannelLost{session: sid(1), gen: 1}) {
 		t.Fatal("an essential fact was taken after the close")
 	}
-	if err := r.a.onSnapshotComplete(sid(1), liveID, 1); !errors.Is(err, ErrManagerClosed) {
+	if err := r.a.onSnapshotComplete(sid(1), liveID, 1, r.stamp()); !errors.Is(err, ErrManagerClosed) {
 		t.Fatalf("snapshot_complete after the close = %v, want ErrManagerClosed", err)
 	}
 	c := &recoverEventCommand{producerID: liveID, eventID: matchURN(1), reply: make(chan recoverEventReply, 1)}
 	if err := r.a.postCommand(t.Context(), c); !errors.Is(err, ErrManagerClosed) {
 		t.Fatalf("a request after the close = %v, want ErrManagerClosed", err)
 	}
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID})
 	if len(r.a.samples) != 0 {
 		t.Fatal("a sample was queued after the close")
 	}
@@ -782,12 +786,12 @@ func TestActor_FactsLeftUnhandledWhenTheTimeToFinishRunsOutTakeThePointsBack(t *
 	lastSubscribed := r.stamp().Wall()
 	r.postAlive(liveID, true)
 	taken := r.stamp()
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
 	r.a.drain()
 	before := r.timestampForRecovery(liveID)
 
 	r.a.finishWait = 0
-	r.a.postEssential(factChannelLost{session: sid(1)}) // left unhandled: its time is up
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1}) // left unhandled: its time is up
 	r.closeBeforeRunning()
 	if got := r.a.counters.unhandledAtClose.Load(); got != 1 {
 		t.Fatalf("unhandled-at-close = %d, want 1", got)
@@ -829,19 +833,19 @@ func TestActor_SessionsCloseQueuedWhenTheActorClosesMovesThePointNoFurther(t *te
 	r.postAlive(liveID, true)
 	r.a.drain()
 	first := r.a.machine.byID[liveID].active.requestID
-	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first})
-	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first})
+	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
 	if r.a.machine.byID[liveID].active != nil {
 		t.Fatal("the first recovery did not complete")
 	}
 	r.clock.advance(10 * time.Second)
 	r.postAlive(liveID, true)
 	behind := r.stamp()
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: behind.Wall(), taken: behind})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: behind.Wall(), taken: behind})
 	r.clock.advance(10 * time.Second)
 	r.postAlive(liveID, true)
 	ahead := r.stamp()
-	r.a.postSample(factProcessed{session: sid(2), producer: liveID, generatedAt: ahead.Wall(), taken: ahead})
+	r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: ahead.Wall(), taken: ahead})
 	r.drainAll()
 	if got := r.timestampForRecovery(liveID); !got.Equal(behind.Wall()) {
 		t.Fatalf("resume point before the close = %v, want the session that is behind, %v", got, behind.Wall())
@@ -1034,8 +1038,8 @@ func TestManager_SnapshotRequestSupersededByTheNextIsCancelled(t *testing.T) {
 	r.alive(liveID)
 	eventually(t, "the first request to be in flight", func() bool { return calls.Load() == 1 })
 	r.sync()
-	r.mgr.OnFeedChannelLost(s1)
-	r.mgr.OnFeedChannelRestored(s1)
+	r.mgr.OnFeedChannelLost(s1, 1)
+	r.mgr.OnFeedChannelRestored(s1, 2)
 	r.alive(liveID)
 	select {
 	case <-firstAborted:
@@ -1139,7 +1143,7 @@ func TestManager_DelayedFlagIsToldAndClearsOnTheTicks(t *testing.T) {
 	r.clock.advance(5 * time.Second)
 	r.alive(liveID)
 	now := r.clock.Now()
-	r.mgr.OnMessageProcessed(s1, liveID, now.Wall().Add(-25*time.Second), now, 0)
+	r.mgr.OnMessageProcessed(s1, liveID, now.Wall().Add(-25*time.Second), now, 1, 0)
 	r.sync()
 	r.tick()
 	eventually(t, "the delayed flag", func() bool { s, ok := r.status(liveID); return ok && s.IsDelayed() })
@@ -1150,10 +1154,17 @@ func TestManager_DelayedFlagIsToldAndClearsOnTheTicks(t *testing.T) {
 	r.clock.advance(time.Second)
 	r.alive(liveID)
 	now = r.clock.Now()
-	r.mgr.OnMessageProcessed(s1, liveID, now.Wall(), now, 0)
+	r.mgr.OnMessageProcessed(s1, liveID, now.Wall(), now, 1, 0)
 	r.sync()
 	r.tick()
-	eventually(t, "the flag clearing", func() bool { s, ok := r.status(liveID); return ok && !s.IsDelayed() && !s.IsDown() })
+	eventually(t, "the flag clearing", func() bool { s, ok := r.status(liveID); return ok && !s.IsDelayed() })
+	if s, _ := r.status(liveID); !s.IsDown() {
+		t.Fatal("up before the recovery of what the lateness may have dropped")
+	}
+	// on time again, the session asks for what its queue may have dropped meanwhile
+	second := r.waitSnapshots(2)[1]
+	r.snapshotComplete(s1, liveID, second.requestID)
+	eventually(t, "the producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDelayed() && !s.IsDown() })
 }
 
 // newRigWith is newRig over a fixture that lets a test answer some requests itself:
@@ -1241,7 +1252,7 @@ func TestActor_AlivesShareAFactOnlyWhileNothingEssentialIsPostedBetweenThem(t *t
 	if got := count(); got != 1 {
 		t.Fatalf("alives in a row: %d facts, want 1", got)
 	}
-	r.a.postEssential(factChannelLost{session: sid(1)})
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
 	r.postAlive(liveID, true)
 	r.postAlive(liveID, true)
 	if got := count(); got != 2 {
@@ -1252,7 +1263,7 @@ func TestActor_AlivesShareAFactOnlyWhileNothingEssentialIsPostedBetweenThem(t *t
 	if got := count(); got != 3 {
 		t.Fatalf("an alive of another producer in between: %d facts, want 3: it does not end the sharing", got)
 	}
-	r.a.postEssential(factChannelLost{session: sid(1)})
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
 	r.postAlive(preID, true)
 	r.postAlive(liveID, true)
 	if got := count(); got != 5 {
@@ -1415,11 +1426,11 @@ func TestActor_StartTheClientSetAndLeftUnhandledAtTheCloseTakesThePointBackToIt(
 		r.postAlive(liveID, true)
 		r.a.drain()
 		first := r.a.machine.byID[liveID].active.requestID
-		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first})
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
 		r.clock.advance(10 * time.Second)
 		r.postAlive(liveID, true)
 		taken := r.stamp()
-		r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
 		r.drainAll()
 		to = r.stamp().Wall().Add(-10 * time.Minute)
 		r.a.finishWait = finishWait
@@ -1437,6 +1448,175 @@ func TestActor_StartTheClientSetAndLeftUnhandledAtTheCloseTakesThePointBackToIt(
 	}
 }
 
+// A completion moves session 1's checkpoint while a delivery it took is not reported yet,
+// and its channel's loss is left unhandled at the close: handled, the loss would open the
+// lane's gap at the checkpoint the lane had before the completion (lossStart), earlier than
+// the published point and the last subscribed alive; left, it takes the point back there as
+// well.
+func TestActor_ChannelLossLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapWouldStart(t *testing.T) {
+	run := func(finishWait time.Duration) (point, want time.Time) {
+		r := newActorRig(t)
+		blockRecoveryPosts(r)
+		r.startWith(types.AllMessageInterest, 1, 2)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		first := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.clock.advance(5 * time.Second)
+		taken := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.drainAll()
+		want = taken.Wall()
+		// a subscribed alive a second on, then session 2's queue is lost, and its recovery
+		// goes out a second later
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		r.clock.advance(time.Second)
+		r.a.handle(factChannelLost{session: sid(2), gen: 1})
+		r.a.handle(factChannelReopened{session: sid(2), gen: 2})
+		r.a.drain()
+		second := r.a.machine.byID[liveID].active.requestID
+		// session 1 takes a delivery it does not report yet, then the marker
+		r.clock.advance(time.Second)
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.finishWait = finishWait
+		r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+		r.closeBeforeRunning()
+		return r.timestampForRecovery(liveID), want
+	}
+	handled, want := run(2 * time.Second)
+	if handled.After(want) {
+		t.Fatalf("handled, the point = %v, want no later than %v", handled, want)
+	}
+	unhandled, want := run(0)
+	if unhandled.After(want) {
+		t.Fatalf("left unhandled, the point = %v, want no later than %v as when it is handled", unhandled, want)
+	}
+}
+
+// The same with a reset of session 1's queue that replaced it, done as the close comes: left
+// unhandled, it takes the point back to where the reset's loss would open the lane's gap, as
+// handling it does. A reset that replaced nothing drops nothing, and takes nothing back.
+func TestActor_ReplacedResetLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapWouldStart(t *testing.T) {
+	run := func(finishWait time.Duration, replaced bool) (point, want time.Time) {
+		r := newActorRig(t)
+		blockRecoveryPosts(r)
+		r.startWith(types.AllMessageInterest, 1, 2)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		first := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.clock.advance(5 * time.Second)
+		taken := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.drainAll()
+		want = taken.Wall()
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		r.clock.advance(time.Second)
+		r.a.handle(factChannelLost{session: sid(2), gen: 1})
+		r.a.handle(factChannelReopened{session: sid(2), gen: 2})
+		r.a.drain()
+		second := r.a.machine.byID[liveID].active.requestID
+		r.clock.advance(time.Second)
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		// the net's reset of session 1 is with the transport (made as by the net)
+		const number = 7
+		r.a.machine.session(sid(1)).underway = number
+		r.a.finishWait = finishWait
+		r.a.postEssential(factResetDone{session: sid(1), number: number, replaced: replaced, ended: 1, gen: 2})
+		r.closeBeforeRunning()
+		return r.timestampForRecovery(liveID), want
+	}
+	for _, c := range []struct {
+		name       string
+		finishWait time.Duration
+	}{
+		{"handled", 2 * time.Second},
+		{"left unhandled", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if point, want := run(c.finishWait, true); point.After(want) {
+				t.Fatalf("the point = %v, want no later than %v", point, want)
+			}
+		})
+	}
+	t.Run("left unhandled, nothing replaced", func(t *testing.T) {
+		if point, want := run(0, false); !point.After(want) {
+			t.Fatalf("the point = %v, want past %v: a reset that replaced nothing takes nothing back", point, want)
+		}
+	})
+}
+
+// Session 1 takes its last message, a recovery of session 2's lost queue completes and moves
+// session 1's checkpoint past that take, and the actor then handles nothing for longer than
+// the maximum inactivity: the last alive it handled is stale, and a fresh one waits in its
+// queue as the close comes. Handled, the fresh alive makes session 1's lane quiet, and the
+// close keeps the checkpoint the lane had at its last take as where it was late from; left
+// unhandled, it takes the point back there all the same.
+func TestActor_FreshAliveQueuedAtTheCloseKeepsWhereALaneTurnedQuietWasLateFrom(t *testing.T) {
+	run := func(finishWait time.Duration, closes bool) (point, want time.Time) {
+		r := newActorRig(t)
+		blockRecoveryPosts(r)
+		r.startWith(types.AllMessageInterest, 1, 2)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		first := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.clock.advance(5 * time.Second)
+		taken := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.drainAll()
+		want = taken.Wall()
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		r.a.handle(factChannelLost{session: sid(2), gen: 1})
+		r.a.handle(factChannelReopened{session: sid(2), gen: 2})
+		r.a.drain()
+		second := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		if cp := r.a.machine.session(sid(1)).lane(liveID).checkpoint; !cp.After(want) {
+			t.Fatalf("the completion left session 1's checkpoint at %v, want past its last take %v", cp, want)
+		}
+		// nothing handled for 25 s; a fresh alive is queued as the close comes
+		r.clock.advance(25 * time.Second)
+		r.postAlive(liveID, true)
+		if closes {
+			r.a.postEssential(factClosed{session: sid(1)})
+		}
+		r.a.finishWait = finishWait
+		r.closeBeforeRunning()
+		return r.timestampForRecovery(liveID), want
+	}
+	t.Run("handled", func(t *testing.T) {
+		if point, want := run(2*time.Second, false); point.After(want) {
+			t.Fatalf("the point = %v, want no later than the lane's last take %v", point, want)
+		}
+	})
+	t.Run("handled, the session's closure queued after it", func(t *testing.T) {
+		if point, want := run(2*time.Second, true); point.After(want) {
+			t.Fatalf("the point = %v, want no later than the lane's last take %v", point, want)
+		}
+	})
+	t.Run("left unhandled", func(t *testing.T) {
+		if point, want := run(0, false); point.After(want) {
+			t.Fatalf("the point = %v, want no later than the lane's last take %v", point, want)
+		}
+	})
+}
+
 // The close's own deadline bounds what the actor spends on the facts it holds: with it
 // past, nothing is handled and the points are taken back.
 func TestActor_CloseDeadlineBoundsWhatTheActorHandlesAsItCloses(t *testing.T) {
@@ -1444,7 +1624,7 @@ func TestActor_CloseDeadlineBoundsWhatTheActorHandlesAsItCloses(t *testing.T) {
 	h := r.record()
 	r.startWith(types.AllMessageInterest, 1)
 	n := len(h.all())
-	r.a.postEssential(factChannelLost{session: sid(1)})
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	r.a.stopBounded(ctx) // sets the close, with its deadline already past
@@ -1588,7 +1768,7 @@ func TestActor_ASampleOrACommandWakesTheActorAndALeftOverQueueIsTakenWithoutATic
 	r.a.tickEvery = time.Hour
 	h := r.record()
 	r.run()
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, taken: r.stamp()})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
 	eventually(t, "a sample to be handled", func() bool { return len(h.all()) == 1 })
 	c := &recoverEventCommand{producerID: liveID, eventID: matchURN(1), reply: make(chan recoverEventReply, 1)}
 	if err := r.a.postCommand(t.Context(), c); err != nil {
@@ -1608,7 +1788,7 @@ func TestActor_ASampleOrACommandWakesTheActorAndALeftOverQueueIsTakenWithoutATic
 	ha := again.record()
 	total := samplesPerTurn*2 + 500
 	for range total {
-		again.a.postSample(factProcessed{session: sid(1), producer: liveID, taken: again.stamp()})
+		again.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: again.stamp()})
 	}
 	again.run()
 	eventually(t, "every sample to be handled", func() bool { return len(ha.all()) == total })
@@ -1623,7 +1803,7 @@ func TestActor_CommandTakenAfterAnEssentialFactWasPostedIsHandledAfterIt(t *test
 	r.a.beforeCommand = func() {
 		if !posted {
 			posted = true
-			r.a.postEssential(factChannelLost{session: sid(1)})
+			r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
 			c := &recoverEventCommand{producerID: liveID, eventID: matchURN(1), reply: make(chan recoverEventReply, 1)}
 			_ = r.a.postCommand(t.Context(), c)
 		}
@@ -1655,7 +1835,7 @@ func TestActor_AlivesKeepTheirOrderAgainstEssentialFactsAndPerProducer(t *testin
 		if rng.Intn(4) == 0 {
 			var sid uuid.UUID
 			binary.BigEndian.PutUint64(sid[8:], i)
-			r.a.postEssential(factChannelLost{session: sid})
+			r.a.postEssential(factChannelLost{session: sid, gen: 1})
 			lastEssential = i
 			continue
 		}
@@ -1698,7 +1878,7 @@ func TestActor_StartSetBeforeTheFeedStartsIsTheSeedAndTheLastOfThemWins(t *testi
 	r.a.postEssential(factRewind{producer: liveID, to: time.Time{}}) // the zero time does nothing
 	r.a.postEssential(factStart{})
 	r.a.postEssential(factOpened{session: sid(1), interest: types.AllMessageInterest, at: r.stamp()})
-	r.a.postEssential(factChannelReopened{session: sid(1)})
+	r.a.postEssential(factChannelReopened{session: sid(1), gen: 2})
 	r.a.drain()
 	r.postAlive(liveID, true)
 	r.a.drain()
@@ -1797,11 +1977,11 @@ func TestActor_EarliestOfTheStartsAndAlivesLeftUnhandledTakesThePointBack(t *tes
 		r.postAlive(liveID, true)
 		r.a.drain()
 		first := r.a.machine.byID[liveID].active.requestID
-		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first})
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
 		r.clock.advance(10 * time.Second)
 		r.postAlive(liveID, true)
 		taken := r.stamp()
-		r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
 		r.drainAll()
 		base = r.stamp().Wall()
 		r.a.finishWait = 0
@@ -1918,16 +2098,16 @@ func TestActor_CloseSignalledDuringTheDrainLeavesTheQueuedClosuresToTheClose(t *
 	r.postAlive(liveID, true)
 	r.a.drain()
 	first := r.a.machine.byID[liveID].active.requestID
-	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first})
-	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first})
+	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
 	r.clock.advance(10 * time.Second)
 	r.postAlive(liveID, true)
 	behind := r.stamp()
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: behind.Wall(), taken: behind})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: behind.Wall(), taken: behind})
 	r.clock.advance(10 * time.Second)
 	r.postAlive(liveID, true)
 	ahead := r.stamp()
-	r.a.postSample(factProcessed{session: sid(2), producer: liveID, generatedAt: ahead.Wall(), taken: ahead})
+	r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: ahead.Wall(), taken: ahead})
 	r.drainAll()
 	if got := r.timestampForRecovery(liveID); !got.Equal(behind.Wall()) {
 		t.Fatalf("resume point before the close = %v, want the session that is behind, %v", got, behind.Wall())
@@ -1964,16 +2144,16 @@ func TestActor_CloseSignalledBetweenTheLookAndTheTakeLeavesTheClosureToTheClose(
 	r.postAlive(liveID, true)
 	r.a.drain()
 	first := r.a.machine.byID[liveID].active.requestID
-	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first})
-	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first})
+	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
 	r.clock.advance(10 * time.Second)
 	r.postAlive(liveID, true)
 	behind := r.stamp()
-	r.a.postSample(factProcessed{session: sid(1), producer: liveID, generatedAt: behind.Wall(), taken: behind})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: behind.Wall(), taken: behind})
 	r.clock.advance(10 * time.Second)
 	r.postAlive(liveID, true)
 	ahead := r.stamp()
-	r.a.postSample(factProcessed{session: sid(2), producer: liveID, generatedAt: ahead.Wall(), taken: ahead})
+	r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: ahead.Wall(), taken: ahead})
 	r.drainAll()
 	if got := r.timestampForRecovery(liveID); !got.Equal(behind.Wall()) {
 		t.Fatalf("resume point before the close = %v, want the session that is behind, %v", got, behind.Wall())
@@ -2229,4 +2409,364 @@ func TestActor_TickIsNotHandledWhenTheCloseInterruptsItsDrain(t *testing.T) {
 	r.a.tickTurn()
 	expect(t, strings.Join(kinds(h.all()), " "), "factChannelReopened", "the facts handled in the tick's turn")
 	expect(t, r.a.essentialQueued(), 1, "facts left for the close")
+}
+
+// The samples already queued are handled before the tick looks at the clock, so a late
+// one that waits is seen by the delay check of that tick.
+func TestActor_TickHandlesTheSamplesAlreadyQueuedFirst(t *testing.T) {
+	r := newActorRig(t)
+	h := r.record()
+	for range 3 {
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
+	}
+	r.a.tickTurn()
+	got := kinds(h.all())
+	want := []string{"factProcessed", "factProcessed", "factProcessed", "factTick"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("handled %v, want %v", got, want)
+	}
+}
+
+// A sample never goes before an essential fact. The one queued when the tick fired is the
+// tick's to handle first, then the samples; one posted while the tick's turn runs waits for
+// the drain after the tick, and so do the samples behind it: the tick handles none of them,
+// and the turn that follows takes the essential fact, then the samples.
+func TestActor_TickHandlesNoSampleBeforeAnEssentialFactThatWaits(t *testing.T) {
+	r := newActorRig(t)
+	h := r.record()
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
+	r.a.tickTurn()
+	if got, want := kinds(h.all()), []string{"factChannelLost", "factProcessed", "factTick"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("handled %v at the tick with the essential fact queued before it, want %v", got, want)
+	}
+
+	r = newActorRig(t)
+	var order []string
+	posted := false
+	r.a.setBeforeHandle(func(f fact) {
+		order = append(order, kinds([]fact{f})[0])
+		if !posted {
+			posted = true
+			r.a.postEssential(factChannelReopened{session: sid(1), gen: 2})
+		}
+	})
+	r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+	r.a.postSample(factProcessed{gen: 2, session: sid(1), producer: liveID, taken: r.stamp()})
+	r.a.tickTurn()
+	if got, want := order, []string{"factChannelLost", "factTick"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("handled %v at the tick with an essential fact posted during its turn, want %v", got, want)
+	}
+	r.drainAll()
+	want := []string{"factChannelLost", "factTick", "factChannelReopened", "factProcessed"}
+	if fmt.Sprint(order) != fmt.Sprint(want) {
+		t.Fatalf("handled %v, want %v", order, want)
+	}
+}
+
+// A flood of samples does not hold the tick back: it takes a turn of them, no more, and
+// the rest wait for the turns after it.
+func TestActor_TickIsNotStarvedByAFloodOfSamples(t *testing.T) {
+	r := newActorRig(t)
+	h := r.record()
+	for range samplesPerTurn * 3 {
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: r.stamp()})
+	}
+	r.a.tickTurn()
+	got := kinds(h.all())
+	if len(got) != samplesPerTurn+1 || got[len(got)-1] != "factTick" {
+		t.Fatalf("handled %d facts, the last %q, want %d samples and then the tick", len(got), got[len(got)-1], samplesPerTurn)
+	}
+	if left := len(r.a.samples); left != samplesPerTurn*2 {
+		t.Fatalf("%d samples left, want %d", left, samplesPerTurn*2)
+	}
+}
+
+// ---- a refusal handled before a sample taken earlier
+
+// The API's refusal of a request is an essential fact, and overtakes the samples already
+// queued: it says nothing of the session's queue either way. What decides is the order the
+// session took its deliveries in, which the samples keep. A late delivery taken while a
+// request was awaited and before any replayed message waited behind nothing replayed: the
+// lane recovers what its queue may have dropped once it is on time. One taken after the
+// session spent ten seconds on replayed messages is excused for those ten seconds, and
+// with them its wait is within the limit: nothing is asked.
+func TestActor_RefusalThatOvertakesQueuedSamplesChangesNothingOfTheirOrder(t *testing.T) {
+	for _, replayFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replayed message taken first %v", replayFirst), func(t *testing.T) {
+			r := newActorRig(t)
+			blockRecoveryPosts(r)
+			r.startWith(types.AllMessageInterest, 1)
+			m := r.a.machine
+			producers := []int{liveID, preID, 3}
+			second := func(sessionAlives bool) {
+				r.clock.advance(time.Second)
+				now := r.stamp()
+				for _, p := range producers {
+					r.postAlive(p, true)
+					if sessionAlives {
+						r.a.postSample(factSessionAlive{gen: 1, session: sid(1), producer: p, generatedAt: now.Wall(), taken: now, subscribed: true})
+					}
+				}
+				r.drainAll()
+				r.a.tickTurn()
+			}
+			for _, p := range producers {
+				r.postAlive(p, true)
+			}
+			r.drainAll()
+			for _, tr := range m.tracks {
+				if a := tr.active; a != nil {
+					r.a.postAnswer(a.requestID, nil)
+					r.a.postEssential(factSnapshotComplete{session: sid(1), producer: tr.id, requestID: a.requestID, taken: r.stamp()})
+				}
+			}
+			r.drainAll()
+			for range 30 {
+				second(true)
+			}
+			if m.byID[preID].down {
+				t.Fatal("the prematch producer is not up")
+			}
+			r.postAlive(liveID, false) // a recovery of the live producer goes out
+			r.drainAll()
+			id := m.byID[liveID].active.requestID
+			for range 19 {
+				second(false) // the session takes nothing
+			}
+			replayed := func(taken Stamp) {
+				r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall().Add(-time.Hour), taken: taken, requestID: id})
+			}
+			for range 10 {
+				if replayFirst {
+					replayed(r.stamp()) // the session takes the replay, a message a second
+				}
+				second(false)
+			}
+			now := r.stamp()
+			r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-25 * time.Second), taken: now})
+			if !replayFirst {
+				r.clock.advance(10 * time.Millisecond)
+				replayed(r.stamp())
+			}
+			r.clock.advance(10 * time.Millisecond)
+			r.a.postAnswer(id, errors.New("503")) // the refusal of a request whose snapshot did go out
+			r.drainAll()
+			for range 3 {
+				second(true) // on time
+			}
+			asked := m.byID[preID].active != nil
+			expect(t, asked, !replayFirst, "a recovery of the prematch producer")
+		})
+	}
+}
+
+// ---- the order of a session's samples
+
+// The samples of one session reach the machine in the order the session posted them, also
+// while other sessions post into the same queue at once and the queue overflows: a full
+// queue drops samples, and those it keeps keep their order. The session posts its messages
+// in the order it took them (one pump reports them one at a time) and its alives as it
+// takes them, so the machine meets each in take order, less the ones dropped.
+func TestActor_SamplesOfOneSessionAreHandledInTheOrderItPostedThemUnderLoad(t *testing.T) {
+	r := newActorRig(t)
+	var mu sync.Mutex
+	var seen []time.Duration
+	r.a.setBeforeHandle(func(f fact) {
+		if p, ok := f.(factProcessed); ok && p.session == sid(1) {
+			mu.Lock()
+			seen = append(seen, p.taken.Mono())
+			mu.Unlock()
+		}
+	})
+	r.run()
+	const each = 3 * sampleCapacity
+	var wg sync.WaitGroup
+	for n := 2; n <= 4; n++ {
+		wg.Go(func() {
+			for i := range each {
+				r.a.postSample(factSessionAlive{gen: 1, session: sid(n), producer: liveID, taken: NewStamp(time.Time{}, time.Duration(i))})
+			}
+		})
+	}
+	wg.Go(func() {
+		for i := range each {
+			r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, taken: NewStamp(time.Time{}, time.Duration(i+1))})
+		}
+	})
+	wg.Wait()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(r.a.samples) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	r.stop()
+	if r.a.counters.samplesDropped.Load() == 0 {
+		t.Fatal("the queue never overflowed: the load this test needs did not occur")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("no sample of the session was handled")
+	}
+	for i := 1; i < len(seen); i++ {
+		if seen[i] <= seen[i-1] {
+			t.Fatalf("sample taken at %v handled after one taken at %v", seen[i], seen[i-1])
+		}
+	}
+}
+
+// ---- the samples queued as the actor closes
+
+// A late sample still queued as the actor closes takes the resume point back before what
+// its session's queue may have dropped, also when a completion handled at the close, of a
+// recovery that started later and that the session took after the sample, moved its
+// checkpoint past that.
+func TestActor_LateSampleQueuedAtTheCloseTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, false)
+}
+
+// So does one the actor took off its queue just as the close was signalled: it is the
+// close's, as the samples still queued are.
+func TestActor_LateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, true, false)
+}
+
+// So does one queued while the session's closure waits among the essential facts the close
+// handles: the closure takes the session's lane, and the samples are read before it.
+func TestActor_LateSampleQueuedBehindItsSessionsClosureAtTheCloseTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, true)
+}
+
+func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses bool) {
+	t.Helper()
+	r := newActorRig(t)
+	blockRecoveryPosts(r)
+	r.startWith(types.AllMessageInterest, 1, 2)
+	m := r.a.machine
+	producers := []int{liveID, preID, 3}
+	second := func(sessions ...int) {
+		r.clock.advance(time.Second)
+		now := r.stamp()
+		for _, p := range producers {
+			r.postAlive(p, true)
+			for _, n := range sessions {
+				r.a.postSample(factSessionAlive{gen: r.a.machine.session(sid(n)).gen, session: sid(n), producer: p, generatedAt: now.Wall(), taken: now, subscribed: true})
+			}
+		}
+		r.drainAll()
+		r.a.tickTurn()
+	}
+	complete := func(tr *track, taken Stamp, sessions ...int) {
+		a := tr.active
+		r.a.postAnswer(a.requestID, nil)
+		for _, n := range sessions {
+			r.a.postEssential(factSnapshotComplete{session: sid(n), producer: tr.id, requestID: a.requestID, taken: taken})
+		}
+	}
+	for _, p := range producers {
+		r.postAlive(p, true)
+	}
+	r.drainAll()
+	for _, tr := range m.tracks {
+		if tr.active != nil {
+			complete(tr, r.stamp(), 1, 2)
+		}
+	}
+	r.drainAll()
+	for range 30 {
+		second(1, 2)
+	}
+	finished := m.session(sid(1)).lane(preID).checkpoint
+	for range 15 {
+		second(2) // session 1 takes nothing
+	}
+	// session 2's queue is lost and replaced: a recovery from its own checkpoint, later
+	r.a.postEssential(factChannelLost{session: sid(2), gen: 1})
+	r.a.postEssential(factChannelReopened{session: sid(2), gen: 2})
+	r.drainAll()
+	second(2)
+	tr := m.byID[preID]
+	if tr.active == nil || !tr.active.after.After(finished) {
+		t.Fatalf("no recovery of the prematch producer from after session 1's checkpoint")
+	}
+	// session 1 takes a late message, then the recovery's marker; the marker, an essential
+	// fact, is handled ahead of the sample, which is still queued as the actor closes
+	now := r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-lateBy), taken: now})
+	r.clock.advance(10 * time.Millisecond)
+	complete(tr, r.stamp(), 1, 2)
+	r.a.drainEssential()
+	if tr.active != nil || !r.timestampForRecovery(preID).After(finished) {
+		t.Fatal("the completion did not move the resume point on")
+	}
+	if takenAsTheCloseComes {
+		// the actor takes the sample off its queue, and the close is signalled before it
+		// handles it
+		signalled := false
+		r.a.beforeEssential = func() {
+			if !signalled {
+				signalled = true
+				r.a.signalStop()
+			}
+		}
+		r.a.drainSamples()
+		r.a.beforeEssential = nil
+		expect(t, len(r.a.samples), 0, "the sample is off the queue")
+	}
+	if sessionCloses {
+		r.a.postEssential(factClosed{session: sid(1)})
+	}
+	r.closeBeforeRunning()
+	if got := r.timestampForRecovery(preID); got.After(finished) {
+		t.Fatalf("resume point %s, past session 1's checkpoint %s before its late message", fmtTime(got), fmtTime(finished))
+	}
+}
+
+// ---- another client's replay
+
+// The snapshot_complete of a request another client asked for, routed to this feed too, is
+// no completion of the machine's; but the session took it, and its take ends the time of
+// the replayed message before it.
+func TestActor_MarkerOfAnotherClientsRequestEndsTheTimeOfTheReplayedMessageBeforeIt(t *testing.T) {
+	r := newActorRig(t)
+	blockRecoveryPosts(r)
+	r.startWith(types.AllMessageInterest, 1)
+	m := r.a.machine
+	producers := []int{liveID, preID, 3}
+	for _, p := range producers {
+		r.postAlive(p, true)
+	}
+	r.drainAll()
+	for _, tr := range m.tracks {
+		if a := tr.active; a != nil {
+			r.a.postAnswer(a.requestID, nil)
+			r.a.postEssential(factSnapshotComplete{session: sid(1), producer: tr.id, requestID: a.requestID, taken: r.stamp()})
+		}
+	}
+	r.drainAll()
+	alives := func() {
+		for _, p := range producers {
+			r.postAlive(p, true)
+		}
+		r.drainAll()
+	}
+	now := r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall(), taken: now})
+	r.clock.advance(time.Second)
+	now = r.stamp() // another client's replayed message
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall().Add(-time.Hour), taken: now, requestID: 99999})
+	r.clock.advance(100 * time.Millisecond)
+	if err := r.a.onSnapshotComplete(sid(1), liveID, 99999, r.stamp()); err != nil { // its marker
+		t.Fatal(err)
+	}
+	r.drainAll()
+	for range 19 {
+		r.clock.advance(time.Second)
+		alives()
+	}
+	now = r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-20500 * time.Millisecond), taken: now})
+	r.drainAll()
+	l := m.session(sid(1)).lane(preID)
+	expect(t, l.lateSet && l.genuine, true, "0.1 s of replay excuses no 20.5 s wait")
 }

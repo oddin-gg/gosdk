@@ -438,7 +438,7 @@ func (r *rig) statuses(producerID int) []types.ProducerStatus {
 // a session opening does.
 func (r *rig) openSession(id uuid.UUID, interest types.MessageInterest) {
 	r.mgr.OnClientSessionOpened(id, interest, r.clock.Now())
-	r.mgr.OnFeedChannelRestored(id)
+	r.mgr.OnFeedChannelRestored(id, 1)
 }
 
 // enableEpoch is the producer's enable epoch, as a session reads it with its enabled check;
@@ -462,14 +462,14 @@ func (r *rig) aliveOf(producerID int, subscribed bool) {
 // processed is a live message of the producer, generated now, that the session finished.
 func (r *rig) processed(session uuid.UUID, producerID int) time.Time {
 	now := r.clock.Now()
-	r.mgr.OnMessageProcessed(session, producerID, now.Wall(), now, 0)
+	r.mgr.OnMessageProcessed(session, producerID, now.Wall(), now, 1, 0)
 	return now.Wall()
 }
 
 // snapshotComplete is the session taking the snapshot_complete of the request.
 func (r *rig) snapshotComplete(session uuid.UUID, producerID, requestID int) {
 	r.t.Helper()
-	if err := r.mgr.OnSnapshotCompleteReceived(r.t.Context(), session, producerID, requestID); err != nil {
+	if err := r.mgr.OnSnapshotCompleteReceived(r.t.Context(), session, producerID, requestID, r.clock.Now()); err != nil {
 		r.t.Fatalf("OnSnapshotCompleteReceived: %v", err)
 	}
 }

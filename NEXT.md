@@ -1051,7 +1051,9 @@ type recoveryActor struct {
 
 The actor takes the essential facts first, then the commands, then the samples;
 the lesser queues yield as soon as an essential fact waits, so nothing posted after
-an essential fact is handled before it. It looks at the clock every second.
+an essential fact is handled before it. It looks at the clock every second, and handles
+the samples already queued (a turn of them at most, none while an essential fact waits)
+first, so the look sees a late sample that waits.
 
 The machine models, per producer and per session of the client with a lane, a
 checkpoint (the newest live message or subscribed alive the session finished) and
@@ -1083,6 +1085,166 @@ is achieved structurally instead:
 - **A producer is reported down when its alives stop.** The alive inactivity
   counts from the opening of the feed: a producer that sends no alive within
   `MaxInactivity` of it is reported down with `AliveIntervalViolation`.
+- **The delay gap.** Two things come from the same samples. The producer's status
+  (`checkDelay`: `lane.late`, from `lane.age`, the last sample of every kind, and from
+  taking nothing while alives flow) is as it always was: down for the delay while a
+  lane is late, a recovery's replay included, up when every lane is on time, but for a
+  lane that keeps a late start, which stays down until it is on time on evidence. Where
+  a lane was late from (`lane.lateFrom`, with `lane.lateSet`, by `lateFound`, the earliest
+  kept) and whether the lateness is genuine (`lane.genuine`, never cleared but with the
+  start, when the start goes into a gap) are judged on each delivery by its own take time
+  and generation time:
+  - `observeLate`, run on a live delivery or an alive not held, before it moves the
+    checkpoint and apart from the newest-sample bookkeeping, judges one over `MaxInactivity`
+    old by the producer's clock with the offset fresh (`judge`): it is a possible start at
+    `lane.checkpointAt(taken)`, genuine when its age less `session.replayed.within(wait)`
+    is still over the limit. A delivery counts when it is of the session's current queue (`machine.current`: its generation is
+    later than the newest queue the session was told is gone, `session.deadGen`, and while
+    a reset is under way later than the newest it was told is bound, `session.gen`: the
+    one it knows is being replaced). Each delivery carries the generation of the channel
+    the consumer took it from, and `channelLost`, `channelReopened` and `resetDone` the
+    generation they end or begin, so the order the actor handles them in does not matter.
+    A late delivery of a queue that is gone records nothing, however late it is
+    handled, and neither moves `lane.lastAt` (which is kept monotonic) nor sets an age;
+    its checkpoint, and the recovery it is heard for, move as for any delivery.
+    `lane.evGen` is the newest generation the lane took evidence from: the end of an older
+    queue (`loseLane`) takes none of it away.
+  - `session.replayed` (`replayTime`, machine_replay.go) is the time the session spent on
+    replayed messages, of any producer and any request id, its own requests or not: its
+    queue is one for every producer it receives. A replayed message counts from its take
+    to the session's next take, `maxReplaySpan` (1 s) at most: its next take may be one the
+    machine never hears of (a disabled producer's delivery, an unparsable message), or
+    come after a stall or a lost queue, and one message must not excuse a lateness of any
+    size. The machine hears of the messages in take order (one
+    pump reports them as they settle) but of a held alive, or a marker (an essential fact),
+    possibly before a message taken earlier: those takes are kept (`marks`, at most
+    `replayMarks`, 8, the earliest; the later ones forgotten count as ending a span no
+    later than the earliest of them), and a span ends at the next message, alive not held,
+    or mark, whichever was taken first. Spans less than `replayMergeGap` (1 s) apart are one
+    episode (`episodes`, at most `replayEpisodes`, 8, the oldest forgotten), with the replay
+    time inside; within a wait an episode counts whole when the wait holds it, else no
+    more than the part of its replay that cannot lie outside. Where it cannot tell, it
+    counts less: one recovery more at most, never a loss hidden by it. Requests, answers,
+    markers as markers, and their ends play no part. A marker of a request another client
+    asked for, which the actor drops as a completion, is still posted as a sample of its take
+    (`factForeignMarker`, `foreignMarker`). Times are on the monotonic clock: a
+    message's generation time is taken to it with its own producer's offset.
+  - a held alive (`sessionAlive` with `held`) is judged later, not never (the review's
+    design left it unjudged; judging it errs toward recovering): it may wait behind a replayed message not
+    reported yet: a late one is kept (`lane.held`, at most `maxHeld`, 4, the oldest judged
+    at once beyond) and judged when `session.settled` passes its take (`settle`):
+    `settled` is a take time before which the machine has handled every delivery the
+    session took, moved by a message's report (the pump settles in take order) and by an
+    alive that is not held. Until then `lane.start()` includes the checkpoint it was taken
+    at, and it keeps the producer down for the processing delay (`lane.keepsLateStart`, read
+    by `anyLateStart`).
+  - `lane.start()` is the earliest of the checkpoint, `lateFrom` (genuine or not) and the
+    held alives not judged, so the gap of a lost or replaced queue (`loseLane` reads it
+    before it clears the start), the net's preflight, the earlier-than-checkpoint naming
+    of a request, and the resume point all go back to it;
+    `loseLane` goes back further (`lossStart`), to `checkpointAt` of `session.settled` and
+    of the lane's own last take: a delivery of the lost queue taken before a completion and
+    not reported yet judges nothing once its queue is gone, and a lane that has just turned
+    quiet has no late start until the next tick. The net's window check reads where the
+    reset's own drop starts (`dropStart`: `lossStart` without the late start and the held
+    alives), so it approves a reset only if the recovery after it can repeat what the reset
+    drops; a late start before it is where the queue's limit may have dropped messages
+    already, lost or delivered whether the queue is reset or not, and the recovery after
+    the reset starts there, clamped to the window. For the same reason the asked-start
+    check at the last acceptance leaves out a recovery that started early only for the
+    session's own late start. As the close begins, and again after each essential fact
+    it handles, the actor looks at the lanes that have turned quiet since the last tick
+    (`quietLanesAtClose`) and publishes before the next fact, which may be the session's
+    closure: a fresh alive queued behind stale ones makes a lane quiet that the look at the
+    start did not; an alive left unhandled at the deadline takes the point back to where
+    the lanes it would make quiet were late from. The resume point is published after
+    every fact, and as the actor closes it reads the samples it holds, the one it took off
+    the queue as the close was signalled (`takenAtClose`) and those still queued, before
+    the essential facts left (sessions' closures, which take their lanes, among them): a
+    late live delivery or alive
+    among them (`sampleAtClose`, judged with no replay excused) takes the point back, so a
+    completion handled ahead of them cannot carry it past what they show. A completion
+    moves the lane's checkpoint (`lane.jumps`): a delivery taken before one or several and
+    handled after starts from the checkpoint the earliest of them moved; a jump is kept
+    until `session.settled` passes it and the lane has taken something after it (`lastAt`,
+    for the quiet lane's start), at most `maxJumps` (8) of them, the two oldest joined
+    beyond (an earlier start, never a later one).
+  - a lane that took nothing while alives flow, on a bound queue, for longer than the limit
+    since its last delivery, a request awaited or not: a possible start at the checkpoint
+    it had at that last take (`checkpointAt(lastAt)`), genuine when the silence less the
+    replay time in it (`replayed.until`, which counts the replayed message the session is
+    on now, up to a mark already heard of after it, as a closed span ends) is still over the
+    limit.
+
+  It keeps the earliest start while the lane stays late (`lane.lateAt`, when it was last
+  found late); no gap opens and nothing is asked. When the lane is judged on time again
+  with a start that is not genuine, every late delivery of the spell was explained by
+  replay traffic: the start is dropped (`dropLateStart`), at the tick or at a request for
+  another reason, and the producer comes up as before. With a genuine one, `lateAgain` opens an ordinary gap from
+  `lateFrom` through `openGap` (joined, earliest start, a new number, so no recovery in
+  flight covers it), flagged `fromLate`; the evidence is a sample on the lane's queue
+  taken after it was last found late, within the limit, with the clock offset fresh (a
+  lapsed offset, an older age, or a snapshot message is none). The producer then stays
+  down with `causeProcessingDelay` (the flag `delayed` clears) until `complete()` brings
+  it up with `causeRecoveryCompleted`, the same public reason as `causeDelayStabilized`.
+  A lane judged on time with no start set is brought up as before, with no recovery.
+  Nothing opens while the feed closes, but `lateFrom` is still set and lowers the resume
+  point (`lane.start()`, in `resumePoint`). `lane.start()`, the checkpoint or the earlier
+  `lateFrom`, is also where the net's preflight gap starts and what `loseLane` takes into
+  the gap (reset, lost channel, lost connection), which then clears `lateFrom`. A
+  producer disabled keeps `lateFrom`; the tick skips it, and the gap opens once it is enabled and judged on time. The net is not
+  held back by a late lane: there is no gap to hold it. At most one recovery of what a
+  lane's lateness may have dropped is asked for each `delayRecoveryEvery` x `MaxInactivity`
+  (60 s by default) per producer, whatever becomes of it: `request` sets
+  `track.delayNotBefore` when the recovery it sends covers a `fromLate` gap, and
+  `checkDelay` opens a lane's gap (`lateAgain`) only from that time, and `maybeRequest` holds
+  back (`delayHeld`) any request while every gap the producer has is such a delay-only gap
+  (`gap.onlyLate`) and the time is not up, a retry after a refusal included, or the lane of
+  one is quiet now (`machine.quiet`): a silence crosses the limit between two ticks, and a
+  request then (an alive, a completion) would go into the stalled queue before the next tick
+  takes the gap back; a gap of any other
+  cause is not held and takes the delay gap with it. A retained late start takes an up
+  producer down for the processing delay (`checkDelay`), the same predicate (`anyLateStart`)
+  that keeps it down. Until then the lane
+  keeps its late start (no gap is held open, so the net is not held back), the producer
+  stays down for the processing delay (`held`), and a lane seen late again just keeps the
+  start. A recovery that goes out for another reason inside the minute opens the gap of a
+  lane that is on time on evidence first (`request`), and covers it. No failure count and
+  no backoff come from lateness; a delay recovery that fails (refusal, no
+  snapshot_complete) is any failed recovery. A gap that only a lane's lateness opened (`gap.onlyLate`) and
+  nothing has asked for goes back into the late start whenever the lane is seen late
+  (`seenLate`: a sample of age over the limit, or `lane.late` at the tick, whether or not
+  the sample is genuine; it also advances `lane.lateAt` of a lane that keeps a late start,
+  quiet or excused included, so only a later sample releases it), genuine as the spell that
+  opened it was, so a request that waited for its backoff or for the recovery in flight is
+  not sent into the renewed backlog; a gap another reason joined stays, and so does one a
+  recovery in flight covers. A late start folded into a gap the safety net opened for its
+  reset (from the lane's start, so from the late start too) keeps that gap the net's, so
+  the net's own request does not cancel its reset; the gap, `fromLate`, keeps the producer
+  down meanwhile, and a reset not made (`dropPending`) keeps it: as the gap of the net's
+  preflight while that recovery is in flight (its marker may be what cancelled the reset),
+  which its completion closes, else back in the lane's late start (`lateFound`, genuine),
+  not deleted with the net's part and not a gap that a request before the next tick could
+  send into the backlog of a lane late again; `delayHeld` holds a delay gap no recovery
+  claims while its lane keeps a late start beside it. `lateAgain` records the start it
+  uses as the lane's `lossFrom`, as a lost queue does, so a seed the client sets before
+  the first recovery completed does not move it.
+  The lateness of a delivery is the message's own timestamp against the producer's clock:
+  a message stamped long before it is published looks late, and leads to one recovery of
+  the producer when the lane is next on time. The feed is trusted to stamp its messages,
+  as everywhere else in the machine; at most one such recovery follows each completion
+  plus the window (about one a minute), and one inside the window waits for the backoff.
+- **The asked-start check at the last acceptance.** A recovery the net asked for whose
+  start (`a.after`) lies within the margin of the window's edge at the last acceptance
+  cancels the reset, but only one that started before the session's checkpoint when it
+  was asked for (`a.earlier`, recorded per awaiting session by `earlierThanCheckpoints`:
+  a client's rewind, or an earlier gap of the producer). One from the checkpoint covers
+  what came after it; one from where the session was first found late is reset all the
+  same, as the window check at the start leaves the late start out. The recoveries that
+  then finish clear the client's timestamp once they complete; a recovery that fails or is given up keeps it.
+  Limit: a recovery whose replay exceeds the broker queue's max-length plus
+  `WithAMQPPrefetch` is itself cut at the head by the broker's drop-head, and a queue
+  limit that keeps the age under `MaxInactivity` is not seen.
 
 ### Reliable per-request completion
 

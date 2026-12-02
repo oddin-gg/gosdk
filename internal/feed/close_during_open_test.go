@@ -67,8 +67,8 @@ type lifecycleHooks struct {
 }
 
 func (h *lifecycleHooks) install(c *ChannelConsumer) {
-	c.SetChannelLostHook(func(types.MessageInterest, time.Time) { h.lost.Add(1) })
-	c.SetChannelRestoredHook(func() { h.restored.Add(1) })
+	c.SetChannelLostHook(func(types.MessageInterest, time.Time, uint64) { h.lost.Add(1) })
+	c.SetChannelRestoredHook(func(uint64) { h.restored.Add(1) })
 	c.SetConsumerGoneHook(func() { h.gone.Add(1) })
 }
 

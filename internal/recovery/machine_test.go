@@ -195,13 +195,13 @@ func TestMachine_MessageFromTheProducersFutureMovesNeitherResumePointNorRecovery
 		f.m.alive(pre, producerNow, producerNow, f.stamp(), true)
 		// one message stamped an hour ahead: a component's fast clock, or a bad value
 		ahead := producerNow.Add(time.Hour)
-		f.m.processed(sid(1), pre, ahead, ahead, f.stamp(), 0)
+		f.m.processed(sid(1), f.gen(1), pre, ahead, ahead, f.stamp(), 0)
 		cp, _ := f.checkpoint(1, pre)
 		expectTime(t, cp, ahead, "the checkpoint keeps it")
 		got, _ := f.resume(pre)
 		expectTime(t, got, producerNow, "the resume point, with an offset of "+offset.String())
 
-		f.m.connectionDown()
+		f.connectionDown()
 		f.clock.advance(10 * time.Second)
 		f.m.connectionUp()
 		producerNow = f.now().Add(-offset)
@@ -247,7 +247,7 @@ func TestMachine_AliveWithoutAPositiveTimestampMovesNeitherResumePointNorRecover
 		expect(t, len(f.snapshots(pre)), before, "recoveries after an unsubscribed alive stamped "+fmtTime(stamp))
 		expectDown(t, f, pre, false, "after the unsubscribed alive")
 
-		f.m.connectionDown()
+		f.connectionDown()
 		f.clock.advance(10 * time.Second)
 		f.m.connectionUp()
 		f.alive(pre)
@@ -296,11 +296,11 @@ func TestMachine_LossToldBeforeAColdStartLeavesTheFirstRecoveryAtTheIntervalBefo
 // lose is the connection, or session 1's channel, lost and back, before the feed starts.
 func (f *feed) lose(loss string) {
 	if loss == "connection" {
-		f.m.connectionDown()
+		f.connectionDown()
 		return
 	}
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 }
 
 // RecoveryMachineTest: nothingIsAskedForBeforeStartOrWithoutASessionToReceiveIt
@@ -426,15 +426,15 @@ func TestMachine_CheckpointIsTheMostRecentLiveMessageOrSubscribedAliveTheSession
 		got, _ := f.checkpoint(1, pre)
 		expectTime(t, got, want, what)
 	}
-	f.m.processed(sid(1), pre, at.Add(-10*time.Second), at.Add(-10*time.Second), f.stamp(), 0)
+	f.m.processed(sid(1), f.gen(1), pre, at.Add(-10*time.Second), at.Add(-10*time.Second), f.stamp(), 0)
 	check(at.Add(-10*time.Second), "a live message")
-	f.m.processed(sid(1), pre, at.Add(-50*time.Second), at.Add(-50*time.Second), f.stamp(), 0)
+	f.m.processed(sid(1), f.gen(1), pre, at.Add(-50*time.Second), at.Add(-50*time.Second), f.stamp(), 0)
 	check(at.Add(-10*time.Second), "an older message")
-	f.m.processed(sid(1), pre, at, at, f.stamp(), f.lastSnapshot(pre).requestID)
+	f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), f.lastSnapshot(pre).requestID)
 	check(at.Add(-10*time.Second), "a snapshot message")
-	f.m.sessionAlive(sid(1), pre, at.Add(-5*time.Second), at.Add(-5*time.Second), f.stamp(), false, false)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at.Add(-5*time.Second), at.Add(-5*time.Second), f.stamp(), false, false)
 	check(at.Add(-10*time.Second), "an unsubscribed alive")
-	f.m.sessionAlive(sid(1), pre, at.Add(-5*time.Second), at.Add(-5*time.Second), f.stamp(), true, false)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at.Add(-5*time.Second), at.Add(-5*time.Second), f.stamp(), true, false)
 	check(at.Add(-5*time.Second), "a subscribed alive")
 	other, _ := f.checkpoint(1, live)
 	expectTime(t, other, requestedAt, "the other producer")
@@ -445,12 +445,12 @@ func TestMachine_MessageStampedAheadOfItsProducerMovesTheCheckpointOnlyToItsMark
 	f := upWith(t, all)
 	f.clock.advance(time.Minute)
 	at := f.now()
-	f.m.processed(sid(1), pre, at.Add(10*time.Minute), at, f.stamp(), 0)
+	f.m.processed(sid(1), f.gen(1), pre, at.Add(10*time.Minute), at, f.stamp(), 0)
 	cp, _ := f.checkpoint(1, pre)
 	expectTime(t, cp, at, "the checkpoint")
 
 	f.clock.advance(10 * time.Second)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.clock.advance(10 * time.Second)
 	f.m.connectionUp()
 	f.alive(pre)
@@ -462,12 +462,12 @@ func TestMachine_SessionAliveStampedAheadOfItsProducerMovesTheCheckpointOnlyToIt
 	f := upWith(t, all)
 	f.clock.advance(time.Minute)
 	at := f.now()
-	f.m.sessionAlive(sid(1), pre, at.Add(10*time.Minute), at, f.stamp(), true, false)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at.Add(10*time.Minute), at, f.stamp(), true, false)
 	cp, _ := f.checkpoint(1, pre)
 	expectTime(t, cp, at, "the checkpoint")
 
 	f.clock.advance(10 * time.Second)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.clock.advance(10 * time.Second)
 	f.m.connectionUp()
 	f.alive(pre)
@@ -495,7 +495,7 @@ func TestMachine_MessageNotAheadOfItsProducerMovesTheCheckpointToItsOwnStamp(t *
 	f.processed(1, pre, at.Add(-10*time.Second), 0)
 	cp, _ := f.checkpoint(1, pre)
 	expectTime(t, cp, at.Add(-10*time.Second), "after a message")
-	f.m.sessionAlive(sid(1), pre, at.Add(-5*time.Second), at.Add(-5*time.Second), f.stamp(), true, false)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at.Add(-5*time.Second), at.Add(-5*time.Second), f.stamp(), true, false)
 	cp, _ = f.checkpoint(1, pre)
 	expectTime(t, cp, at.Add(-5*time.Second), "after an alive")
 }
@@ -515,7 +515,7 @@ func TestMachine_LostConnectionRecoversFromTheOldestCheckpointOfTheSessionsThatR
 	f.processed(1, live, at.Add(-5*time.Second), 0)
 	f.processed(3, live, at.Add(-2*time.Second), 0)
 
-	f.m.connectionDown()
+	f.connectionDown()
 	down := f.lastStatus(pre)
 	expect(t, down.cause, causeConnectionLost, "cause")
 	expect(t, down.reason(), types.ConnectionDownProducerStatusReason, "reason")
@@ -672,7 +672,7 @@ func TestMachine_GapOlderThanTheCheckpointHoldsTheResumePointUntilItsRecoveryCom
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
 	lost := f.now()
-	f.m.connectionDown()
+	f.connectionDown()
 	got, _ := f.resume(pre)
 	expectTime(t, got, lost, "after the loss")
 
@@ -825,8 +825,8 @@ func TestMachine_TriggersWhileARecoveryIsInFlightJoinItAndWhatOpenedSinceAsksFor
 	f.accept(r)
 	// another session loses its channel: the producer still has what the recovery is sending
 	f.open(2, all)
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	expectCalls(t, f, pre, 2, "one in flight at a time")
 
 	f.snapshotComplete(1, pre, r.requestID)
@@ -919,7 +919,7 @@ func TestMachine_LostConnectionGivesUpTheRecoveryInFlightWhoseSnapshotWentWithTh
 	f.alive(pre)
 	lost := f.lastSnapshot(pre)
 	f.accept(lost)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	again := f.lastSnapshot(pre)
@@ -951,11 +951,11 @@ func TestMachine_SessionsLostChannelRecoversFromItsCheckpointAndGivesUpARecovery
 	f.accept(waiting)
 	f.snapshotComplete(1, pre, waiting.requestID)
 
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	expect(t, f.lastStatus(pre).cause, causeChannelLost, "cause")
 	f.alive(pre)
 	expect(t, f.lastSnapshot(pre).requestID, waiting.requestID, "nothing asked for before the new channel is bound")
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	again := f.lastSnapshot(pre)
 	expect(t, again.requestID != waiting.requestID, true, "asked for again")
 	expectTime(t, again.after, at.Add(-30*time.Second), "from the session's checkpoint")
@@ -974,7 +974,7 @@ func TestMachine_LostChannelHoldsTheRecoveryOfItsSessionsProducersUntilItsNewOne
 	f.bothUp(1, 2)
 	before := len(f.out.calls)
 
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	for range 6 {
 		f.clock.advance(10 * time.Second)
 		f.alive(pre)
@@ -984,12 +984,12 @@ func TestMachine_LostChannelHoldsTheRecoveryOfItsSessionsProducersUntilItsNewOne
 	// the prematch producer is not session 2's: nothing held it, and nothing was missing
 	expectDown(t, f, pre, false, "the prematch producer")
 
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	expectCalls(t, f, live, 2, "at once, the alives being recent")
 	f.complete(f.lastSnapshot(live), 1, 2)
 	expectDown(t, f, live, false, "after the completion")
 	// a second report of the same new channel changes nothing
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	expectCalls(t, f, live, 2, "after a second report")
 }
 
@@ -1100,10 +1100,10 @@ func TestMachine_ClientsAliveOnlySessionReceivesNoProducer(t *testing.T) {
 	expect(t, ok, false, "a lane of the alive-only session")
 
 	statuses := len(f.out.statuses)
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	expectDown(t, f, pre, false, "after its channel was lost")
 	expect(t, len(f.out.statuses), statuses, "status changes")
-	f.m.channelReopened(sid(2))
+	f.reopened(2)
 	expectCalls(t, f, pre, 1, "recoveries")
 }
 
@@ -1113,8 +1113,8 @@ func TestMachine_ChannelOfNoSessionOpensNoGap(t *testing.T) {
 	f := upWith(t, all)
 	statuses := len(f.out.statuses)
 	calls := len(f.out.calls)
-	f.m.channelLost(sid(99))
-	f.m.channelReopened(sid(99))
+	f.lost(99)
+	f.reopened(99)
 	expect(t, len(f.out.statuses), statuses, "status changes")
 	expect(t, len(f.out.calls), calls, "requests")
 	expect(t, f.m.hasGaps(f.m.byID[pre]), false, "gaps")
@@ -1163,12 +1163,12 @@ func TestMachine_SessionThatClosesLeavesTheCompletionsAndTheCheckpointsAtOnce(t 
 
 	// the closed session's checkpoint no longer holds a recovery back
 	f.processed(1, pre, f.now(), 0)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	expectTime(t, f.lastSnapshot(pre).after, f.now(), "the recovery's start")
 	// a late fact of the closed session changes nothing
-	f.m.processed(sid(2), pre, time.UnixMilli(1), time.UnixMilli(1), f.stamp(), 0)
+	f.m.processed(sid(2), f.gen(2), pre, time.UnixMilli(1), time.UnixMilli(1), f.stamp(), 0)
 	f.snapshotComplete(2, pre, f.lastSnapshot(pre).requestID)
 	expectDown(t, f, pre, true, "after a late fact of the closed session")
 }
@@ -1180,8 +1180,8 @@ func TestMachine_ProducerDownOnlyForAClosedSessionsGapComesBack(t *testing.T) {
 	f.startFeed()
 	f.bothUp(1)
 	f.open(2, prematch)
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	f.alive(pre)
 	expectCalls(t, f, pre, 2, "recoveries for session 2's gap")
 	f.refuse(f.lastSnapshot(pre))
@@ -1219,8 +1219,8 @@ func TestMachine_ProducerDownOnlyForASessionsGapStaysDownAsTheFeedCloses(t *test
 	f.startFeed()
 	f.bothUp(1)
 	f.open(2, prematch)
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	f.alive(pre)
 	f.refuse(f.lastSnapshot(pre))
 	expectDown(t, f, pre, true, "after the refusal")
@@ -1238,7 +1238,7 @@ func TestMachine_ClosingTheLastSessionWhileTheConnectionIsDownKeepsTheProducerDo
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.close(1)
 	expectDown(t, f, pre, true, "while the connection is down")
 	// no gap is left and nothing is in flight, yet the tick must not bring it up
@@ -1296,8 +1296,8 @@ func TestMachine_RecoveryThatFailsWithNothingLeftToRecoverBringsTheProducerUp(t 
 	f.startFeed()
 	f.bothUp(1)
 	f.open(2, prematch)
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	f.alive(pre)
 	r := f.lastSnapshot(pre)
 	// the session it was for closes while it is in flight, then it is refused
@@ -1406,8 +1406,8 @@ func TestMachine_CausesSharingAPublicReasonRaiseOnePublicEventAndACauseEventEach
 	f.bothUp(1)
 	seen := len(f.statusesOf(pre))
 
-	f.m.connectionDown()
-	f.m.channelLost(sid(1))
+	f.connectionDown()
+	f.lost(1)
 	f.unsubscribed(pre)
 	changes := f.statusesOf(pre)[seen:]
 	var public []statusCause
@@ -1437,7 +1437,7 @@ func TestMachine_DisabledProducerIsNotRecoveredAndAnUnknownOneIsCounted(t *testi
 	f.alive(live)
 	f.unsubscribed(live)
 	f.m.alive(9, f.now(), f.now(), f.stamp(), true)
-	f.m.processed(sid(1), 9, f.now(), f.now(), f.stamp(), 0)
+	f.m.processed(sid(1), f.gen(1), 9, f.now(), f.now(), f.stamp(), 0)
 	expect(t, len(f.out.calls), 0, "requests")
 	expect(t, len(f.out.statuses), 0, "status changes")
 	expect(t, f.m.counters.unknownProducers, 2, "unknown producers")
@@ -1466,7 +1466,7 @@ func TestMachine_RewindFoldsIntoTheNextRequestAndTheResumePointAndClosesOnACover
 	expectTime(t, got, rewound, "the resume point after the rewind")
 
 	// a request that something else asks for starts at the rewind
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	r := f.lastSnapshot(pre)
@@ -1602,7 +1602,7 @@ func TestMachine_RewindSetAgainToTheSamePointDoesNotOutliveTheRecoveryThatCovere
 	f.live(1, pre, 0)
 	rewound := f.now().Add(-time.Hour)
 	f.m.rewind(pre, rewound)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	r := f.lastSnapshot(pre)
@@ -1625,7 +1625,7 @@ func TestMachine_SecondEarlierRewindLowersTheStartOfTheNextRequest(t *testing.T)
 	earlier := f.now().Add(-2 * time.Hour)
 	f.m.rewind(pre, earlier)
 	f.m.rewind(pre, f.now().Add(-90*time.Minute)) // later than the lowest: no change
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	expectTime(t, f.lastSnapshot(pre).after, earlier, "the next request's start")
@@ -1655,7 +1655,7 @@ func TestMachine_NoLaneProducerIsNotTakenDownByALostConnection(t *testing.T) {
 	f.open(1, aliveOne)
 	f.startFeed()
 	f.alive(pre)
-	f.m.connectionDown()
+	f.connectionDown()
 	expectDown(t, f, pre, false, "after the connection went down")
 	f.m.connectionUp()
 	expectDown(t, f, pre, false, "after it is back")
@@ -1701,7 +1701,7 @@ func TestMachine_LostChannelOfASessionNotReceivingTheProducerHoldsNothingOfIt(t 
 	f.open(2, liveOnly)
 	f.startFeed()
 	f.bothUp(1, 2)
-	f.m.channelLost(sid(2))
+	f.lost(2)
 	f.unsubscribed(pre)
 	expectCalls(t, f, pre, 2, "the prematch producer is asked for at once")
 }
@@ -1782,7 +1782,7 @@ func TestMachine_RefusedRequestAfterTheSessionsClosedAtShutdownBringsNoProducerU
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	r := f.lastSnapshot(pre)
 	f.m.beginClosing()
@@ -1800,7 +1800,7 @@ func TestMachine_ConnectionBackAfterTheSessionsClosedAtShutdownBringsNoProducerU
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.beginClosing()
 	f.close(1)
 	told := len(f.out.statuses)
@@ -1831,8 +1831,8 @@ func TestMachine_SessionOpenedWithAnEarlierReadingStartsItsLaneAtTheReading(t *t
 	expectTime(t, cp, reading.Wall(), "the lane starts at the reading, not at the handling")
 	expectDown(t, f, pre, false, "no gap yet")
 
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	f.alive(pre)
 	r := f.lastSnapshot(pre)
 	expectTime(t, r.after, reading.Wall(), "the recovery starts at the reading")
@@ -1847,7 +1847,7 @@ func TestMachine_RefusalOfAnEarlierRequestLeavesTheNewerOneAlone(t *testing.T) {
 	f.startFeed()
 	f.alive(pre)
 	first := f.lastSnapshot(pre)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	second := f.lastSnapshot(pre)
 	if second.requestID == first.requestID {
@@ -1872,7 +1872,7 @@ func TestMachine_LateSuccessOfAnEarlierRequestDoesNotAcceptTheNewerOne(t *testin
 	f.startFeed()
 	f.alive(pre)
 	first := f.lastSnapshot(pre)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	second := f.lastSnapshot(pre)
 	infos := len(f.out.infos)
@@ -1939,12 +1939,12 @@ func TestMachine_SnapshotRecoveryThatLeavesFlightIsToldToTheOutboxOnce(t *testin
 	f.complete(first, 1)
 	expect(t, fmt.Sprint(f.out.ended), fmt.Sprint([]int{first.requestID}), "ended after the completion")
 
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	lost := f.lastSnapshot(pre)
 	f.accept(lost)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	again := f.lastSnapshot(pre)
@@ -1964,7 +1964,7 @@ func TestMachine_SessionAliveWhileAMessageIsHeldIsHeardButMovesNoCheckpoint(t *t
 	f.clock.advance(10 * time.Second)
 	at := f.now()
 	taken := f.stamp()
-	f.m.sessionAlive(sid(1), pre, at, at, taken, true, true)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, taken, true, true)
 	f.m.publishResumePoints()
 	got, _ := f.checkpoint(1, pre)
 	expectTime(t, got, before, "the checkpoint after an alive with a message held")
@@ -1975,7 +1975,7 @@ func TestMachine_SessionAliveWhileAMessageIsHeldIsHeardButMovesNoCheckpoint(t *t
 
 	f.clock.advance(10 * time.Second)
 	next := f.now()
-	f.m.sessionAlive(sid(1), pre, next, next, f.stamp(), true, false)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, next, next, f.stamp(), true, false)
 	f.m.publishResumePoints()
 	got, _ = f.checkpoint(1, pre)
 	expectTime(t, got, next, "the checkpoint after the next alive")

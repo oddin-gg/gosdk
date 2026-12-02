@@ -130,8 +130,8 @@ func TestDiscardOrder_LateMessagesOfADroppedRecoveryPutOffTheReplacementWhatever
 			f.startFeed()
 			f.bothUp(1, 2)
 			f.advance(5 * time.Second)
-			f.m.channelLost(sid(1))
-			f.m.channelReopened(sid(1))
+			f.lost(1)
+			f.reopened(1)
 			f.alive(live)
 			r := f.lastSnapshot(live)
 			if ending == "the drop" {
@@ -172,8 +172,8 @@ func TestDiscardOrder_LateMessagesOfADroppedEventRecoveryThatCompletedPutOffALat
 	delete(f.cat.disabled, live)
 	f.snapshotComplete(2, live, id)
 	f.expectEnded(id, types.RecoveryStatusCompleted)
-	f.m.channelLost(sid(2))
-	f.m.channelReopened(sid(2))
+	f.lost(2)
+	f.reopened(2)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.accept(r)
@@ -194,9 +194,9 @@ func olderGapClosedNewerSessionAwaited(t *testing.T) (*feed, snapshotRequest) {
 	f.startFeed()
 	f.bothUp(1, 2)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelReopened(sid(1))
+	f.reopened(1)
 	r := f.lastSnapshot(live)
 	if f.inFlight(live) != r.requestID {
 		t.Fatal("no live recovery in flight")
@@ -232,8 +232,8 @@ func TestDiscardOrder_DropHandledAfterTheRecoveryEndedIsTheSameAsBefore(t *testi
 				}
 				switch ending {
 				case "channel lost":
-					f.m.channelLost(sid(2))
-					f.m.channelReopened(sid(2))
+					f.lost(2)
+					f.reopened(2)
 					delete(f.cat.disabled, live)
 				case "timed out":
 					delete(f.cat.disabled, live)

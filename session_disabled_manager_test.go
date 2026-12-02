@@ -99,7 +99,8 @@ func newDisabledProducerFixture(t *testing.T) *disabledProducerFixture {
 		sessionID:                uuid.New(),
 	}
 	mgr.OnClientSessionOpened(o.sessionID, types.AllMessageInterest, o.stamp())
-	mgr.OnFeedChannelRestored(o.sessionID)
+	// the queue bound is of the generation the deliveries below carry, the zero one
+	mgr.OnFeedChannelRestored(o.sessionID, 0)
 	alive := func() {
 		now := o.stamp()
 		// as the session reads it with its enabled check
@@ -161,7 +162,7 @@ func TestSession_DisabledMarkerTakesTheSessionOutOfTheRecoveryAndAReplacementBri
 	if !f.isDown() {
 		t.Fatal("the producer is up before the replacement recovery completed")
 	}
-	if err := f.mgr.OnSnapshotCompleteReceived(t.Context(), f.o.sessionID, 1, second); err != nil {
+	if err := f.mgr.OnSnapshotCompleteReceived(t.Context(), f.o.sessionID, 1, second, f.o.stamp()); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	waitUntil(t, "the producer up", func() bool { return !f.isDown() })
@@ -184,7 +185,7 @@ func TestSession_RecoveryMessageDroppedWhileDisabledAndMarkerAfterEnablingDoesNo
 	if !f.isDown() {
 		t.Fatal("the producer is up on a recovery whose messages were dropped")
 	}
-	if err := f.mgr.OnSnapshotCompleteReceived(t.Context(), f.o.sessionID, 1, second); err != nil {
+	if err := f.mgr.OnSnapshotCompleteReceived(t.Context(), f.o.sessionID, 1, second, f.o.stamp()); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	waitUntil(t, "the producer up", func() bool { return !f.isDown() })

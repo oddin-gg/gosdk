@@ -229,29 +229,186 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 	return false
 }
 
-// checkDelay says whether a session processes the producer late: its last
-// sample older than the maximum inactivity, or nothing taken for that long
-// while alives say the producer sends. Each session is judged by what it took
-// itself. A session that has taken nothing yet counts as on time. Late takes an
-// up producer down, without a recovery; on time again brings it back.
+// observeLate judges a live delivery, or an alive not held, that the session took on its
+// current queue: older than the maximum inactivity when the session took it, by the
+// producer's clock, it is late (judge). It runs before the delivery moves the lane's
+// checkpoint, and whatever newer sample has been judged, so that the start is what the
+// session had finished before it, and no on-time alive taken meanwhile hides it.
+func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp) {
+	if !m.offsetFresh(t, m.mono()) {
+		return
+	}
+	m.judge(s, l, t, t.producerNow(taken).Sub(generatedAt), taken.mono)
+}
+
+// holdLate keeps a late alive held behind a message not reported yet, to be judged once the
+// session reports something taken after it (settle). Beyond maxHeld the oldest is judged at
+// once, with the replay time known then: possibly less than there was.
+func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp) {
+	if !m.offsetFresh(t, m.mono()) {
+		return
+	}
+	age := t.producerNow(taken).Sub(generatedAt)
+	if age <= m.settings.maxInactivity {
+		return
+	}
+	l.held = append(l.held, heldLate{at: taken.mono, age: age})
+	if len(l.held) > maxHeld {
+		h := l.held[0]
+		l.held = l.held[1:]
+		m.judge(s, l, t, h.age, h.at)
+	}
+}
+
+// judge says what a delivery the session took at at, age old, tells of the lane's queue.
+// Late, it is a possible start of what the queue may have dropped: the checkpoint the lane
+// had when it was taken, completions since accounted for (checkpointAt). It is genuine when
+// the wait, less the time the session spent on replayed messages in it, is still longer
+// than the limit: the queue was behind on its own. Every delivery counts, of whichever
+// producer's replay it waited behind; nothing it is judged by is taken back later.
+func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration) {
+	limit := m.settings.maxInactivity
+	if age <= limit {
+		return
+	}
+	genuine := age-s.replayed.within(at-age, at) > limit
+	m.lateFound(t, l, l.checkpointAt(at), at, genuine)
+}
+
+// sampleAtClose is a sample the actor still held as it closed, not handled: a late live
+// delivery or alive of a session's current queue among them is a start of its lane, judged
+// as though nothing replayed were in its wait, so that the resume point published does not
+// pass what the queue may have dropped before it. The checkpoint the lane had when it was
+// taken accounts for a completion handled ahead of it.
+func (m *machine) sampleAtClose(f fact) {
+	var (
+		id          uuid.UUID
+		gen         uint64
+		producerID  int
+		generatedAt time.Time
+		taken       Stamp
+	)
+	switch f := f.(type) {
+	case factProcessed:
+		if f.requestID != 0 {
+			return
+		}
+		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
+	case factSessionAlive:
+		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
+	default:
+		return
+	}
+	s, t, l := m.laneOf(id, producerID)
+	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) || !m.offsetFresh(t, m.mono()) {
+		return
+	}
+	if t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
+		m.lateFound(t, l, l.checkpointAt(taken.mono), taken.mono, true)
+	}
+}
+
+// lateFound says the lane is late where its queue may have lost messages to a queue
+// length limit: it keeps from, the earliest while it stays late, or turns late again
+// before it was used; at the time at, on the monotonic clock; genuine says the queue was
+// behind on its own (see lane.genuine), and is never taken back. A lane with a gap that
+// only its lateness opened and nothing has asked for yet takes it back into the start: a
+// recovery sent into the renewed backlog could be cut from the queue with it. That gap
+// came of a genuine spell, and the start stays one.
+func (m *machine) lateFound(t *track, l *lane, from time.Time, at time.Duration, genuine bool) {
+	if g := l.gap; g != nil && g.onlyLate && !(t.active != nil && g.seq <= t.active.covers) {
+		from = earlierOf(from, g.from)
+		l.gap = nil
+		genuine = true
+	}
+	if l.lateSet {
+		l.lateFrom = earlierOf(l.lateFrom, from)
+	} else {
+		l.lateSet, l.lateFrom = true, from
+	}
+	l.genuine = l.genuine || genuine
+	l.lateAt = max(l.lateAt, at)
+}
+
+// seenLate says the lane's last sample shows it late, at the time at on the monotonic
+// clock, whether or not that sample may set a new start (it may have been queued behind
+// a replay): a gap that only its lateness opened and nothing has asked for goes back into
+// the late start, as a request for it would reach the backlog the lane has just seen.
+func (m *machine) seenLate(t *track, l *lane, at time.Duration) {
+	if l.lateSet {
+		// a late start kept is released only by a sample taken after the lane was last
+		// found late, whether or not that finding may set a start
+		l.lateAt = max(l.lateAt, at)
+	}
+	if g := l.gap; g != nil && g.onlyLate && !(t.active != nil && g.seq <= t.active.covers) {
+		// the gap is taken back, genuine as it was (lateFound)
+		m.lateFound(t, l, g.from, at, false)
+	}
+}
+
+// checkDelay says whether a session processes the producer late: its last sample
+// older than the maximum inactivity, or nothing taken for that long while alives say
+// the producer sends. Each session is judged by what it took itself. A session that
+// has taken nothing yet counts as on time. Late takes an up producer down; on time
+// again brings it back. That is the producer's status, on every sample, a recovery's
+// replay included.
+//
+// Where a lane was late from is kept by observeLate, from the deliveries that prove it,
+// and here by a lane that takes nothing while alives flow on a bound queue for longer than
+// the limit since its last delivery: from the checkpoint it had then. That silence is
+// genuine when it outlasts the limit with the time the session spent on replayed messages
+// taken out. No gap opens, and nothing is asked, while it is late: a recovery then would
+// land behind the backlog, and could be dropped from the queue with it. The lane opens a
+// gap from there when it is on time again, on the evidence of a sample taken on its queue
+// within the limit with the producer's clock offset fresh, if the start is genuine; one
+// that is not, every late delivery of it explained by replay traffic, is dropped then.
+// Without that evidence it stays as it is. The producer then stays down until the
+// recovery of it completes.
 func (m *machine) checkDelay(t *track, mono time.Duration) {
 	limit := m.settings.maxInactivity
 	delayed := false
+	opened := false
+	held := false
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
 			continue
 		}
-		if (l.hasAge && l.age > limit && m.offsetFresh(t, mono)) ||
-			(l.taken && mono-l.lastAt > limit && m.aliveRecent(t, mono)) {
+		fresh := m.offsetFresh(t, mono)
+		quiet := m.quiet(t, l, mono)
+		l.late = (l.hasAge && l.age > limit && fresh) || quiet
+		if l.late {
+			m.seenLate(t, l, mono)
+		}
+		if quiet && m.bound(s) {
+			// what the session spent on replayed messages meanwhile explains that much of
+			// the silence, the one it is on now included
+			genuine := mono-l.lastAt-s.replayed.until(l.lastAt, mono) > limit
+			m.lateFound(t, l, l.checkpointAt(l.lastAt), mono, genuine)
+		}
+		switch {
+		case l.late:
 			delayed = true
+		case m.onTimeAgain(t, l, mono) && !l.genuine:
+			// every late delivery of the spell was explained by replay traffic
+			m.dropLateStart(l)
+		case m.onTimeAgain(t, l, mono) && mono >= t.delayNotBefore:
+			m.lateAgain(t, l, mono)
+			opened = true
+		case m.onTimeAgain(t, l, mono):
+			// on time, but the last recovery of what lateness may have dropped was sent
+			// less than delayRecoveryEvery ago: the lane keeps its late start, and the producer
+			// stays down for the delay, until the time allows
+			held = true
 		}
 	}
 	t.delayed = delayed
 	switch {
-	case delayed && !t.down:
+	case (delayed || held || m.anyLateStart(t)) && !t.down:
+		// a late start kept needs on-time evidence and its own recovery whatever the
+		// current measurement says (the offset may have lapsed): the producer is down for it
 		m.markDown(t, causeProcessingDelay)
-	case !delayed && t.down && t.cause == causeProcessingDelay:
+	case !delayed && t.down && t.cause == causeProcessingDelay && !(opened || m.hasDownGaps(t) || m.anyLateStart(t)):
 		m.markUp(t, causeDelayStabilized)
 	}
 	if t.told && t.toldDelayed != t.delayed {
@@ -259,4 +416,79 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		// told on its own, with the cause the producer has
 		m.tell(t, t.cause, true)
 	}
+}
+
+// onTimeAgain says a lane that kept where it was late from is on time on evidence: a
+// sample on its queue taken after it was last found late, within the limit, with the
+// producer's clock offset fresh, and the lane not quiet.
+func (m *machine) onTimeAgain(t *track, l *lane, mono time.Duration) bool {
+	limit := m.settings.maxInactivity
+	quiet := m.quiet(t, l, mono)
+	return l.lateSet && l.hasAge && l.age <= limit && !quiet && l.sampledAt >= l.lateAt &&
+		m.offsetFresh(t, mono) && !m.closing && !m.closed
+}
+
+// lateAgain says a lane that was late is on time: what its queue may have lost
+// meanwhile is asked for. The gap is joined with the one open, with a new number, so a
+// recovery in flight does not cover it. It is opened only when the producer's last
+// recovery of such a gap was sent delayRecoveryEvery ago or more (checkDelay), or when a
+// recovery goes out for another reason and covers it (request).
+func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
+	alone := l.gap == nil || l.gap.onlyLate
+	lateFrom := l.lateFrom
+	if l.gap != nil && l.gap.fromLate {
+		lateFrom = earlierOf(lateFrom, l.gap.lateFrom)
+	}
+	// a gap the net opened for its reset starts at the lane's start already, the late start
+	// with it: joined, it stays the net's, with the net's cause, or the net's own request
+	// would cancel the reset
+	netsOwn := l.gap != nil && l.gap.pendingReset && !l.gap.from.After(l.lateFrom)
+	cause := causeProcessingDelay
+	if netsOwn {
+		cause = l.gap.cause
+	}
+	l.gap = m.openGap(l.gap, l.lateFrom, netsOwn, cause)
+	l.gap.fromLate, l.gap.lateFrom = true, lateFrom
+	l.gap.onlyLate = alone
+	// where the lateness may have dropped messages from, as for a lost queue: a seed the
+	// client sets later does not move it
+	if l.hasLoss {
+		l.lossFrom = earlierOf(l.lossFrom, l.lateFrom)
+	} else {
+		l.hasLoss, l.lossFrom = true, l.lateFrom
+	}
+	l.lateSet, l.lateFrom, l.genuine = false, time.Time{}, false
+	m.log.Infof("Producer %d: a session is on time again; it asks for what it may have missed while it was late", t.id)
+	if !t.down {
+		m.markDown(t, causeProcessingDelay)
+	}
+}
+
+// dropLateStart forgets a late start that is not genuine, the lane being on time again:
+// what its spell waited behind was replay traffic.
+func (m *machine) dropLateStart(l *lane) {
+	l.lateSet, l.lateFrom = false, time.Time{}
+}
+
+// quiet reports whether the lane has taken nothing of the producer for longer than the
+// limit while the producer's alives say it sends.
+func (m *machine) quiet(t *track, l *lane, mono time.Duration) bool {
+	return l.taken && mono-l.lastAt > m.settings.maxInactivity && m.aliveRecent(t, mono)
+}
+
+// anyLateStart reports whether a lane of the producer keeps where it was late from: a late
+// start, a late alive held and not judged yet, or a genuine late start folded into a gap the
+// safety net opened for a reset it has not made (which keeps no producer down by itself).
+// Each keeps the producer down for the processing delay.
+func (m *machine) anyLateStart(t *track) bool {
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.keepsLateStart() {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *lane) keepsLateStart() bool {
+	return l.lateSet || len(l.held) > 0 || (l.gap != nil && l.gap.pendingReset && l.gap.fromLate)
 }

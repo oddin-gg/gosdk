@@ -2,6 +2,7 @@ package gosdk
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -19,31 +20,48 @@ type lossRecordingProcessor struct {
 	mu      sync.Mutex
 	session uuid.UUID
 	calls   int
+	// lostGens and restoredGens are the generations the hooks reported.
+	lostGens, restoredGens []uint64
 	// restored are the sessions whose queue was reported bound.
 	restored []uuid.UUID
+	// resets are the ends of resets reported.
+	resets []hookResetReport
 }
 
-func (p *lossRecordingProcessor) OnFeedChannelLost(session uuid.UUID) {
+type hookResetReport struct {
+	session    uuid.UUID
+	number     uint64
+	replaced   bool
+	ended, gen uint64
+}
+
+func (p *lossRecordingProcessor) OnFeedChannelLost(session uuid.UUID, gen uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.session = session
 	p.calls++
+	p.lostGens = append(p.lostGens, gen)
 }
-func (p *lossRecordingProcessor) OnFeedChannelRestored(session uuid.UUID) {
+func (p *lossRecordingProcessor) OnFeedChannelRestored(session uuid.UUID, gen uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.restored = append(p.restored, session)
+	p.restoredGens = append(p.restoredGens, gen)
 }
 func (*lossRecordingProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter) {}
-func (*lossRecordingProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool)       {}
-func (*lossRecordingProcessor) OnFeedSessionGone(uuid.UUID)                          {}
+func (p *lossRecordingProcessor) OnFeedChannelResetDone(session uuid.UUID, number uint64, replaced bool, ended, gen uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resets = append(p.resets, hookResetReport{session: session, number: number, replaced: replaced, ended: ended, gen: gen})
+}
+func (*lossRecordingProcessor) OnFeedSessionGone(uuid.UUID) {}
 func (*lossRecordingProcessor) OnClientSessionOpened(uuid.UUID, types.MessageInterest, recovery.Stamp) {
 }
 func (*lossRecordingProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {}
 func (*lossRecordingProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (*lossRecordingProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
-func (*lossRecordingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (*lossRecordingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }
 
@@ -122,4 +140,30 @@ func TestNewSession_ChannelBoundHookReportsTheSessionsQueueBoundToRecovery(t *te
 
 func (*lossRecordingProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
 	return nil
+}
+
+// The generation of the queue each lifecycle hook reports reaches the recovery as the
+// consumer reported it: the first queue bound, its loss, the replacement bound, and a reset
+// that replaced the queue with the generation it ended and the one it bound. The machine
+// tells a delivery of a queue that is gone from one of the current queue by them.
+func TestNewSession_LifecycleHooksCarryTheQueueGenerationsToRecovery(t *testing.T) {
+	rec := &lossRecordingProcessor{}
+	s := newSession(nil, nil, nil, nil, rec, "ex", "od:sport:", false, log.New(nil), StrategyCatch, 0)
+	impl := s.(*oddsFeedSessionImpl)
+	c := impl.channelConsumer
+	c.SetGeneration(1)
+	c.ReportChannelBound()
+	c.ReportChannelLost(time.Now())
+	c.SetGeneration(2)
+	c.ReportChannelRestored()
+	c.ReportResetDone(7, true, 2, 3)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if fmt.Sprint(rec.restoredGens) != "[1 2]" || fmt.Sprint(rec.lostGens) != "[1]" {
+		t.Fatalf("bound/restored generations %v, lost %v; want [1 2] and [1]", rec.restoredGens, rec.lostGens)
+	}
+	want := hookResetReport{session: impl.sessionID, number: 7, replaced: true, ended: 2, gen: 3}
+	if len(rec.resets) != 1 || rec.resets[0] != want {
+		t.Fatalf("resets reported %+v, want %+v", rec.resets, want)
+	}
 }

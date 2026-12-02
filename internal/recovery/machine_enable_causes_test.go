@@ -88,7 +88,9 @@ func TestUpAfterDisabled_UnsubscribedProducerIsUpAtTheTickAfterItsFirstSubscribe
 }
 
 // silentWithItsRecoveryInFlight is the live producer, up, that fell silent, then sent an
-// alive: down for the gap, with its recovery in flight.
+// alive: down for the gap, with its recovery in flight. The alive reaches the session's queue
+// as well as the alive channel, as it does on the feed: a session that took nothing of the
+// producer while its alives flow would be behind them, late, and owe a recovery of its own.
 func silentWithItsRecoveryInFlight(t *testing.T) (*feed, snapshotRequest) {
 	t.Helper()
 	f := upWith(t, all)
@@ -96,6 +98,7 @@ func silentWithItsRecoveryInFlight(t *testing.T) (*feed, snapshotRequest) {
 	f.advance(25 * time.Second)
 	expectDown(t, f, live, true, "the silent live producer")
 	f.alive(live)
+	f.sessionAlive(1, live)
 	if f.inFlight(live) == 0 {
 		t.Fatal("no recovery of the silent live producer in flight")
 	}
@@ -134,8 +137,8 @@ func spentRetriesWithTheSlowRecoveryInFlight(t *testing.T) (*feed, snapshotReque
 	t.Helper()
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	for range recoveryReissues + 1 {
 		f.refuse(f.lastSnapshot(live))
@@ -167,8 +170,8 @@ func TestUpAfterDisabled_ProducerDownForSpentRetriesWhoseRecoveryCompletedWhileD
 func TestUpAfterDisabled_UnsubscribedOnlyWhileDisabledIsNotUpUntilAnAliveIsRead(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.disabled[live] = true
@@ -193,8 +196,8 @@ func TestUpAfterDisabled_UnsubscribedOnlyWhileDisabledIsNotUpUntilAnAliveIsRead(
 func TestUpAfterDisabled_SubscribedProducerIsUpAtTheTickAfterTheFirstAliveSinceTheEnabling(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.disabled[live] = true
@@ -215,8 +218,8 @@ func TestUpAfterDisabled_SubscribedProducerIsUpAtTheTickAfterTheFirstAliveSinceT
 func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaitsForAnAlive(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.setDisabled(live, true)
@@ -249,8 +252,8 @@ func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaits
 func TestUpAfterDisabled_AliveReceivedBeforeADisablingAndHandledAfterItDoesNotCount(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.setDisabled(live, true)

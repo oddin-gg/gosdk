@@ -18,8 +18,8 @@ import (
 func liveRecoveryInFlight(t *testing.T) (*feed, snapshotRequest) {
 	t.Helper()
 	f := upWith(t, all)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	if f.inFlight(live) == 0 {
 		t.Fatal("no recovery of the live producer in flight")
@@ -129,7 +129,7 @@ func TestDiscard_OnlyTheSessionThatDiscardedKeepsItsGap(t *testing.T) {
 	f.startFeed()
 	f.bothUp(1, 2)
 	f.advance(5 * time.Second)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(live)
 	r := f.lastSnapshot(live)
@@ -214,8 +214,8 @@ func TestDiscard_ClientRecoveryStartIsTakenIntoTheSessionsGapWhenTheRecoveryWasD
 		if f.m.byID[live].rewind == nil {
 			t.Fatal("no recovery start of the client is pending")
 		}
-		f.m.channelLost(sid(1))
-		f.m.channelReopened(sid(1))
+		f.lost(1)
+		f.reopened(1)
 		f.alive(live)
 		r := f.lastSnapshot(live)
 		f.cat.disabled[live] = discarded
@@ -253,8 +253,8 @@ func TestDiscard_SessionWithNoGapOfItsOwnIsLeftOneFromTheStartOfTheRecovery(t *t
 	f.startFeed()
 	f.bothUp(1, 2)
 	f.advance(5 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	a := f.m.byID[live].active
@@ -305,7 +305,7 @@ func TestDiscard_ChannelLossAfterTheDropDoesNotEraseTheOlderGap(t *testing.T) {
 	f.cat.disabled[live] = true
 	f.m.recoveryDiscarded(sid(1), live, r.requestID)
 	f.snapshotComplete(1, live, r.requestID)
-	f.m.channelLost(sid(1))
+	f.lost(1)
 	f.snapshotComplete(2, live, r.requestID)
 	if f.inFlight(live) != 0 {
 		t.Fatal("the recovery did not end")
@@ -322,7 +322,7 @@ func TestDiscard_DuplicateMarkerAfterTheFirstDoesNotInvalidateTheSnapshot(t *tes
 	f.startFeed()
 	f.bothUp(1, 2)
 	f.advance(5 * time.Second)
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(live)
 	r := f.lastSnapshot(live)
@@ -385,7 +385,7 @@ func TestDiscard_ClosedSessionThatDroppedLeavesNoRewindPending(t *testing.T) {
 	if f.m.byID[live].rewind == nil {
 		t.Fatal("no recovery start of the client is pending")
 	}
-	f.m.connectionDown()
+	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(live)
 	r := f.lastSnapshot(live)
@@ -554,8 +554,8 @@ func TestDiscard_SessionHoldingTheOnlyGapClosesAndTheOtherDroppedTheRecovery(t *
 			f.startFeed()
 			f.bothUp(1, 2)
 			f.advance(5 * time.Second)
-			f.m.channelLost(sid(1))
-			f.m.channelReopened(sid(1))
+			f.lost(1)
+			f.reopened(1)
 			f.alive(live)
 			r := f.lastSnapshot(live)
 			f.cat.disabled[live] = true
@@ -753,8 +753,8 @@ func TestDiscard_MarkerOfASessionThatDroppedARecoveryIsTheApiAcceptingIt(t *test
 	f.startFeed()
 	f.bothUp(1, 2)
 	f.advance(5 * time.Second)
-	f.m.channelLost(sid(1))
-	f.m.channelReopened(sid(1))
+	f.lost(1)
+	f.reopened(1)
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	f.cat.disabled[live] = true

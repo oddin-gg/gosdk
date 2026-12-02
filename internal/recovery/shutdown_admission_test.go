@@ -36,7 +36,7 @@ func TestManager_OnSnapshotCompleteReceived_ClosedManagerRejectsAck(t *testing.T
 	}
 	// Open manager, a request this feed never asked for: nothing to complete,
 	// safe to ack.
-	if err := mgr.OnSnapshotCompleteReceived(t.Context(), uuid.New(), 9999, 1); err != nil {
+	if err := mgr.OnSnapshotCompleteReceived(t.Context(), uuid.New(), 9999, 1, Stamp{}); err != nil {
 		t.Fatalf("stray completion on open manager = %v, want nil (safe ack)", err)
 	}
 
@@ -44,7 +44,7 @@ func TestManager_OnSnapshotCompleteReceived_ClosedManagerRejectsAck(t *testing.T
 
 	// Closed manager: a completion for ANY producer (known or not) must not
 	// be reported as admitted.
-	if err := mgr.OnSnapshotCompleteReceived(t.Context(), uuid.New(), 1, 2); !errors.Is(err, ErrManagerClosed) {
+	if err := mgr.OnSnapshotCompleteReceived(t.Context(), uuid.New(), 1, 2, Stamp{}); !errors.Is(err, ErrManagerClosed) {
 		t.Fatalf("completion on closed manager = %v, want ErrManagerClosed", err)
 	}
 }

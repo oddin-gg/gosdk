@@ -18,6 +18,9 @@ const (
 	// recoveryReissues is how many times in a row a failed recovery is asked for
 	// again with backoff, before the slow retry.
 	recoveryReissues = 3
+	// delayRecoveryEvery is how many times the maximum inactivity apart the recoveries of
+	// what a lane's lateness may have dropped are asked for, at most: 60 s by default.
+	delayRecoveryEvery = 3
 	// firstReissueBackoff is the pause before the first re-issue; it doubles for
 	// each next one: 5 s, 10 s, 20 s.
 	firstReissueBackoff = 5 * time.Second

@@ -530,28 +530,33 @@ func (m *Manager) OnClientSessionOpened(session uuid.UUID, messageInterest types
 // receives are down until a recovery brings it back. Runs on the consumer's
 // goroutine between losing the queue and re-binding it, so it only posts. The
 // SDK's own alive channel is no session of the actor's: losing it alone opens no
-// gap.
-func (m *Manager) OnFeedChannelLost(session uuid.UUID) {
+// gap. gen is the generation of the queue that was lost, the consumer's own count
+// of the channels it bound: a delivery of that generation, or an older one, is
+// of a queue that is gone, whenever it is handled.
+func (m *Manager) OnFeedChannelLost(session uuid.UUID, gen uint64) {
 	if a := m.actor(); a != nil {
-		a.postEssential(factChannelLost{session: session})
+		a.postEssential(factChannelLost{session: session, gen: gen})
 	}
 }
 
 // OnFeedChannelRestored reports that a session's queue is bound: after its
 // first open, and after a loss, when its consumer has re-declared and re-bound
-// it. What the session's producers miss is asked for from now on.
-func (m *Manager) OnFeedChannelRestored(session uuid.UUID) {
+// it. What the session's producers miss is asked for from now on. gen is the
+// generation of the queue that is bound.
+func (m *Manager) OnFeedChannelRestored(session uuid.UUID, gen uint64) {
 	if a := m.actor(); a != nil {
-		a.postEssential(factChannelReopened{session: session})
+		a.postEssential(factChannelReopened{session: session, gen: gen})
 	}
 }
 
 // OnFeedChannelResetDone reports the end of a reset of a session's channel,
 // started by Resetter.Reset with the same number: replaced when the channel was
-// closed and a new one is bound. Posted as a fact, whatever the order.
-func (m *Manager) OnFeedChannelResetDone(session uuid.UUID, number uint64, replaced bool) {
+// closed and a new one is bound. Posted as a fact, whatever the order. ended is
+// the generation of the queue the reset closed and gen the generation of the
+// queue bound now: one more when replaced, the same when it was not.
+func (m *Manager) OnFeedChannelResetDone(session uuid.UUID, number uint64, replaced bool, ended, gen uint64) {
 	if a := m.actor(); a != nil {
-		a.postEssential(factResetDone{session: session, number: number, replaced: replaced})
+		a.postEssential(factResetDone{session: session, number: number, replaced: replaced, ended: ended, gen: gen})
 	}
 }
 
@@ -604,11 +609,11 @@ func (m *Manager) OnFeedSessionGone(session uuid.UUID) {
 // when the actor's sample queue is full.
 //
 // generatedAt is the message's timestamp by the producer's clock, taken is
-// when the session began processing it, and requestID the recovery it
-// belongs to (0 for a live message).
-func (m *Manager) OnMessageProcessed(session uuid.UUID, producerID int, generatedAt time.Time, taken Stamp, requestID int) {
+// when the session began processing it, gen the generation of the queue it was
+// taken from, and requestID the recovery it belongs to (0 for a live message).
+func (m *Manager) OnMessageProcessed(session uuid.UUID, producerID int, generatedAt time.Time, taken Stamp, gen uint64, requestID int) {
 	if a := m.actor(); a != nil {
-		a.postSample(factProcessed{session: session, producer: producerID, generatedAt: generatedAt, taken: taken, requestID: requestID})
+		a.postSample(factProcessed{session: session, producer: producerID, generatedAt: generatedAt, taken: taken, gen: gen, requestID: requestID})
 	}
 }
 
@@ -620,9 +625,9 @@ func (m *Manager) OnMessageProcessed(session uuid.UUID, producerID int, generate
 //
 // held says a message of the session handed to the client has not settled: the
 // alive is heard as usual, but it does not move the session's checkpoint.
-func (m *Manager) OnSessionAlive(session uuid.UUID, producerID int, generatedAt time.Time, taken Stamp, isSubscribed, held bool) {
+func (m *Manager) OnSessionAlive(session uuid.UUID, producerID int, generatedAt time.Time, taken Stamp, gen uint64, isSubscribed, held bool) {
 	if a := m.actor(); a != nil {
-		a.postSample(factSessionAlive{session: session, producer: producerID, generatedAt: generatedAt, taken: taken, subscribed: isSubscribed, held: held})
+		a.postSample(factSessionAlive{session: session, producer: producerID, generatedAt: generatedAt, taken: taken, gen: gen, subscribed: isSubscribed, held: held})
 	}
 }
 
@@ -666,13 +671,14 @@ func (m *Manager) OnRecoveryDiscarded(_ context.Context, session uuid.UUID, prod
 // actor. It is a correctness event, never dropped: it returns nil once it is in
 // (or when it is of a request this feed never asked for, which completes nothing),
 // and the delivery may be acked; a non-nil error says the manager is closed, and
-// the caller must leave the delivery unacked for the broker to redeliver.
-func (m *Manager) OnSnapshotCompleteReceived(_ context.Context, session uuid.UUID, producerID int, requestID int) error {
+// the caller must leave the delivery unacked for the broker to redeliver. taken
+// is when the session took the marker: the replay it ends is over from then.
+func (m *Manager) OnSnapshotCompleteReceived(_ context.Context, session uuid.UUID, producerID int, requestID int, taken Stamp) error {
 	a := m.actor()
 	if a == nil {
 		return ErrManagerClosed
 	}
-	return a.onSnapshotComplete(session, producerID, requestID)
+	return a.onSnapshotComplete(session, producerID, requestID, taken)
 }
 
 // --- Synchronous commands ---
