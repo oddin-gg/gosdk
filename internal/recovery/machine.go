@@ -564,6 +564,9 @@ func (m *machine) rewind(producerID int, to time.Time) {
 	if t == nil {
 		return
 	}
+	// before the seed moves a lane's gap and checkpoint, and before the point it is at is
+	// read: a disable since the last reading starts no later than where the lanes are now
+	m.seeEnabling(t)
 	if !t.everRecovered {
 		m.reseed(t, to)
 		return
@@ -2738,11 +2741,11 @@ func (m *machine) producerDisabled(t *track) {
 // acts on a change since the last one: the machine sees no event when the client disables or
 // enables a producer, but the epoch counts every change, so a disable and an enable between
 // two readings show as well. It is read first by every fact that moves a lane's checkpoint (a
-// message or an alive a session finished, and a completion, which also brings the producer
-// up), by every request, so that none goes out without the gap it has to cover, and by the
-// tick, at least once a second. So the lanes' starts at a change are where they were when the
-// client made it, or earlier: whatever moved them since the last reading was taken before the
-// change.
+// message or an alive a session finished, a completion, which also brings the producer up,
+// and a start the client sets, which can move the seed), by every request, so that none goes
+// out without the gap it has to cover, and by the tick, at least once a second. So the lanes'
+// starts at a change are where they were when the client made it, or earlier: whatever moved
+// them since the last reading was taken before the change.
 //
 // A change to disabled remembers each lane's disabled start (rememberDisabledStarts); a
 // change to enabled remembers them as well (a disable and an enable between two readings)
