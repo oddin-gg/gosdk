@@ -1650,6 +1650,27 @@ func TestMachineTime_AliveOnTheSDKsClockAfterAlivesFarBehindMovesNoPointAhead(t 
 	}
 }
 
+// A producer on time with a recovery window of an hour, a lost queue, then one alive stamped
+// two hours ahead before the recovery is asked: that alive alone does not take the recovery's
+// start to the window's start an hour past the producer's clock.
+func TestMachineTime_AliveStampedAheadByMoreThanTheWindowMovesNoRecoveryPastTheProducersClock(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.clock.advance(5 * time.Second)
+	f.alive(pre)
+	f.live(1, pre, 0)
+	f.clock.advance(5 * time.Second)
+	f.lost(1)
+	f.aliveOffBy(pre, 2*time.Hour, true)
+	f.reopened(1)
+	r := f.lastSnapshot(pre)
+	if r.after.After(f.now()) {
+		t.Fatalf("recovery from %s after the producer's clock %s", fmtTime(r.after), fmtTime(f.now()))
+	}
+}
+
 // One alive stamped more than a day behind the SDK's clock between alives on time is no
 // clock: it enters no offset, and the producer's now for the points and the resume point
 // stay at the producer's clock after each alive, the bad one included.

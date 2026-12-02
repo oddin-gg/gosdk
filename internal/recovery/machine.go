@@ -1786,11 +1786,10 @@ func (m *machine) oldestGap(t *track) time.Time {
 
 // after is where a recovery starts: the oldest open gap, clamped to the
 // producer's stateful recovery window and capped at the producer's now, but never
-// before the window's start when that lies after the SDK's clock, where a producer
-// ahead of the SDK by more than its window would put it; the zero time asks for a
-// full snapshot. A window's start before the SDK's clock that the cap still lies
-// before is the last alive's clock running ahead of the alives of the minute, an
-// alive stamped ahead say: the cap holds, as it holds the points.
+// before the window's start when every alive of the last minute places that after
+// the SDK's clock, a producer ahead of the SDK by more than its window; the zero
+// time asks for a full snapshot. One alive stamped ahead, the last say, places no
+// such start by itself: the cap holds, as it holds the points.
 func (m *machine) after(t *track, oldestGap time.Time) time.Time {
 	after := oldestGap
 	start, ok := m.windowStart(t)
@@ -1798,11 +1797,16 @@ func (m *machine) after(t *track, oldestGap time.Time) time.Time {
 		after = laterOf(after, start)
 	}
 	after = m.capped(t, after)
-	if ok && !after.IsZero() && after.Before(start) && start.After(m.clock.Now().wall) {
-		// a producer's clock ahead of the SDK's by more than its window: the cap at the
-		// SDK's clock would ask from before the window, which the API refuses; the window's
-		// start is all there is to ask for, as for any gap older than the window
-		after = start
+	if ok && !after.IsZero() {
+		now := m.clock.Now()
+		window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
+		if low := t.earliestNow(now).Add(-window); low.After(now.wall) && after.Before(low) {
+			// a producer's clock ahead of the SDK's by more than its window: the cap at the
+			// SDK's clock would ask from before the window, which the API refuses; the window's
+			// start, as the alives of the minute agree on it, is all there is to ask for, as
+			// for any gap older than the window
+			after = low
+		}
 	}
 	return after
 }
@@ -3530,6 +3534,23 @@ func (t *track) pointNow(at Stamp) time.Time {
 	for _, o := range t.recentOffsets {
 		if at.mono-o.at <= offsetWindow {
 			offset = max(offset, o.offset.notAhead(at))
+		}
+	}
+	return at.wall.Add(-offset)
+}
+
+// earliestNow is the earliest producer's clock the alives of the last offsetWindow
+// show at a reading, the last alive's among them: pointNow without the SDK's clock
+// as its bound, so a producer's clock that every one of them shows ahead of the
+// SDK's is read as it is. Before the first alive it is the SDK's wall clock.
+func (t *track) earliestNow(at Stamp) time.Time {
+	if !t.hasAlive {
+		return at.wall
+	}
+	offset := t.offset.at(at)
+	for _, o := range t.recentOffsets {
+		if at.mono-o.at <= offsetWindow {
+			offset = max(offset, o.offset.at(at))
 		}
 	}
 	return at.wall.Add(-offset)
