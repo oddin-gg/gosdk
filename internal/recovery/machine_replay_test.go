@@ -235,6 +235,29 @@ func TestReplay_QuietLaneStartsAtTheCheckpointOfItsLastTake(t *testing.T) {
 	expectTime(t, l.lateFrom, start, "the checkpoint at its last take")
 }
 
+// The replayed message the session took last, with no take after it known, has had the
+// session since it was taken: its time counts toward a quiet lane's silence too
+// (replayTime.until), maxReplaySpan at most. A lane quiet just past the limit, a second of
+// that its session's one replayed message, is not genuinely late, and once on time it asks
+// for nothing.
+func TestReplay_ReplayedMessageTakenLastCountsTowardAQuietLanesSilence(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	id := f.recoverEvent(live)
+	f.acceptEvent(id)
+	f.live(1, pre, 0)
+	f.clock.advance(10 * time.Millisecond)
+	f.processed(1, live, f.now().Add(-time.Hour), id) // nothing taken after it
+	// quiet at the last tick, 10 ms past the limit
+	quietFor(f, maxInactivityOf(f))
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet && !l.genuine, true, "a start of the quiet lane, not genuine")
+	before := len(f.snapshots(pre))
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expectCalls(t, f, pre, before, "once on time")
+}
+
 // ---- the held alive
 
 // heldLateAlive is a session alive of the prematch producer lateBy old, taken now while a
@@ -330,6 +353,27 @@ func TestReplay_HeldAliveNotJudgedIsAStartForALostQueue(t *testing.T) {
 	expect(t, l.lateSet, false, "the alive is not judged yet")
 	f.lost(1)
 	expectTime(t, l.gap.from, start, "the gap starts before the held alive")
+}
+
+// A late alive held and not judged yet is a start of the lane as far back as it may be
+// (lane.start): the resume point published goes back to the checkpoint the lane had when the
+// alive was taken, though a completion has moved the checkpoint past it since.
+func TestReplay_HeldAliveNotJudgedTakesTheResumePointBack(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	start := laneOf(f, 1, pre).checkpoint
+	f.clock.advance(time.Second)
+	f.alive(pre)
+	heldLateAlive(f)
+	f.unsubscribed(pre)
+	f.clock.advance(time.Second)
+	f.complete(f.lastSnapshot(pre), 1)
+	l := laneOf(f, 1, pre)
+	expect(t, l.checkpoint.After(start), true, "the completion moved the checkpoint")
+	expect(t, l.lateSet, false, "the alive is not judged yet")
+	got, _ := f.resume(pre)
+	expectTime(t, got, start, "the resume point")
 }
 
 // ---- the end of a replayed message's time
