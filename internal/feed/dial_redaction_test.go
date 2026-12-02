@@ -136,7 +136,8 @@ var fixedAMQPErrors = []*amqp.Error{
 
 // The library's fixed-text errors (a refused login, an unknown vhost, an
 // exhausted channel space) stay matchable with errors.Is, returned bare or
-// wrapped, and the reply code stays reachable as *BrokerError.
+// wrapped, and the reply code stays reachable as *BrokerError. A local close
+// (amqp.ErrClosed) is no broker's reply and is no *BrokerError.
 func TestSafeErrorKeepsTheLibrarySentinels(t *testing.T) {
 	const tok = `dummy"AAAA\BBBB@secret%part+x`
 	for _, sentinel := range fixedAMQPErrors {
@@ -150,7 +151,14 @@ func TestSafeErrorKeepsTheLibrarySentinels(t *testing.T) {
 					t.Errorf("errors.Is(%v) lost: %v", sentinel, err)
 				}
 				var be *sdkerr.BrokerError
-				if sentinel != amqp.ErrClosed && (!errors.As(err, &be) || be.Code != sentinel.Code) {
+				switch {
+				case sentinel == amqp.ErrClosed:
+					// the library's own close of a channel or connection: the client's,
+					// no reply of the broker's
+					if errors.As(err, &be) {
+						t.Errorf("a local close is reported as a *BrokerError (code %d): %v", be.Code, err)
+					}
+				case !errors.As(err, &be) || be.Code != sentinel.Code:
 					t.Errorf("the reply code is lost: %v", err)
 				}
 				assertNoToken(t, err, tok, tokenForms(tok), &logs)
