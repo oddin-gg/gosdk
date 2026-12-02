@@ -65,6 +65,7 @@ func TestManager_StartAliveRequestSnapshotCompleteOnEverySessionProducerUp(t *te
 	if r.isDown(liveID) {
 		t.Fatal("the producer manager still flags the producer down")
 	}
+	r.collect()
 	if got := r.statuses(liveID); len(got) != 1 || got[0].IsDown() {
 		t.Fatalf("streamed statuses = %d, want the one up", len(got))
 	}
@@ -608,6 +609,7 @@ func TestManager_LossOfTheSDKsOwnAliveChannelOpensNoGap(t *testing.T) {
 	first := r.waitSnapshots(1)[0]
 	r.snapshotComplete(s1, liveID, first.requestID)
 	eventually(t, "the live producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+	r.collect()
 	before := len(r.statuses(liveID))
 
 	// the alive-only session is never registered; its channel's loss and rebind are no facts of a session
@@ -617,7 +619,7 @@ func TestManager_LossOfTheSDKsOwnAliveChannelOpensNoGap(t *testing.T) {
 	r.mgr.OnFeedChannelRestored(aliveOnly, 2)
 	r.mgr.OnFeedSessionGone(aliveOnly)
 	r.alive(liveID)
-	r.sync()
+	r.collect()
 	if got := len(r.statuses(liveID)); got != before {
 		t.Fatalf("statuses = %d, want the %d from before: the loss took the producer down", got, before)
 	}
@@ -1367,13 +1369,15 @@ func TestManager_ASessionOpenedLaterKeepsUpAProducerLearnedAfterTheStart(t *test
 	}
 	r.snapshotComplete(s1, lateID, first.requestID)
 	eventually(t, "the late producer up", func() bool { s, ok := r.status(lateID); return ok && !s.IsDown() })
+	// the actor updates the status before it streams it: the baseline counts it once collected
+	r.collect()
 	told := len(r.statuses(lateID))
 	r.clock.advance(time.Second)
 	r.openSession(s2, types.AllMessageInterest)
 	r.sync()
 	r.clock.advance(time.Second)
 	r.alive(lateID)
-	r.sync()
+	r.collect()
 	if s, ok := r.status(lateID); !ok || s.IsDown() {
 		t.Fatal("the late producer is down once a session opened, though it stayed enabled")
 	}
