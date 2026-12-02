@@ -536,3 +536,24 @@ func TestDisabledPeriod_AnUnreadableStateIsNoChange(t *testing.T) {
 	expectCalls(t, f, live, 1, "after a reading that failed")
 	expectDown(t, f, live, false, "the live producer")
 }
+
+// A start the client sets after a disable and an enable that no reading has seen yet: the
+// rewind reads them first, so the lane's gap keeps where the session was at the disable.
+func TestDisabledPeriod_AStartTheClientSetsBeforeTheDisableAndTheEnableAreReadKeepsTheDisabledPeriod(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(live)
+	first := f.lastSnapshot(live)
+	f.cat.setDisabled(live, true)
+	f.clock.advance(time.Second)
+	missing := f.now() // sent while disabled, dropped by the session
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.m.rewind(live, f.now())
+	f.complete(first, 1)
+	expectCalls(t, f, live, 2, "once the first recovery completed")
+	if after := f.lastSnapshot(live).after; !after.Before(missing) {
+		t.Fatalf("the recovery starts at %s, after the message dropped at %s", fmtTime(after), fmtTime(missing))
+	}
+}
