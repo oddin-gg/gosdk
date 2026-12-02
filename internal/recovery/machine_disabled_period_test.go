@@ -1320,3 +1320,78 @@ func TestDisabledPeriod_AStartTheClientSetsAheadIsCappedAtTheProducersNowAsItWas
 		})
 	}
 }
+
+// longDisableAndEnable disables the live producer for two minutes, with the prematch producer's
+// alives meanwhile, enables it again, and hands the machine the first alive of the live producer
+// since the enable, on the alive channel: the machine reads the enable there. The session has
+// taken nothing of the live producer since before the disable.
+func (f *feed) longDisableAndEnable() {
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(2*time.Minute, pre)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.alive(live)
+}
+
+// The feed begins to close right after a long disable and the enable, before the session takes
+// anything of the live producer: its silence counts from the enable, so the close finds it on
+// time and keeps no late start, though it took nothing for longer than the maximum inactivity.
+// Once silent for longer than that since the enable, it is quiet at the close, and where it
+// was late from is kept; with the time the session spent on replayed messages since the enable
+// explaining the silence, the lateness is not genuine.
+func TestDisabledPeriod_TheCloseAfterALongDisableCountsTheSilenceFromTheEnable(t *testing.T) {
+	t.Run("right after the enable", func(t *testing.T) {
+		f, _ := disabledPeriodFeed(t)
+		f.longDisableAndEnable()
+		f.clock.advance(time.Second)
+		f.m.beginClosing()
+		if l := f.m.session(sid(1)).lane(live); l.lateSet {
+			t.Fatalf("the close keeps a late start from %s for what the session dropped while the producer was disabled", fmtTime(l.lateFrom))
+		}
+	})
+	t.Run("silent since the enable on replayed messages", func(t *testing.T) {
+		f, cp := disabledPeriodFeed(t)
+		f.longDisableAndEnable()
+		// the session takes the prematch producer's replayed messages, one a second, and nothing
+		// of the live producer, whose alives the alive channel has
+		for i := range 30 {
+			f.clock.advance(time.Second)
+			at := f.now().Add(-time.Hour)
+			f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 999)
+			if i%10 == 9 {
+				f.alive(live)
+			}
+		}
+		f.m.beginClosing()
+		l := f.m.session(sid(1)).lane(live)
+		if !l.lateSet || !l.lateFrom.Equal(cp) {
+			t.Fatalf("the close keeps a late start %v from %s, want one from the checkpoint at the last take %s", l.lateSet, fmtTime(l.lateFrom), fmtTime(cp))
+		}
+		if l.genuine {
+			t.Fatal("the lateness is genuine, though replayed messages since the enable explain the silence")
+		}
+	})
+}
+
+// An alive of the live producer left unhandled at the close, right after a long disable and the
+// enable: the session's silence counts from the enable, so the alive makes no lane quiet, and
+// no start is given for it. Once the session has been silent for longer than the maximum
+// inactivity since the enable, the alive makes it quiet, and its start is the checkpoint at its
+// last take.
+func TestDisabledPeriod_AnAliveLeftAtTheCloseCountsTheSilenceFromTheEnable(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.longDisableAndEnable()
+	f.clock.advance(time.Second)
+	starts := map[int]time.Time{}
+	earliest := func(p int, at time.Time) { starts[p] = at }
+	f.m.quietStartsWithAlive(live, f.stamp().mono, earliest)
+	if at, ok := starts[live]; ok {
+		t.Fatalf("an alive left at the close gives the start %s for what the session dropped while the producer was disabled", fmtTime(at))
+	}
+	f.clock.advance(25 * time.Second)
+	f.m.quietStartsWithAlive(live, f.stamp().mono, earliest)
+	if at, ok := starts[live]; !ok || !at.Equal(cp) {
+		t.Fatalf("an alive left at the close after a silence since the enable gives %s (%v), want the checkpoint at the last take %s", fmtTime(at), ok, fmtTime(cp))
+	}
+}
