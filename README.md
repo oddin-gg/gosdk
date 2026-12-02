@@ -461,8 +461,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   length, and for a disable and an enable between two looks of the SDK (it counts
   every change of the enabled state, and reads that count with the state before it
   handles each message, alive and completion of the producer, before each request,
-  before it tells the producer up, before the safety net's last acceptance (where the gap
-  of a disabled period vetoes the reset, as any open gap does) and at least once a second,
+  before it tells the producer up, before the safety net asks for the recoveries of a reset
+  and before its last acceptance (where the gap of a disabled period holds the net back, or
+  vetoes the reset, as any open gap does) and at least once a second,
   and each of those goes by that one reading): the SDK cannot tell that nothing was dropped, so it asks once. A
   recovery in flight when the producer is enabled again is as of its request, before
   the disable: once it completes, one more is asked for the disabled period. Toggling
@@ -473,9 +474,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   client sets before the producer's first recovery completed, also one set before the SDK
   has seen a disable and an enable, never moves a subscription's gap past its disabled
   start. A subscription opened while the producer is disabled has its disabled start
-  where it opened. The SDK reads the enabled state as a subscription registers, before it
-  takes anything: one whose open the SDK handles after it has already read a disable and
-  an enable since that registration gets a gap from where it opened all the same. With a
+  where it opened. The SDK reads the enabled state of every producer of the catalog as a
+  subscription registers, before it takes anything: one whose open the SDK handles after
+  it has already read a disable and an enable since that registration gets a gap from
+  where it opened all the same. With a
   producer disabled before the feed opened every
   subscription has the seed as its disabled start. So a subscription that had taken nothing of the producer when it was disabled
   is recovered from the seed it had then (a full snapshot, when that was the seed), and a
