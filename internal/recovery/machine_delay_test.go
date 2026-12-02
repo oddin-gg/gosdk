@@ -615,6 +615,28 @@ func TestDelay_GapJoinedByAnotherReasonIsNotTakenBack(t *testing.T) {
 	expect(t, l.gap != nil, true, "the joined gap stays")
 }
 
+// A lane on time again whose gap of another reason waits to be asked for joins its late start
+// into that gap (lateAgain): the joined gap is not only the lateness's, and a lane late again
+// does not take it back into its late start, which would hold the other reason's gap back
+// with it.
+func TestDelay_GapOfAnotherReasonJoinedOnTimeAgainIsNotTakenBack(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	tr.retryAt = f.m.mono() + time.Minute // nothing goes out meanwhile
+	l := laneOf(f, 1, pre)
+	other := f.now().Add(-time.Minute)
+	l.gap = f.m.openGap(l.gap, other, false, causeChannelLost) // another reason's gap, waiting
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, l.gap != nil && l.gap.fromLate && !l.gap.onlyLate, true, "the late start joined the other reason's gap")
+	f.advance(time.Second)
+	f.live(1, pre, lateBy)
+	f.advance(10 * time.Millisecond)
+	expect(t, l.gap != nil, true, "the joined gap stays")
+	expectTime(t, l.gap.from, other, "the joined gap's start")
+}
+
 // ---- a lost queue
 
 // The queue is gone with its timing: a lost channel does not leave a quiet lane to be
