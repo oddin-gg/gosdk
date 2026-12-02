@@ -1521,27 +1521,42 @@ func TestNet_AcceptanceOfADisabledProducerWhileAnotherIsAwaitedCancelsTheReset(t
 }
 
 // An acceptance queued at shutdown, handled once the feed is closing, makes no
-// reset; the answer is still the recovery's.
+// reset; the answer is still the recovery's. The close cancels the pending reset
+// without counting or warning, also when a producer the net asked for has been
+// disabled meanwhile: shutting down is no failure of the net's.
 func TestNet_AcceptanceHandledOnceTheFeedIsClosingMakesNoReset(t *testing.T) {
-	f := upNet(t, all)
-	before := f.calls()
-	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
-	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
-	f.accept(preReq)
-	f.m.beginClosing()
-	f.accept(liveReq)
-	expect(t, len(f.out.resets), 0, "resets")
-	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
-	expect(t, f.m.session(sid(1)).underway, uint64(0), "a reset under way")
-	for _, c := range f.out.statuses {
-		if c.cause == causeSafetyNetReset {
-			t.Fatal("the net took a producer down for a reset that is not made")
+	for _, disabled := range []bool{false, true} {
+		name := "no producer disabled"
+		if disabled {
+			name = "a producer asked for disabled"
 		}
-	}
-	a := f.m.byID[live].active
-	expect(t, a != nil && a.accepted, true, "the answer counted as the recovery's")
-	for _, l := range f.m.session(sid(1)).lanes {
-		expect(t, l.gap == nil || !l.gap.pendingReset, true, "a gap of the net's left open")
+		t.Run(name, func(t *testing.T) {
+			f := upNet(t, all)
+			before := f.calls()
+			f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
+			preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
+			f.accept(preReq)
+			if disabled {
+				f.cat.setDisabled(pre, true)
+			}
+			f.m.beginClosing()
+			expect(t, f.m.counters.resetRequestsFailed, 0, "net requests failed at the close")
+			expect(t, f.logCount("WARN The safety net did not reset session"), 0, "warnings of the reset not made")
+			f.accept(liveReq)
+			expect(t, len(f.out.resets), 0, "resets")
+			expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
+			expect(t, f.m.session(sid(1)).underway, uint64(0), "a reset under way")
+			for _, c := range f.out.statuses {
+				if c.cause == causeSafetyNetReset {
+					t.Fatal("the net took a producer down for a reset that is not made")
+				}
+			}
+			a := f.m.byID[live].active
+			expect(t, a != nil && a.accepted, true, "the answer counted as the recovery's")
+			for _, l := range f.m.session(sid(1)).lanes {
+				expect(t, l.gap == nil || !l.gap.pendingReset, true, "a gap of the net's left open")
+			}
+		})
 	}
 }
 
