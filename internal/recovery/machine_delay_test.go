@@ -1161,25 +1161,48 @@ func TestDelay_LostQueueOfALateLaneKeepsTheLateStartThroughAReseed(t *testing.T)
 
 // ---- the net and a late lane's start
 
-// A late lane whose late start lies within the margin of the recovery window's edge, though
-// its checkpoint is well inside the window, is not reset: a recovery from its start could
-// not be repeated after the reset. The checkpoint alone would have allowed it.
-func TestNet_LateStartInsideTheMarginOfTheWindowEdgeIsNotResetAndTheSessionLags(t *testing.T) {
-	f := upNetWithWindow(t, 60)
-	f.runFor(40 * time.Minute)
-	l := f.m.session(sid(1)).lane(pre)
-	pn := f.m.byID[pre].producerNow(f.clock.Now())
-	edge, _ := f.m.windowStart(f.m.byID[pre])
-	l.lateSet, l.lateFrom = true, pn.Add(-55*time.Minute)
-	if !l.lateFrom.Before(edge.Add(resetWindowMargin)) || !l.checkpoint.After(edge.Add(resetWindowMargin+5*time.Minute)) {
-		t.Fatalf("the late start %v must lie inside the margin of the window's edge %v and the checkpoint %v well outside it", l.lateFrom, edge, l.checkpoint)
+// The net checks its reset against where the reset's own drop starts, the session's
+// processing point, not against a late start before it: what the queue's limit may have
+// dropped from there is gone, or was delivered, whether the reset is made or not. A lane
+// late since nine minutes inside a 60-minute window's edge, or since before the edge, its
+// checkpoint well inside, falls behind: the net asks for its recoveries and resets it, and
+// the recovery after the reset starts at the late start, clamped to the window. Refused,
+// the session would lag, and the late start would be asked for only once the lane is on
+// time again, from a window that has moved on.
+func TestNet_LateStartInsideTheMarginOfTheWindowEdgeDoesNotStopTheReset(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		inside time.Duration // the late start's distance from the window's edge at the start
+	}{
+		{"nine minutes inside the edge", 9 * time.Minute},
+		{"ten minutes before the edge", -10 * time.Minute},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := upNetWithWindow(t, 60)
+			f.runFor(40 * time.Minute)
+			l := f.m.session(sid(1)).lane(pre)
+			edge, _ := f.m.windowStart(f.m.byID[pre])
+			late := edge.Add(c.inside)
+			l.lateSet, l.lateFrom, l.genuine = true, late, true
+			before := f.calls()
+			expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)) > 0, true, "a request")
+			expect(t, l.checkpoint.After(edge.Add(resetWindowMargin+20*time.Minute)), true, "the checkpoint well inside the window")
+			expect(t, f.lagging(1), false, "the session lags")
+			expect(t, f.logCount(notResetOutsideWindow), 0, "warnings of the net not resetting it")
+			f.accept(f.lastSnapshot(pre))
+			f.accept(f.lastSnapshot(live))
+			expectSessions(t, f.resetSessions(), []int{1}, "resets")
+			asked := f.calls()
+			f.resetDone()
+			f.aliveBoth()
+			expect(t, f.calls() > asked, true, "a recovery after the reset")
+			want := late
+			if edgeNow, _ := f.m.windowStart(f.m.byID[pre]); edgeNow.After(want) {
+				want = edgeNow
+			}
+			expectTime(t, f.lastSnapshot(pre).after, want, "the recovery after the reset starts at the late start, clamped to the window")
+		})
 	}
-	before := f.calls()
-	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), -1, "a request")
-	expect(t, f.calls(), before, "requests")
-	expect(t, len(f.out.resets), 0, "resets")
-	expect(t, f.lagging(1), true, "the session lags")
-	expect(t, f.logCount(notResetOutsideWindow), 1, "warnings of the net not resetting it")
 }
 
 // The same lane with its late start well inside the window is reset as before.

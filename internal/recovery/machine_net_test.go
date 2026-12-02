@@ -1423,11 +1423,11 @@ func TestNet_CheckpointNearTheWindowEdgeIsResetOnlyFromTheMarginOn(t *testing.T)
 			f := upNetWithWindow(t, 60)
 			f.runFor(window + 10*time.Minute)
 			before := f.calls()
-			// prematch lags by the age, so that where its lateness began, the producer's
-			// now at the first sample less the age (the net's request starts there), lies
-			// inside the window's edge by the distance when the net acts, a stale window
-			// later; live is on time
-			age := window - c.inside - defaultSettings().staleWindow
+			// prematch lags by the age, so that its checkpoint, the producer's now less the
+			// age, lies inside the window's edge by the distance when the net acts (where its
+			// lateness began, a stale window earlier, is not what the reset drops); live is
+			// on time
+			age := window - c.inside
 			f.finishedUpTo(1, pre, f.now().Add(time.Second-age)) // what the first sample's second finds
 			for second := 1; second <= 5*60 && f.calls() == before; second++ {
 				f.clock.advance(time.Second)
@@ -1684,9 +1684,9 @@ func TestNet_MarginIsAtMostHalfTheWindowOfAShortWindow(t *testing.T) {
 	g := upNetWithWindow(t, 10)
 	g.runFor(15 * time.Minute)
 	g.freshLive()
-	g.finishedUpTo(1, pre, g.now().Add(-300*time.Second))
+	g.finishedUpTo(1, pre, g.now().Add(-330*time.Second))
 	before = g.calls()
-	expect(t, g.stale(1, 300*time.Second, 5*time.Minute, g.untilAsked(before)), -1, "a request with one 5 minutes behind")
+	expect(t, g.stale(1, 330*time.Second, 5*time.Minute, g.untilAsked(before)), -1, "a request with one 5.5 minutes behind")
 	expect(t, len(g.out.resets), 0, "resets")
 	expect(t, g.lagging(1), true, "the session lags")
 }

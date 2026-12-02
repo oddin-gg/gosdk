@@ -811,14 +811,24 @@ func (l *lane) lose(from time.Time) {
 // start, or earlier the checkpoint it had at the first delivery the session took and has not
 // reported yet, or at its own last take, completions since accounted for. A delivery of that
 // queue handled after the loss judges nothing, and a lane that has just turned quiet has no
-// late start until the next tick. The net checks its reset's window against it, so that
-// the recovery after the reset can repeat what the reset drops.
+// late start until the next tick.
 func (m *machine) lossStart(s *session, l *lane) time.Time {
+	return earlierOf(l.start(), m.dropStart(s, l))
+}
+
+// dropStart is where what a loss of the session's queue drops itself starts: the lane's
+// checkpoint, or earlier the checkpoint it had at the first delivery the session took and
+// has not reported yet, or at its own last take, completions since accounted for. A late
+// start before it is where the queue's limit may have dropped messages already: they are
+// gone, or were delivered, whatever happens to the queue now. The net checks its reset's
+// window against this point, so that the recovery after the reset can repeat what the
+// reset drops; the recovery starts at the lane's gap clamped to the window all the same.
+func (m *machine) dropStart(s *session, l *lane) time.Time {
 	at := s.settled
 	if l.taken {
 		at = min(at, l.lastAt)
 	}
-	return earlierOf(l.start(), l.checkpointAt(at))
+	return earlierOf(l.checkpoint, l.checkpointAt(at))
 }
 
 // queueLost says the session's queue lost what it held: it misses everything
@@ -1496,6 +1506,10 @@ func (m *machine) request(t *track, mono time.Duration) {
 	})
 }
 
+// whyFirstFoundLate is why a recovery starts before a session's checkpoint when the
+// session's own late start accounts for it.
+const whyFirstFoundLate = "where the session was first found late"
+
 // earlierThanCheckpoints finds, for each session that awaits the recovery a, why it
 // starts before that session's checkpoint now, when it does.
 func (m *machine) earlierThanCheckpoints(t *track, a *active) map[uuid.UUID]string {
@@ -1513,7 +1527,7 @@ func (m *machine) earlierThanCheckpoints(t *track, a *active) map[uuid.UUID]stri
 		why := "an earlier gap of the producer"
 		lateGap := l.gap != nil && l.gap.fromLate && !l.gap.lateFrom.After(a.after)
 		if lateGap || (l.lateSet && !l.lateFrom.After(a.after)) {
-			why = "where the session was first found late"
+			why = whyFirstFoundLate
 		}
 		if t.rewind != nil && !t.rewind.from.After(a.after) {
 			why = "a client's rewind"
@@ -1779,7 +1793,13 @@ func (m *machine) lastAcceptance(s *session, p *pendingReset, mono time.Duration
 // session's checkpoint, as it was when the recovery was asked for, is looked at: one
 // that started at the checkpoint covers what lies after it, and what the session
 // processed meanwhile is a duplicate at most; why it started earlier (a client's rewind,
-// where the session was first found late) is what the warning says.
+// an earlier gap of the producer) is what the warning says. One that started earlier only
+// for the session's own late start is not looked at either: what the queue's limit may
+// have dropped from there is gone or delivered, reset or not, the reset drops nothing of
+// it that the old queue would still deliver for certain (the replay goes behind a backlog
+// at the limit), and the follow-up starts at the late start, clamped to the window then;
+// without the reset, the session lags, and the late start is asked for only once the lane
+// is on time again, from a window that has moved on.
 func (m *machine) askedFromTheWindowEdge(s *session, p *pendingReset, enabled func(int) bool) (int, string, bool) {
 	for _, l := range s.lanes {
 		a := p.asked[l.producer]
@@ -1787,10 +1807,11 @@ func (m *machine) askedFromTheWindowEdge(s *session, p *pendingReset, enabled fu
 			continue
 		}
 		why, earlier := a.earlier[s.id]
-		if !earlier {
+		if !earlier || why == whyFirstFoundLate {
 			// it started at the session's checkpoint then: what lies between that and the
 			// checkpoint now was processed meanwhile, and the follow-up starts at the
-			// checkpoint, which the window check at the start of the net looked at
+			// checkpoint, which the window check at the start of the net looked at; or at
+			// the session's own late start (above)
 			continue
 		}
 		t := m.byID[l.producer]
@@ -2634,7 +2655,7 @@ func windowMargin(t *track) time.Duration {
 // the start, which is not clamped.
 func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int, bool) {
 	for _, l := range s.lanes {
-		from := m.lossStart(s, l)
+		from := m.dropStart(s, l)
 		if !enabled(l.producer) || from.IsZero() {
 			continue
 		}
