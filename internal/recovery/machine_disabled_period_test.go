@@ -611,3 +611,24 @@ func TestDisabledPeriod_AFailedReadingWhileDisabledKeepsTheStartOfTheDisable(t *
 	expectCalls(t, f, live, 2, "once enabled")
 	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts: the start at the disable")
 }
+
+// Once the disabled period is recovered, the disabled start holds the resume point back no more:
+// a minute of alives later the point published is past it.
+func TestDisabledPeriod_TheResumePointMovesOnOnceTheDisabledPeriodIsRecovered(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.advance(3 * time.Second)
+	if point, ok := f.resume(live); !ok || point.After(cp) {
+		t.Fatalf("the resume point while disabled is %s, after the start at the disable %s", fmtTime(point), fmtTime(cp))
+	}
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the disabled period is recovered")
+	f.runWithAlives(time.Minute)
+	if point, ok := f.resume(live); !ok || !point.After(cp) {
+		t.Fatalf("the resume point a minute after the disabled period was recovered is %s, not past the start at the disable %s",
+			fmtTime(point), fmtTime(cp))
+	}
+}
