@@ -50,6 +50,7 @@ type Config struct {
 	httpClient               *http.Client
 	shutdownTimeout          time.Duration
 	messageNameResolution    bool
+	matchRosterProfiles      bool
 }
 
 // redactedToken is what every Config formatting path shows in place of
@@ -64,12 +65,12 @@ const redactedToken = "[REDACTED]"
 // through this redacted rendering.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"gosdk.Config{accessToken:%s env:%v region:%q defaultLocale:%s preloadLocales:%v node:%v apiHost:%q mqHost:%q port:%d exchange:%q replayExchange:%q maxInactivity:%v maxRecoveryExecution:%v snapshotCompleteDeadline:%v staleMessageLimit:%v staleMessageWindow:%v httpTimeout:%v shutdownTimeout:%v strategy:%v extendedData:%v apiLog:%v prefetch:%d subBuffer:%d messageNames:%t}",
+		"gosdk.Config{accessToken:%s env:%v region:%q defaultLocale:%s preloadLocales:%v node:%v apiHost:%q mqHost:%q port:%d exchange:%q replayExchange:%q maxInactivity:%v maxRecoveryExecution:%v snapshotCompleteDeadline:%v staleMessageLimit:%v staleMessageWindow:%v httpTimeout:%v shutdownTimeout:%v strategy:%v extendedData:%v apiLog:%v prefetch:%d subBuffer:%d messageNames:%t rosterProfiles:%t}",
 		redactedToken, c.selectedEnvironment, c.selectedRegion, c.defaultLocale, c.preloadLocales,
 		c.sdkNodeID, c.forcedAPIHost, c.forcedMQHost, c.messagingPort, c.exchangeName,
 		c.replayExchangeName, c.maxInactivity, c.maxRecoveryExecution, c.snapshotCompleteDeadline, c.staleMessageLimit, c.staleMessageWindow, c.httpClientTimeout,
 		c.shutdownTimeout, c.exceptionStrategy, c.reportExtendedData, c.apiCallLogging,
-		c.amqpPrefetch, c.subscriptionBuffer, c.messageNameResolution,
+		c.amqpPrefetch, c.subscriptionBuffer, c.messageNameResolution, c.matchRosterProfiles,
 	)
 }
 
@@ -160,6 +161,7 @@ func NewConfig(token string, env types.Environment, opts ...Option) Config {
 		subscriptionBuffer:       defaultSubscriptionBuffer,
 		shutdownTimeout:          defaultShutdownTimeout,
 		messageNameResolution:    true,
+		matchRosterProfiles:      true,
 	}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -225,6 +227,15 @@ func WithPreloadLocales(locales ...types.Locale) Option {
 // is off so a later reader of an unexpected None can find the cause.
 func WithMessageNameResolution(enabled bool) Option {
 	return func(c *Config) { c.messageNameResolution = enabled }
+}
+
+// WithMatchRosterProfiles toggles player-profile resolution for the
+// competitors embedded in match snapshots. Default true: one fetch per
+// uncached player profile and locale, on the message-delivery path, and
+// one failed fetch fails the whole match build. With false the roster is
+// only in Competitor.PlayerIDs; fetch a profile with Client.Player.
+func WithMatchRosterProfiles(enabled bool) Option {
+	return func(c *Config) { c.matchRosterProfiles = enabled }
 }
 
 // WithRegion selects the AWS region suffix for the broker / API host
@@ -509,6 +520,10 @@ func (c Config) DefaultLocale() types.Locale { return c.defaultLocale }
 
 // MessageNameResolution reports whether message construction resolves names.
 func (c Config) MessageNameResolution() bool { return c.messageNameResolution }
+
+// MatchRosterProfiles reports whether match snapshots resolve their
+// competitors' player profiles.
+func (c Config) MatchRosterProfiles() bool { return c.matchRosterProfiles }
 
 // PreloadLocales returns a copy of the preload locale list.
 func (c Config) PreloadLocales() []types.Locale {

@@ -391,7 +391,12 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	// cancel in-flight detached loads.
 	c.cacheManager = cache.NewManager(c.lifetimeCtx, c.apiClient, c.cfgAdpt, c.logger, c.cfg.preloadLocales) //nolint:contextcheck // lifetimeCtx is derived from ctx above; it is the construction-to-Close cancellation root
 
-	entityFactory := factory.NewEntityFactory(c.cacheManager)
+	entityFactory := factory.NewEntityFactory(c.cacheManager, c.cfg.matchRosterProfiles)
+	if !c.cfg.matchRosterProfiles {
+		// An empty Competitor.Players on a match snapshot is deliberate,
+		// not a miss.
+		c.logger.Info("gosdk: match roster profiles disabled by WithMatchRosterProfiles(false); Competitor.Players is empty on match snapshots, use Competitor.PlayerIDs and Client.Player")
+	}
 	marketDescriptionFactory := factory.NewMarketDescriptionFactory(
 		c.cacheManager.MarketDescriptionCache,
 		c.cacheManager.MarketVoidReasonsCache,
@@ -2662,6 +2667,16 @@ func (c *Client) Competitor(ctx context.Context, id types.URN, locales ...types.
 	cp, err := c.sportsInfoManager.MultiLocalizedCompetitor(ctx, id, c.localesOrDefault(locales))
 	if err != nil {
 		return types.Competitor{}, fmt.Errorf("gosdk: competitor %s (locales=%v): %w", id.ToString(), c.localesOrDefault(locales), err)
+	}
+	return cp, nil
+}
+
+// CompetitorWithoutPlayerProfiles is Competitor without a profile fetch
+// per roster player: Players stays empty, PlayerIDs carries the roster.
+func (c *Client) CompetitorWithoutPlayerProfiles(ctx context.Context, id types.URN, locales ...types.Locale) (types.Competitor, error) {
+	cp, err := c.sportsInfoManager.MultiLocalizedCompetitorWithoutPlayerProfiles(ctx, id, c.localesOrDefault(locales))
+	if err != nil {
+		return types.Competitor{}, fmt.Errorf("gosdk: competitor without player profiles %s (locales=%v): %w", id.ToString(), c.localesOrDefault(locales), err)
 	}
 	return cp, nil
 }

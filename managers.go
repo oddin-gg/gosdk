@@ -117,6 +117,7 @@ type sportsInfoManager interface {
 	Competitor(ctx context.Context, id types.URN) (types.Competitor, error)
 	LocalizedCompetitor(ctx context.Context, id types.URN, locale types.Locale) (types.Competitor, error)
 	MultiLocalizedCompetitor(ctx context.Context, id types.URN, locales []types.Locale) (types.Competitor, error)
+	MultiLocalizedCompetitorWithoutPlayerProfiles(ctx context.Context, id types.URN, locales []types.Locale) (types.Competitor, error)
 
 	FixtureChanges(ctx context.Context, after time.Time) ([]types.FixtureChange, error)
 	LocalizedFixtureChanges(ctx context.Context, locale types.Locale, after time.Time) ([]types.FixtureChange, error)

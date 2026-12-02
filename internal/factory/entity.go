@@ -9,7 +9,8 @@ import (
 
 // EntityFactory ...
 type EntityFactory struct {
-	cacheManager *cache.Manager
+	cacheManager        *cache.Manager
+	matchRosterProfiles bool
 }
 
 // BuildTournaments resolves a slice of Tournament snapshots.
@@ -58,7 +59,7 @@ func (e *EntityFactory) BuildSport(ctx context.Context, id types.URN, locales []
 func (e *EntityFactory) BuildCompetitors(ctx context.Context, ids []types.URN, locales []types.Locale) ([]types.Competitor, error) {
 	result := make([]types.Competitor, 0, len(ids))
 	for _, id := range ids {
-		c, err := cache.BuildCompetitor(ctx, e.cacheManager.CompetitorCache, e, id, locales)
+		c, err := cache.BuildCompetitor(ctx, e.cacheManager.CompetitorCache, e, id, locales, e.matchRosterProfiles)
 		if err != nil {
 			return nil, err
 		}
@@ -67,14 +68,25 @@ func (e *EntityFactory) BuildCompetitors(ctx context.Context, ids []types.URN, l
 	return result, nil
 }
 
-// BuildCompetitor resolves a single Competitor snapshot.
+// BuildCompetitor resolves a single Competitor snapshot as embedded in
+// match snapshots: player profiles follow matchRosterProfiles.
 func (e *EntityFactory) BuildCompetitor(ctx context.Context, id types.URN, locales []types.Locale) (*types.Competitor, error) {
-	return cache.BuildCompetitor(ctx, e.cacheManager.CompetitorCache, e, id, locales)
+	return cache.BuildCompetitor(ctx, e.cacheManager.CompetitorCache, e, id, locales, e.matchRosterProfiles)
+}
+
+// BuildCompetitorWithPlayerProfiles ignores matchRosterProfiles.
+func (e *EntityFactory) BuildCompetitorWithPlayerProfiles(ctx context.Context, id types.URN, locales []types.Locale) (*types.Competitor, error) {
+	return cache.BuildCompetitor(ctx, e.cacheManager.CompetitorCache, e, id, locales, true)
+}
+
+// BuildCompetitorWithoutPlayerProfiles ignores matchRosterProfiles.
+func (e *EntityFactory) BuildCompetitorWithoutPlayerProfiles(ctx context.Context, id types.URN, locales []types.Locale) (*types.Competitor, error) {
+	return cache.BuildCompetitor(ctx, e.cacheManager.CompetitorCache, e, id, locales, false)
 }
 
 // BuildTeamCompetitor resolves a TeamCompetitor (Competitor + qualifier).
 func (e *EntityFactory) BuildTeamCompetitor(ctx context.Context, id types.URN, qualifier *string, locales []types.Locale) (*types.TeamCompetitor, error) {
-	return cache.BuildTeamCompetitor(ctx, e.cacheManager.CompetitorCache, e, id, qualifier, locales)
+	return cache.BuildTeamCompetitor(ctx, e.cacheManager.CompetitorCache, e, id, qualifier, locales, e.matchRosterProfiles)
 }
 
 // BuildPlayer resolves a Player snapshot from the cache, fetching if
@@ -117,8 +129,9 @@ func (e *EntityFactory) BuildMatch(ctx context.Context, id types.URN, locales []
 }
 
 // NewEntityFactory ...
-func NewEntityFactory(cacheManager *cache.Manager) *EntityFactory {
+func NewEntityFactory(cacheManager *cache.Manager, matchRosterProfiles bool) *EntityFactory {
 	return &EntityFactory{
-		cacheManager: cacheManager,
+		cacheManager:        cacheManager,
+		matchRosterProfiles: matchRosterProfiles,
 	}
 }

@@ -387,16 +387,10 @@ func newCompetitorCache(life *lru.Lifetime, client *api.Client, logger *log.Logg
 }
 
 // snapshot projects the cached entry into a types.Competitor value
-// (data-copy under the entry's read lock). Resolves players for each
-// locale via the supplied factory; returns an error if any player fetch
-// fails.
-func (l *LocalizedCompetitor) snapshot(
-	ctx context.Context,
-	icon *string,
-	factory entityFactory,
-	locales []types.Locale,
-) (*types.Competitor, error) {
+// (data-copy under the entry's read lock), without player profiles.
+func (l *LocalizedCompetitor) snapshot(icon *string) *types.Competitor {
 	l.mu.RLock()
+	defer l.mu.RUnlock()
 	names := make(map[types.Locale]string, len(l.name))
 	for k, v := range l.name {
 		names[k] = v
@@ -405,13 +399,28 @@ func (l *LocalizedCompetitor) snapshot(
 	for k, v := range l.abbreviation {
 		abbr[k] = v
 	}
-	playerURNs := append([]types.URN(nil), l.players...)
 	underage := types.UnderageUnknown
 	if l.underage != nil {
 		underage = *l.underage
 	}
-	l.mu.RUnlock()
+	return &types.Competitor{
+		ID:            l.id,
+		Names:         names,
+		Abbreviations: abbr,
+		IconPath:      types.FromPtr(icon),
+		Underage:      underage,
+		PlayerIDs:     append([]types.URN(nil), l.players...),
+	}
+}
 
+// resolvePlayers fetches the profile of every roster player for each
+// locale; any failed fetch fails the whole roster.
+func resolvePlayers(
+	ctx context.Context,
+	factory entityFactory,
+	playerIDs []types.URN,
+	locales []types.Locale,
+) (map[types.Locale][]types.Player, error) {
 	// Resolve the roster as a bounded parallel batch: sequential
 	// (locale × player) resolution made a cold competitor build scale
 	// linearly with roster size (a 10-player roster in 3 locales was 30
@@ -422,9 +431,9 @@ func (l *LocalizedCompetitor) snapshot(
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(playerLoadConcurrency)
 	for _, locale := range locales {
-		bucket := make([]types.Player, len(playerURNs))
+		bucket := make([]types.Player, len(playerIDs))
 		players[locale] = bucket
-		for i, urn := range playerURNs {
+		for i, urn := range playerIDs {
 			g.Go(func() error {
 				p, err := factory.BuildPlayer(gctx, urn, locale)
 				if err != nil {
@@ -438,21 +447,14 @@ func (l *LocalizedCompetitor) snapshot(
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-
-	return &types.Competitor{
-		ID:            l.id,
-		Names:         names,
-		Abbreviations: abbr,
-		IconPath:      types.FromPtr(icon),
-		Underage:      underage,
-		Players:       players,
-	}, nil
+	return players, nil
 }
 
 // BuildCompetitor resolves a Competitor snapshot from the cache for the
-// given locales. Player URNs on the entry are eagerly resolved into
-// populated Player snapshots per locale; the cache fetches are
-// deduplicated through the player cache's load mutex.
+// given locales. The roster URNs are always exposed as PlayerIDs; with
+// resolveProfiles they are also eagerly resolved into populated Player
+// snapshots per locale, deduplicated through the player cache's load
+// mutex. Without it no player profile is fetched.
 //
 // If the cached entry is missing players (the API path that populated
 // it didn't include them), this falls back to reloadCompetitor to force
@@ -463,6 +465,7 @@ func BuildCompetitor(
 	factory entityFactory,
 	id types.URN,
 	locales []types.Locale,
+	resolveProfiles bool,
 ) (*types.Competitor, error) {
 	item, err := cc.Competitor(ctx, id, locales)
 	if err != nil {
@@ -481,7 +484,16 @@ func BuildCompetitor(
 			return nil, err
 		}
 	}
-	return item.snapshot(ctx, icon, factory, locales)
+	competitor := item.snapshot(icon)
+	if !resolveProfiles {
+		return competitor, nil
+	}
+	players, err := resolvePlayers(ctx, factory, competitor.PlayerIDs, locales)
+	if err != nil {
+		return nil, err
+	}
+	competitor.Players = players
+	return competitor, nil
 }
 
 // BuildTeamCompetitor adds a side qualifier to a Competitor snapshot.
@@ -492,8 +504,9 @@ func BuildTeamCompetitor(
 	id types.URN,
 	qualifier *string,
 	locales []types.Locale,
+	resolveProfiles bool,
 ) (*types.TeamCompetitor, error) {
-	c, err := BuildCompetitor(ctx, cc, factory, id, locales)
+	c, err := BuildCompetitor(ctx, cc, factory, id, locales, resolveProfiles)
 	if err != nil {
 		return nil, err
 	}

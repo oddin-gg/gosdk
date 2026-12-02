@@ -250,7 +250,19 @@ func (m *Manager) MultiLocalizedCompetitor(ctx context.Context, id types.URN, lo
 	if len(locales) == 0 {
 		locales = []types.Locale{m.oddsFeedConfiguration.DefaultLocale()}
 	}
-	c, err := m.entityFactory.BuildCompetitor(ctx, id, locales)
+	c, err := m.entityFactory.BuildCompetitorWithPlayerProfiles(ctx, id, locales)
+	if err != nil {
+		return types.Competitor{}, err
+	}
+	return *c, nil
+}
+
+// MultiLocalizedCompetitorWithoutPlayerProfiles ...
+func (m *Manager) MultiLocalizedCompetitorWithoutPlayerProfiles(ctx context.Context, id types.URN, locales []types.Locale) (types.Competitor, error) {
+	if len(locales) == 0 {
+		locales = []types.Locale{m.oddsFeedConfiguration.DefaultLocale()}
+	}
+	c, err := m.entityFactory.BuildCompetitorWithoutPlayerProfiles(ctx, id, locales)
 	if err != nil {
 		return types.Competitor{}, err
 	}

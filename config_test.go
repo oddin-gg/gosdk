@@ -40,6 +40,19 @@ func TestNewConfig_Defaults(t *testing.T) {
 	if !cfg.MessageNameResolution() {
 		t.Errorf("message name resolution should default to true")
 	}
+	if !cfg.MatchRosterProfiles() {
+		t.Errorf("match roster profiles should default to true")
+	}
+}
+
+func TestWithMatchRosterProfiles(t *testing.T) {
+	cfg := NewConfig("token", types.IntegrationEnvironment, WithMatchRosterProfiles(false))
+	if cfg.MatchRosterProfiles() {
+		t.Errorf("WithMatchRosterProfiles(false): got true")
+	}
+	if got := cfg.String(); !strings.Contains(got, "rosterProfiles:false") {
+		t.Errorf("Config.String() = %q, want rosterProfiles:false", got)
+	}
 }
 
 func TestWithMessageNameResolution(t *testing.T) {

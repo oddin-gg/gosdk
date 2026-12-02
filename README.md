@@ -222,6 +222,27 @@ need no market/outcome display names at all, or are prepared to compose
 them yourself. The SDK logs one Info line at `Client.New` when the option
 is off, so an unexpected `None` later has a findable cause.
 
+### Match roster profiles
+
+Every competitor carries its roster as `Competitor.PlayerIDs`. By default
+the competitors of every match snapshot also resolve each player's
+profile into `Competitor.Players`: one request per uncached player profile
+and locale, on the message-delivery path, and one failed player request
+fails the whole match build. The competitor's own profile is fetched
+either way. A consumer that does not read `Players` there can skip the
+work:
+
+```go
+cfg := gosdk.NewConfig(token, env,
+    gosdk.WithMatchRosterProfiles(false))
+// match.Competitors[i].Players is empty; PlayerIDs is set.
+player, err := client.Player(ctx, playerURN) // cached, on demand
+```
+
+`Client.Competitor` always resolves the profiles;
+`Client.CompetitorWithoutPlayerProfiles` never does. The SDK logs one Info
+line at `Client.New` when the option is off.
+
 ### When the REST API is down
 
 Building the event of a feed message may need the REST API (a match, its

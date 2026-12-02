@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -336,6 +337,94 @@ func TestClient_Competitor_Single(t *testing.T) {
 	}
 	if comp.ID != *urn {
 		t.Errorf("Competitor.ID = %v, want %v", comp.ID, *urn)
+	}
+}
+
+// newPlayerCountingCatalogClient is newCatalogClient with extra options
+// and a count of player-profile requests.
+func newPlayerCountingCatalogClient(t *testing.T, opts ...Option) (*Client, *atomic.Int64) {
+	t.Helper()
+	inner := catalogFixtureServer(t)
+	t.Cleanup(inner.Close)
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/players/") {
+			hits.Add(1)
+		}
+		inner.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	opts = append([]Option{WithAPIHost("api.example.test"), WithHTTPClient(newTestHTTPClient(srv))}, opts...)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, NewConfig("t", types.IntegrationEnvironment, opts...))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	closeClientOnCleanup(t, c)
+	return c, &hits
+}
+
+func TestClient_CompetitorWithoutPlayerProfiles(t *testing.T) {
+	c, hits := newPlayerCountingCatalogClient(t)
+	urn, _ := types.ParseURN("od:competitor:10")
+	comp, err := c.CompetitorWithoutPlayerProfiles(t.Context(), *urn)
+	if err != nil {
+		t.Fatalf("CompetitorWithoutPlayerProfiles: %v", err)
+	}
+	if len(comp.PlayerIDs) != 1 || comp.PlayerIDs[0].ToString() != "od:player:100" {
+		t.Errorf("PlayerIDs = %v, want [od:player:100]", comp.PlayerIDs)
+	}
+	if len(comp.Players) != 0 {
+		t.Errorf("Players = %v, want none", comp.Players)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("player profile requests = %d, want 0", got)
+	}
+}
+
+func TestClient_Match_RosterProfilesDefault(t *testing.T) {
+	c, hits := newPlayerCountingCatalogClient(t)
+	urn, _ := types.ParseURN("od:match:42")
+	m, err := c.Match(t.Context(), *urn)
+	if err != nil {
+		t.Fatalf("Match: %v", err)
+	}
+	if m.HomeCompetitor == nil {
+		t.Fatal("HomeCompetitor = nil")
+	}
+	if got := m.HomeCompetitor.PlayersFor(types.EnLocale); len(got) != 1 {
+		t.Errorf("home Players(en) = %v, want the resolved roster", got)
+	}
+	if hits.Load() == 0 {
+		t.Error("player profile requests = 0, want the roster resolved")
+	}
+}
+
+func TestClient_Match_RosterProfilesOff(t *testing.T) {
+	c, hits := newPlayerCountingCatalogClient(t, WithMatchRosterProfiles(false))
+	urn, _ := types.ParseURN("od:match:42")
+	m, err := c.Match(t.Context(), *urn)
+	if err != nil {
+		t.Fatalf("Match: %v", err)
+	}
+	if m.HomeCompetitor == nil {
+		t.Fatal("HomeCompetitor = nil")
+	}
+	if len(m.HomeCompetitor.PlayerIDs) != 1 || len(m.HomeCompetitor.Players) != 0 {
+		t.Errorf("home PlayerIDs=%v Players=%v, want ids only", m.HomeCompetitor.PlayerIDs, m.HomeCompetitor.Players)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("player profile requests = %d, want 0", got)
+	}
+
+	comp, err := c.Competitor(t.Context(), m.HomeCompetitor.ID)
+	if err != nil {
+		t.Fatalf("Competitor: %v", err)
+	}
+	if got := comp.PlayersFor(types.EnLocale); len(got) != 1 {
+		t.Errorf("Competitor Players(en) = %v, want the resolved roster", got)
 	}
 }
 
