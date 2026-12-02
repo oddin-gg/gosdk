@@ -1616,8 +1616,12 @@ func (m *machine) answeredAt(requestID int, err error, arrived time.Duration) {
 // maybeRequest asks for a recovery when the producer misses something and
 // nothing holds the request back.
 func (m *machine) maybeRequest(t *track, mono time.Duration) {
-	// no request goes out without the gap of a disabled period it would have to cover
-	m.seeEnabling(t)
+	// no request goes out without the gap of a disabled period it would have to cover, nor on
+	// a reading that found the producer disabled: a second reading could find it enabled with
+	// the gaps of that enable not opened yet
+	if !m.seeEnabling(t) {
+		return
+	}
 	if m.hasGaps(t) && m.canRequest(t, mono) && !m.delayHeld(t, mono) {
 		m.request(t, mono)
 	}
@@ -2272,11 +2276,13 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	}
 	m.log.Infof("Recovery %d of producer %d completed in %d ms, for %v",
 		a.requestID, t.id, (mono - a.issuedMono).Milliseconds(), a.causes)
+	if !m.hasDownGaps(t) {
+		m.bringUp(t, causeRecoveryCompleted)
+	}
+	// the gaps left, and those of a disabled period that the reading of the bring-up found
 	if m.hasDownGaps(t) {
 		m.maybeRequest(t, mono)
-		return
 	}
-	m.bringUp(t, causeRecoveryCompleted)
 }
 
 // retryRangeOf is what a session that drops the recovery asks for again: from where the
@@ -2973,7 +2979,8 @@ func (m *machine) producerDisabled(t *track) {
 // two readings show as well. It is read first by every fact that moves a lane's checkpoint (a
 // message or an alive a session finished, a completion, which also brings the producer up,
 // and a start the client sets, which can move the seed), by every request, so that none goes
-// out without the gap it has to cover, and by the tick, at least once a second. So the lanes'
+// out without the gap it has to cover, by every bring-up (markUp), so that the producer is not
+// told up with a disabled period not recovered, and by the tick, at least once a second. So the lanes'
 // starts at a change are where they were when the client made it, or earlier: whatever moved
 // them since the last reading was taken before the change.
 //
@@ -2991,7 +2998,11 @@ func (m *machine) producerDisabled(t *track) {
 // lane's start moves meanwhile only by what the session took before the disable (its
 // messages are dropped since, and nothing is asked for it), so the enable gives each lane a
 // gap from the start it has then.
-func (m *machine) seeEnabling(t *track) {
+//
+// It returns whether the producer is enabled as that reading found it, false for a reading
+// that fails: a caller decides on the same reading that reconciled the epoch, not on another
+// that may already see a change this one did not act on.
+func (m *machine) seeEnabling(t *track) bool {
 	enabled, epoch := m.catalog.enableState(t.id)
 	if epoch == unknownEpoch {
 		if m.started && t.epochKnown {
@@ -2999,7 +3010,7 @@ func (m *machine) seeEnabling(t *track) {
 			m.rememberDisabledStarts(t)
 			t.epochUnread = true
 		}
-		return
+		return false
 	}
 	unread := t.epochUnread
 	t.epochUnread = false
@@ -3007,17 +3018,18 @@ func (m *machine) seeEnabling(t *track) {
 		if unread {
 			m.forgetUnreadStarts(t)
 		}
-		return
+		return enabled
 	}
 	first := !t.epochKnown
 	t.epochKnown, t.epochSeen, t.enabledSeen = true, epoch, enabled
 	if !m.started || first {
-		return
+		return enabled
 	}
 	m.rememberDisabledStarts(t)
 	if enabled {
 		m.enabledAgain(t)
 	}
+	return enabled
 }
 
 // rememberDisabledStarts remembers, for each lane of the producer, where the session had got
@@ -3546,8 +3558,12 @@ func (m *machine) markDown(t *track, cause statusCause) {
 // markUp puts the producer up for cause; the first time since the feed opened,
 // whatever brought it up, it is up for its first recovery, which the client
 // hears of once per producer.
+//
+// It decides on one reading of the producer's enabled state, acted on first (seeEnabling): a
+// disable and an enable since the last reading leave the lanes the gaps of the disabled
+// period, and a producer with a gap that keeps it down is not told up.
 func (m *machine) markUp(t *track, given statusCause) {
-	if !m.catalog.enabled(t.id) || !t.down {
+	if !m.seeEnabling(t) || !t.down || m.hasDownGaps(t) {
 		return
 	}
 	cause := given

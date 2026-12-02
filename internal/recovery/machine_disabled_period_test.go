@@ -663,3 +663,76 @@ func TestDisabledPeriod_EnableKeepsTheCauseOfAnotherSessionsResetGap(t *testing.
 	expect(t, f.lastStatus(live).cause, causeSafetyNetReset, "why it is down")
 	expect(t, f.lastStatus(live).cause.reason(), types.ProcessingQueueDelayViolationProducerStatusReason, "the reason the client is told")
 }
+
+// The client enables the producer right after the tick's reading of it found it disabled, after
+// a disable longer than the maximum inactivity: the tick goes by that reading, so no silence is
+// judged on the alives from before the disable, and the next reading asks for the disabled
+// period from the checkpoint at the disable.
+func TestDisabledPeriod_AnEnableRightAfterTheTicksReadingIsNoSilence(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(2*time.Minute, pre)
+	told := len(f.statusesOf(live))
+	f.cat.flipAfterNextStateRead(live)
+	f.advance(time.Second)
+	f.advance(time.Second)
+	f.alive(live)
+	expectCalls(t, f, live, 2, "at the first alive since the enable")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts")
+	if slices.Contains(f.causesSince(live, told), causeAliveIntervalViolation) {
+		t.Fatalf("down for no alive after the enable: %v", f.causesSince(live, told))
+	}
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+}
+
+// The client enables the producer right after a completion's reading of it found it disabled:
+// the completion does not tell the producer up before the disabled period is recovered.
+func TestDisabledPeriod_AnEnableRightAfterACompletionsReadingIsNotToldUp(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.lost(1)
+	f.reopened(1)
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.accept(r)
+	f.clock.advance(time.Second)
+	f.live(1, live, 0)
+	cp, _ := f.checkpoint(1, live)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	told := len(f.statusesOf(live))
+	f.cat.flipAfterNextStateRead(live)
+	f.snapshotComplete(1, live, r.requestID)
+	for _, c := range f.statusesOf(live)[told:] {
+		if !c.down {
+			t.Fatalf("told up (%s) by a completion read with the producer disabled, enabled since", c.cause)
+		}
+	}
+	expectCalls(t, f, live, 3, "at the completion, whose bring-up read the enable")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts")
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the disabled period is recovered")
+}
+
+// The client enables the producer right after a request's reading of it found it disabled: no
+// recovery goes out on that reading, and the next reading, which acts on the enable, asks once
+// for the lost queue and the disabled period together.
+func TestDisabledPeriod_AnEnableRightAfterARequestsReadingAsksOnceForBoth(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.lost(1)
+	f.cat.flipAfterNextStateRead(live)
+	f.reopened(1)
+	expectCalls(t, f, live, 1, "at the reading that found the producer disabled")
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "once the enable is read")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.complete(f.lastSnapshot(live), 1)
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 2, "a minute later: one recovery covered the lost queue and the disabled period")
+	expectDown(t, f, live, false, "the live producer")
+}
