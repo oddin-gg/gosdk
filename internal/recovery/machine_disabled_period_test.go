@@ -1084,3 +1084,33 @@ func TestDisabledPeriod_ASessionWithNoReadingOfAProducerAtItsRegistrationGoesByT
 		expectDown(t, f, live, false, "the live producer once its disabled period is recovered")
 	})
 }
+
+// A session's queue is lost while the client has the live producer disabled: the lane gets its
+// gap, and the producer, disabled, is not told down for it. The client enables it, and an alive
+// reaches the machine before the next tick: the alive reads the enable before it tells the
+// status of the gaps, and the producer is told down once, for the cause the gaps give it (it was
+// enabled again, which the gap of the disabled period joined), not first for the lost queue and
+// then for the enable.
+func TestDisabledPeriod_TheFirstAliveAfterAnEnableTellsTheProducerDownOnce(t *testing.T) {
+	f, _ := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.lost(1)
+	f.reopened(1)
+	expectDown(t, f, live, false, "the live producer, disabled, with the session's queue lost")
+	f.cat.setDisabled(live, false)
+	told, asked := len(f.statusesOf(live)), len(f.snapshots(live))
+	f.clock.advance(time.Second)
+	f.alive(live)
+	var downs []statusCause
+	for _, c := range f.statusesOf(live)[told:] {
+		if c.public && c.down {
+			downs = append(downs, c.cause)
+		}
+	}
+	if !slices.Equal(downs, []statusCause{causeEnabledAgain}) {
+		t.Fatalf("the live producer was told down at the first alive after the enable for %v, want once for %v", downs, causeEnabledAgain)
+	}
+	f.recoverTheDisabledPeriod(live, asked, 1)
+	expectDown(t, f, live, false, "the live producer once its gap is recovered")
+}

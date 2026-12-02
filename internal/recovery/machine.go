@@ -966,9 +966,15 @@ func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received 
 // aliveOfEpoch is alive for an alive received in the producer's enable epoch epoch:
 // what it says of the producer's subscription holds only while the epoch is the
 // producer's.
+//
+// It goes by one reading of the producer's enabled state that reconciles the enable epoch
+// first (seeEnabling): a disable and an enable since the last reading give the lanes the gap of
+// the disabled period, which joins the gaps open, before the status of the gaps is told
+// (downForWhatIsMissing). So the producer is told down once, for the cause the gaps give it
+// (gapCause), and not first for a gap opened while it was disabled and then for the enable.
 func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, received Stamp, subscribed bool, epoch uint64) {
 	t := m.known(producerID)
-	if t == nil || !m.catalog.enabled(t.id) {
+	if t == nil || !m.seeEnabling(t) {
 		return
 	}
 	if !clockSample(generatedAt, received) {
@@ -2814,8 +2820,10 @@ func (m *machine) producerDisabled(t *track) {
 // message or an alive a session finished, a completion, which also brings the producer up,
 // and a start the client sets, which can move the seed), by every request, so that none goes
 // out without the gap it has to cover, by every bring-up (markUp), so that the producer is not
-// told up with a disabled period not recovered, by the safety net's last acceptance, so that
-// the gap of a disabled period vetoes the reset as any open gap does, by a session's open, whose
+// told up with a disabled period not recovered, by an alive of the alive channel, before it
+// tells the status of the gaps, so that the producer is told down once for them, by the safety
+// net's last acceptance, so that the gap of a disabled period vetoes the reset as any open gap
+// does, by a session's open, whose
 // new lanes it judges against the reading taken as the session registered (missedToggle), and
 // by the tick, at least once a second. So the lanes' starts at a change are where they were when
 // the client made it, or earlier: whatever moved them since the last reading was taken before
