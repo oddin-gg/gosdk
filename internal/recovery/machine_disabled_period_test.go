@@ -474,7 +474,7 @@ func TestDisabledPeriod_AStartTheClientSetsLaterKeepsTheDisabledPeriod(t *testin
 	f.advance(time.Second)
 	f.cat.setDisabled(live, false)
 	f.advance(time.Second)
-	f.m.rewind(live, f.now())
+	f.m.rewind(live, f.now(), f.stamp())
 	f.complete(first, 1)
 	expectCalls(t, f, live, 2, "once the first recovery completed")
 	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts, the client's start later")
@@ -585,7 +585,7 @@ func TestDisabledPeriod_AStartTheClientSetsBeforeTheDisableAndTheEnableAreReadKe
 	missing := f.now() // sent while disabled, dropped by the session
 	f.cat.setDisabled(live, false)
 	f.clock.advance(time.Second)
-	f.m.rewind(live, f.now())
+	f.m.rewind(live, f.now(), f.stamp())
 	f.complete(first, 1)
 	expectCalls(t, f, live, 2, "once the first recovery completed")
 	if after := f.lastSnapshot(live).after; !after.Before(missing) {
@@ -650,7 +650,7 @@ func TestDisabledPeriod_SessionOpenedWhileDisabledBeforeTheFirstRecoveryKeepsIts
 	f.clock.advance(time.Second)
 	dropped := f.now() // a live message session 2 dropped
 	f.advance(time.Second)
-	f.m.rewind(live, f.now())
+	f.m.rewind(live, f.now(), f.stamp())
 	f.cat.setDisabled(live, false)
 	f.advance(time.Second)
 	f.alive(live)
@@ -677,7 +677,7 @@ func TestDisabledPeriod_ProducerDisabledBeforeTheStartKeepsTheSeedAgainstALaterS
 	f.runWithAlives(15 * time.Second)
 	dropped := f.now() // a live message the session dropped
 	f.runWithAlives(15 * time.Second)
-	f.m.rewind(live, f.now())
+	f.m.rewind(live, f.now(), f.stamp())
 	f.cat.setDisabled(live, false)
 	f.advance(time.Second)
 	f.alive(live)
@@ -704,7 +704,7 @@ func TestDisabledPeriod_AStartTheClientSetsWhileDisabledHasNoEffectOnALaneThatTo
 	f.cat.setDisabled(live, true)
 	f.advance(time.Second)
 	f.advance(time.Second)
-	f.m.rewind(live, f.now())
+	f.m.rewind(live, f.now(), f.stamp())
 	f.cat.setDisabled(live, false)
 	f.advance(time.Second)
 	f.complete(first, 1)
@@ -811,7 +811,7 @@ func TestDisabledPeriod_AFailedFirstReadingAfterTheStartKeepsTheSeedAgainstALate
 	f.clock.advance(15 * time.Second)
 	dropped := f.now() // a live message the session dropped
 	f.clock.advance(15 * time.Second)
-	f.m.rewind(live, f.now())
+	f.m.rewind(live, f.now(), f.stamp())
 	delete(f.cat.unreadable, live)
 	f.advance(time.Second)
 	f.cat.setDisabled(live, false)
@@ -1262,4 +1262,61 @@ func TestDisabledPeriod_AProducerLearnedWhileDisabledKeepsTheRegistrationAsItsDi
 	f.alive(live)
 	expectCalls(t, f, live, 1, "at the live producer's first alive since the enable")
 	expectTime(t, f.lastSnapshot(live).after, at.wall, "where the recovery starts: where the session registered")
+}
+
+// Before the live producer's first recovery completes, the client sets a start a little ahead
+// of its clock, which the setter allows, while the session has taken nothing. The lanes take the
+// start capped at the producer's now as the client set it, not as the machine handles it: what
+// the producer sends after the client set it the client cannot have had. So a message sent
+// after that and dropped while the client has the producer disabled is asked for at the enable:
+// one the client disables right after the reading of its state that the start takes, before the
+// lanes move, and one still in the session's queue when the client disables the producer later.
+func TestDisabledPeriod_AStartTheClientSetsAheadIsCappedAtTheProducersNowAsItWasSet(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// handle hands the machine the start set at set, ahead of the producer's clock; it
+		// returns when the message the session drops was sent
+		handle func(f *feed, set Stamp) time.Time
+	}{
+		{"disabled right after the start's reading", func(f *feed, set Stamp) time.Time {
+			var dropped time.Time
+			f.cat.afterNextStateRead(live, func() {
+				f.cat.setDisabled(live, true)
+				f.clock.advance(time.Second)
+				dropped = f.now() // sent and dropped before the lanes move
+				f.clock.advance(time.Second)
+			})
+			f.m.rewind(live, set.wall.Add(50*time.Second), set)
+			return dropped
+		}},
+		{"disabled later, the message still queued", func(f *feed, set Stamp) time.Time {
+			f.clock.advance(3 * time.Second)
+			queued := f.now() // sent after the start was set, still in the session's queue
+			f.clock.advance(2 * time.Second)
+			f.m.rewind(live, set.wall.Add(50*time.Second), set)
+			f.cat.setDisabled(live, true)
+			f.advance(time.Second)
+			return queued
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFeed(t)
+			f.cat.from[live] = f.now().Add(-time.Hour)
+			f.open(1, all)
+			f.startFeed()
+			f.alive(live)
+			first := f.lastSnapshot(live)
+			f.clock.advance(time.Second)
+			dropped := c.handle(f, f.stamp())
+			f.advance(time.Second)
+			f.cat.setDisabled(live, false)
+			f.advance(time.Second)
+			f.complete(first, 1)
+			f.alive(live)
+			expectCalls(t, f, live, 2, "once the first recovery completed and the producer is enabled again")
+			if after := f.lastSnapshot(live).after; after.After(dropped) {
+				t.Fatalf("the recovery starts at %s, after the message sent at %s and dropped", fmtTime(after), fmtTime(dropped))
+			}
+		})
+	}
 }

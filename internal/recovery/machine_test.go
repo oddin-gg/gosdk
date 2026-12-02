@@ -348,7 +348,7 @@ func TestMachine_SessionOpenedLaterTakesAClientStartAheadCappedAtTheProducersNow
 	expectTime(t, got, openedAt, "the resume point five minutes on, nothing received")
 
 	// the client sets another start ahead: the lane takes it capped at the producer's now
-	f.m.rewind(pre, f.now().Add(59*time.Second))
+	f.m.rewind(pre, f.now().Add(59*time.Second), f.stamp())
 	setAt := f.now().Add(-time.Hour)
 	for range 30 {
 		f.clock.advance(10 * time.Second)
@@ -1801,7 +1801,7 @@ func TestMachine_RewindAfterStartOpensNoRequestOnItsOwn(t *testing.T) {
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
 	calls := len(f.out.calls)
-	f.m.rewind(pre, f.now().Add(-time.Hour))
+	f.m.rewind(pre, f.now().Add(-time.Hour), f.stamp())
 	f.alive(pre)
 	expect(t, len(f.out.calls), calls, "requests after a rewind alone")
 	expectDown(t, f, pre, false, "the producer")
@@ -1812,7 +1812,7 @@ func TestMachine_RewindFoldsIntoTheNextRequestAndTheResumePointAndClosesOnACover
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
 	rewound := f.now().Add(-time.Hour)
-	f.m.rewind(pre, rewound)
+	f.m.rewind(pre, rewound, f.stamp())
 	got, _ := f.resume(pre)
 	expectTime(t, got, rewound, "the resume point after the rewind")
 
@@ -1849,7 +1849,7 @@ func TestMachine_StartSetDuringTheFirstRecoveryReplacesTheSeedAndIsAskedForAfter
 	first := f.lastSnapshot(pre)
 	f.accept(first)
 	rewound := f.now().Add(-3 * time.Hour)
-	f.m.rewind(pre, rewound)
+	f.m.rewind(pre, rewound, f.stamp())
 	expectTime(t, first.after, f.start.Add(-2*time.Hour), "the recovery in flight keeps what it asked for")
 	got, _ := f.resume(pre)
 	expectTime(t, got, rewound, "the resume point")
@@ -1864,7 +1864,7 @@ func TestMachine_RewindToALaterPointIsIgnoredWithAWarning(t *testing.T) {
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
 	f.logs.take()
-	f.m.rewind(pre, f.now().Add(time.Hour))
+	f.m.rewind(pre, f.now().Add(time.Hour), f.stamp())
 	if f.m.byID[pre].rewind != nil {
 		t.Fatal("a later point was taken")
 	}
@@ -1879,7 +1879,7 @@ func TestMachine_RewindToALaterPointIsIgnoredWithAWarning(t *testing.T) {
 func TestMachine_RewindBeforeTheStartIsLeftToTheSeed(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
-	f.m.rewind(pre, f.now().Add(-time.Hour))
+	f.m.rewind(pre, f.now().Add(-time.Hour), f.stamp())
 	if f.m.byID[pre].rewind != nil {
 		t.Fatal("a rewind before the start was taken")
 	}
@@ -1952,14 +1952,14 @@ func TestMachine_RewindSetAgainToTheSamePointDoesNotOutliveTheRecoveryThatCovere
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
 	rewound := f.now().Add(-time.Hour)
-	f.m.rewind(pre, rewound)
+	f.m.rewind(pre, rewound, f.stamp())
 	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)
 	r := f.lastSnapshot(pre)
 	expectTime(t, r.after, rewound, "the request starts at the rewind")
 	f.accept(r)
-	f.m.rewind(pre, rewound) // the client sets the same value again
+	f.m.rewind(pre, rewound, f.stamp()) // the client sets the same value again
 	f.snapshotComplete(1, pre, r.requestID)
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
@@ -1972,10 +1972,10 @@ func TestMachine_SecondEarlierRewindLowersTheStartOfTheNextRequest(t *testing.T)
 	f := upWith(t, all)
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
-	f.m.rewind(pre, f.now().Add(-time.Hour))
+	f.m.rewind(pre, f.now().Add(-time.Hour), f.stamp())
 	earlier := f.now().Add(-2 * time.Hour)
-	f.m.rewind(pre, earlier)
-	f.m.rewind(pre, f.now().Add(-90*time.Minute)) // later than the lowest: no change
+	f.m.rewind(pre, earlier, f.stamp())
+	f.m.rewind(pre, f.now().Add(-90*time.Minute), f.stamp()) // later than the lowest: no change
 	f.connectionDown()
 	f.m.connectionUp()
 	f.alive(pre)

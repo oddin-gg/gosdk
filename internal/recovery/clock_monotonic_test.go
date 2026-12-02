@@ -135,7 +135,7 @@ func TestClientStartEntersTheMachineAsWallTimeOnly(t *testing.T) {
 	if got := r.a.machine.catalog.recoveryFrom(liveID); strings.Contains(got.String(), "m=") || !got.Equal(set.Round(0)) {
 		t.Fatalf("the seed read is %v, want %v with no monotonic reading", got, set.Round(0))
 	}
-	var relay startRelay
+	relay := startRelay{clock: r.clock}
 	relay.tell(liveID, set)
 	if got := relay.pending[0].to; strings.Contains(got.String(), "m=") {
 		t.Fatalf("the start told is %v, with a monotonic reading", got)

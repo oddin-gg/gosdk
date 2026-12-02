@@ -450,7 +450,7 @@ func TestMachineSeed_StartSetBeforeTheFirstSessionIsTheFirstRecoverysStart(t *te
 		}
 		set := f.now().Add(-10 * time.Minute)
 		f.logs.take()
-		f.m.rewind(pre, set)
+		f.m.rewind(pre, set, f.stamp())
 		f.open(1, all)
 		f.alive(pre)
 		expectTime(t, f.lastSnapshot(pre).after, set, "the first recovery")
@@ -473,7 +473,7 @@ func TestMachineSeed_StartSetReplacesTheSeedEarlierOrLater(t *testing.T) {
 		f.open(1, all)
 		f.startFeed()
 		set := f.now().Add(-30*time.Minute + delta)
-		f.m.rewind(pre, set)
+		f.m.rewind(pre, set, f.stamp())
 		expectTime(t, f.m.session(sid(1)).lane(pre).checkpoint, set, "the checkpoint no message moved")
 		f.alive(pre)
 		expectTime(t, f.lastSnapshot(pre).after, set, "the first recovery")
@@ -490,7 +490,7 @@ func TestMachineSeed_CheckpointAMessageMovedIsLeftWhenTheSeedIsReplaced(t *testi
 	f.alive(pre)
 	f.live(1, pre, 0)
 	moved, _ := f.checkpoint(1, pre)
-	f.m.rewind(pre, f.now().Add(-2*time.Hour))
+	f.m.rewind(pre, f.now().Add(-2*time.Hour), f.stamp())
 	got, _ := f.checkpoint(1, pre)
 	expectTime(t, got, moved, "the checkpoint")
 }
@@ -502,13 +502,13 @@ func TestMachineSeed_OnceRecoveredALaterStartIsIgnoredWithAWarningAndAnEarlierOn
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
 	f.logs.take()
-	f.m.rewind(pre, f.now().Add(time.Minute))
+	f.m.rewind(pre, f.now().Add(time.Minute), f.stamp())
 	lines := f.logs.take()
 	if len(lines) != 1 || !strings.HasPrefix(lines[0], "WARN") {
 		t.Fatalf("log = %v, want one warning", lines)
 	}
 	earlier := f.now().Add(-time.Hour)
-	f.m.rewind(pre, earlier)
+	f.m.rewind(pre, earlier, f.stamp())
 	got, _ := f.resume(pre)
 	expectTime(t, got, earlier, "the resume point after an earlier start")
 }
@@ -723,7 +723,7 @@ func TestMachineClose_NothingLeftUnhandledMakesThePointLaterThanHandlingItWould(
 		"rewind earlier": func(f *feed, handle bool, backTo map[int]time.Time) {
 			to := f.now().Add(-time.Hour)
 			if handle {
-				f.m.rewind(pre, to)
+				f.m.rewind(pre, to, f.stamp())
 			} else {
 				backTo[pre] = to
 			}
@@ -731,7 +731,7 @@ func TestMachineClose_NothingLeftUnhandledMakesThePointLaterThanHandlingItWould(
 		"rewind later": func(f *feed, handle bool, backTo map[int]time.Time) {
 			to := f.now().Add(30 * time.Second)
 			if handle {
-				f.m.rewind(pre, to)
+				f.m.rewind(pre, to, f.stamp())
 			} else {
 				backTo[pre] = to
 			}
@@ -795,7 +795,7 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	c, _ := f.checkpoint(1, pre)
 	f.lost(1) // the queue is lost at c
 	f.clock.advance(2 * time.Minute)
-	f.m.rewind(pre, c.Add(time.Minute)) // later than the checkpoint, not in the future
+	f.m.rewind(pre, c.Add(time.Minute), f.stamp()) // later than the checkpoint, not in the future
 	f.reopened(1)
 	f.clock.advance(10 * time.Second)
 	f.alive(pre)
@@ -812,7 +812,7 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	g.live(1, pre, 0)
 	c2, _ := g.checkpoint(1, pre)
 	g.lost(1)
-	g.m.rewind(pre, c2.Add(-30*time.Minute))
+	g.m.rewind(pre, c2.Add(-30*time.Minute), g.stamp())
 	g.reopened(1)
 	g.clock.advance(10 * time.Second)
 	g.alive(pre)
@@ -831,11 +831,11 @@ func TestMachineSeed_SameStartSetAgainWhileTheRecoveryForItIsInFlightDoesNotPinT
 	f.alive(pre)
 	first := f.lastSnapshot(pre)
 	to := seed.Add(-time.Hour)
-	f.m.rewind(pre, to)
+	f.m.rewind(pre, to, f.stamp())
 	f.accept(first)
 	f.snapshotComplete(1, pre, first.requestID)
 	second := f.lastSnapshot(pre)
-	f.m.rewind(pre, to) // the same again, while the recovery that covers it is in flight
+	f.m.rewind(pre, to, f.stamp()) // the same again, while the recovery that covers it is in flight
 	if f.m.byID[pre].rewind != nil {
 		t.Fatal("a rewind to the point it is at was opened")
 	}
@@ -864,7 +864,7 @@ func TestMachineSeed_StartSetToTheValueTheSeedAlreadyHasDoesNothing(t *testing.T
 	f.alive(pre)
 	for range 3 {
 		req := f.lastSnapshot(pre)
-		f.m.rewind(pre, seed)
+		f.m.rewind(pre, seed, f.stamp())
 		f.accept(req)
 		f.snapshotComplete(1, pre, req.requestID)
 	}
@@ -878,7 +878,7 @@ func TestMachineSeed_ReseedOpensNoRewind(t *testing.T) {
 	f.cat.from[pre] = f.now().Add(-30 * time.Minute)
 	f.open(1, all)
 	f.startFeed()
-	f.m.rewind(pre, f.now().Add(-time.Hour))
+	f.m.rewind(pre, f.now().Add(-time.Hour), f.stamp())
 	if f.m.byID[pre].rewind != nil {
 		t.Fatal("a reseed opened a rewind")
 	}
@@ -890,12 +890,12 @@ func TestMachineSeed_LaterStartWhileARewindIsOpenIsIgnoredWithAWarning(t *testin
 	f := upWith(t, all)
 	f.clock.advance(time.Minute)
 	f.live(1, pre, 0)
-	f.m.rewind(pre, f.now().Add(-time.Hour))
+	f.m.rewind(pre, f.now().Add(-time.Hour), f.stamp())
 	if f.m.byID[pre].rewind == nil {
 		t.Fatal("no rewind")
 	}
 	f.logs.take()
-	f.m.rewind(pre, f.now().Add(-30*time.Minute)) // later than the rewind there is
+	f.m.rewind(pre, f.now().Add(-30*time.Minute), f.stamp()) // later than the rewind there is
 	lines := f.logs.take()
 	if len(lines) != 1 || !strings.HasPrefix(lines[0], "WARN") {
 		t.Fatalf("log = %v, want one warning", lines)

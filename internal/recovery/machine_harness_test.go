@@ -63,6 +63,9 @@ type fakeCatalog struct {
 	// flipAfterStateRead toggles a producer after the next reading of its state and epoch,
 	// which still gets the old answer: armed by flipAfterNextStateRead.
 	flipAfterStateRead map[int]bool
+	// afterStateRead runs once after the next reading of a producer's state and epoch, which
+	// still gets the answer from before it: armed by afterNextStateRead.
+	afterStateRead map[int]func()
 }
 
 // observe counts a change of the producer's state that a read finds.
@@ -91,7 +94,20 @@ func (c *fakeCatalog) enableState(id int) (bool, uint64) {
 		delete(c.flipAfterStateRead, id)
 		c.flip(id)
 	}
+	if run := c.afterStateRead[id]; run != nil {
+		delete(c.afterStateRead, id)
+		run()
+	}
 	return enabled, epoch
+}
+
+// afterNextStateRead runs then once right after the next reading of the producer's state and
+// epoch, before the machine acts on that reading: what the client and the clock do meanwhile.
+func (c *fakeCatalog) afterNextStateRead(id int, then func()) {
+	if c.afterStateRead == nil {
+		c.afterStateRead = map[int]func(){}
+	}
+	c.afterStateRead[id] = then
 }
 
 // flipAfterNextStateRead arms the toggle of the producer's enabled state after the next

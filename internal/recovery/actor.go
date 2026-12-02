@@ -843,7 +843,7 @@ func (a *recoveryActor) handle(f fact) {
 			// before the feed starts the last start the client set is the seed
 			a.catalog.seeds[f.producer] = f.to
 		default:
-			m.rewind(f.producer, f.to)
+			m.rewind(f.producer, f.to, f.at)
 		}
 	case *recoverEventCommand:
 		a.recoverEvent(f)
