@@ -90,13 +90,18 @@ type recoveryActor struct {
 	// the broker routes here too). The ids of the requests in flight are all
 	// kept, so a snapshot_complete that comes hours after its request is not
 	// taken for a stray; the ids of the requests that ended are a bounded
-	// memory, endedOrder the oldest first, issuedKept of them at most.
-	issuedMu   sync.Mutex
-	issued     map[int]struct{}
-	inFlight   map[int]struct{}
-	endedOrder []int
-	issuedKept int
-	strayTold  atomic.Bool
+	// memory, endedOrder the oldest first, issuedKept of them at most. Each id has
+	// the producer it was asked for.
+	issuedMu sync.Mutex
+	issued   map[int]int
+	// inFlight is, by request id, the producer of each request in flight; discardQueued
+	// is, by request id, the sessions whose report of dropped messages has been queued:
+	// one per session and request, kept until the id is forgotten or asked for again.
+	inFlight      map[int]int
+	discardQueued map[int]map[uuid.UUID]struct{}
+	endedOrder    []int
+	issuedKept    int
+	strayTold     atomic.Bool
 
 	shutdown     chan struct{}
 	shutdownOnce sync.Once
@@ -246,8 +251,9 @@ func newRecoveryActor(
 		commands:        make(chan *recoverEventCommand, commandCapacity),
 		samples:         make(chan fact, sampleCapacity),
 		openAlives:      make(map[int]*factAlives),
-		issued:          make(map[int]struct{}),
-		inFlight:        make(map[int]struct{}),
+		issued:          make(map[int]int),
+		inFlight:        make(map[int]int),
+		discardQueued:   make(map[int]map[uuid.UUID]struct{}),
 		issuedKept:      issuedKept,
 		shutdown:        make(chan struct{}),
 		done:            make(chan struct{}),
@@ -374,8 +380,8 @@ func (a *recoveryActor) start() { a.postEssential(factStart{}) }
 // ever handled before such a fact posted before it. The alives of one producer keep
 // their order; the alives of different producers, which touch no common state, may
 // be handled in another order than they were posted.
-func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received Stamp, subscribed bool) {
-	alive := aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed}
+func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received Stamp, subscribed bool, epoch uint64) {
+	alive := aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed, epoch: epoch}
 	a.essentialMu.Lock()
 	if a.closed {
 		a.essentialMu.Unlock()
@@ -392,6 +398,28 @@ func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received 
 	a.essential = append(a.essential, f)
 	a.essentialMu.Unlock()
 	a.signal()
+}
+
+// onDiscarded posts that a session dropped, for a producer the client has disabled, a
+// message of a recovery or its snapshot_complete. A request this feed never asked for, or
+// one it has forgotten, or one of another producer, is of no concern: the report is dropped
+// here and never queued, and so is a second one of the same session for the same request.
+// A request that has ended is still of concern: the session may have dropped the delivery
+// before the machine ended the request, and the machine still remembers which sessions it
+// did not reach. The actor keeps the requests in flight under its own lock,
+// so the machine is not touched from this goroutine. ErrManagerClosed says it was not
+// taken in.
+func (a *recoveryActor) onDiscarded(session uuid.UUID, producerID, requestID int) error {
+	if a.isClosed() {
+		return ErrManagerClosed
+	}
+	if !a.admitDiscard(session, producerID, requestID) {
+		return nil
+	}
+	if !a.postEssential(factDiscarded{session: session, producer: producerID, requestID: requestID}) {
+		return ErrManagerClosed
+	}
+	return nil
 }
 
 // onSnapshotComplete posts a snapshot_complete a session took. A nil error says
@@ -420,11 +448,13 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 
 // remember notes a request id the actor asked for. It is kept until the request
 // ends, and then as long as it is among the last issuedKept that ended.
-func (a *recoveryActor) remember(requestID int) {
+func (a *recoveryActor) remember(requestID, producerID int) {
 	a.issuedMu.Lock()
 	defer a.issuedMu.Unlock()
-	a.issued[requestID] = struct{}{}
-	a.inFlight[requestID] = struct{}{}
+	a.issued[requestID] = producerID
+	a.inFlight[requestID] = producerID
+	// an id asked for again is a new request: the reports of the old one are no concern of it
+	delete(a.discardQueued, requestID)
 }
 
 // requestEnded says the request is no longer in flight: its id moves to the
@@ -445,8 +475,31 @@ func (a *recoveryActor) requestEnded(requestID int) {
 		// id may be in flight again by now: that one stays
 		if _, live := a.inFlight[oldest]; !live {
 			delete(a.issued, oldest)
+			delete(a.discardQueued, oldest)
 		}
 	}
+}
+
+// admitDiscard reports whether a report that the session dropped messages of the request
+// for the producer is to be queued: the actor must have asked for the request, of that
+// producer, and remember it, in flight or ended, and the session's report of it must not
+// have been queued already. What the report says is said once.
+func (a *recoveryActor) admitDiscard(session uuid.UUID, producerID, requestID int) bool {
+	a.issuedMu.Lock()
+	defer a.issuedMu.Unlock()
+	if p, ok := a.issued[requestID]; !ok || p != producerID {
+		return false
+	}
+	told := a.discardQueued[requestID]
+	if _, dup := told[session]; dup {
+		return false
+	}
+	if told == nil {
+		told = make(map[uuid.UUID]struct{})
+		a.discardQueued[requestID] = told
+	}
+	told[session] = struct{}{}
+	return true
 }
 
 func (a *recoveryActor) wasIssued(requestID int) bool {
@@ -477,10 +530,33 @@ func (a *recoveryActor) run() {
 			return
 		case <-a.wake:
 		case <-ticker.C:
-			a.handle(factTick{})
+			a.tickTurn()
 		}
 		a.drain()
 	}
+}
+
+// tickTurn is the actor's turn at a tick of its clock. The essential facts already queued
+// when the tick fired are handled first: they happened before it, and a deadline must not be
+// judged without them (a recovery timed out whose report of dropped messages was waiting,
+// say, would tell the producer up and count a failure). Only those: a fact posted while they
+// are handled waits for the drain after the tick, so a stream of them cannot hold the tick
+// back. The tick waits for at most the facts queued when it fired, which the drain after it
+// would have handled at once anyway. A close signalled meanwhile stops that drain, and the
+// tick is not handled: the facts left are the close's, and no deadline is judged without them.
+func (a *recoveryActor) tickTurn() {
+	a.drainEssentialUpTo(a.essentialQueued())
+	if a.stopping() {
+		return
+	}
+	a.handle(factTick{})
+}
+
+// essentialQueued is how many essential facts are queued now.
+func (a *recoveryActor) essentialQueued() int {
+	a.essentialMu.Lock()
+	defer a.essentialMu.Unlock()
+	return len(a.essential)
 }
 
 // drain takes what is queued, the essential facts first, then the commands, then
@@ -550,7 +626,13 @@ func (a *recoveryActor) stopping() bool {
 // slowest session out and move a resume point forward, which the close cannot
 // take back.
 func (a *recoveryActor) drainEssential() {
-	for {
+	a.drainEssentialUpTo(-1)
+}
+
+// drainEssentialUpTo is drainEssential for at most limit facts, every one for a limit
+// below zero.
+func (a *recoveryActor) drainEssentialUpTo(limit int) {
+	for n := 0; limit < 0 || n < limit; n++ {
 		if a.beforeEssential != nil {
 			a.beforeEssential()
 		}
@@ -671,6 +753,8 @@ func (a *recoveryActor) handle(f fact) {
 		m.sessionAlive(f.session, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
 	case factSnapshotComplete:
 		m.snapshotComplete(f.session, f.producer, f.requestID)
+	case factDiscarded:
+		m.recoveryDiscarded(f.session, f.producer, f.requestID)
 	case factChannelLost:
 		m.channelLost(f.session)
 	case factChannelReopened:
@@ -701,7 +785,7 @@ func (a *recoveryActor) handle(f fact) {
 // takeAlives hands the machine the alives of the fact.
 func (a *recoveryActor) takeAlives(f *factAlives) {
 	for _, alive := range f.slot.inOrder() {
-		a.machine.alive(f.producer, alive.generatedAt, aliveMark(alive.generatedAt, alive.received), alive.received, alive.subscribed)
+		a.machine.aliveOfEpoch(f.producer, alive.generatedAt, aliveMark(alive.generatedAt, alive.received), alive.received, alive.subscribed, alive.epoch)
 	}
 }
 

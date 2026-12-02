@@ -1051,6 +1051,26 @@ func TestNet_LostConnectionWhileAResetWaitsMakesNone(t *testing.T) {
 	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
 	// a lost connection is no failure of the net's: its backoff does not start
 	expect(t, f.m.session(sid(1)).nextResetAt, time.Duration(0), "the net's backoff after the loss")
+	// nor is it counted or warned for
+	expect(t, f.m.counters.resetRequestsFailed, 0, "resets counted as not made")
+	expect(t, f.logCount("did not reset session"), 0, "safety-net failure warnings")
+}
+
+// The same with a producer the net asked for disabled immediately before the loss: the loss is what
+// cancels the reset, and it is still no failure of the net's, so nothing is counted or warned for.
+func TestNet_LostConnectionWhileAResetWaitsWithAnAskedProducerDisabledIsNoFailureEither(t *testing.T) {
+	f := upNet(t, all)
+	before := f.calls()
+	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
+	f.cat.disabled[live] = true
+	f.m.connectionDown()
+	f.accept(f.lastSnapshot(pre))
+	f.accept(f.lastSnapshot(live))
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.m.session(sid(1)).pending == nil, true, "a reset pending")
+	expect(t, f.m.session(sid(1)).nextResetAt, time.Duration(0), "the net's backoff after the loss")
+	expect(t, f.m.counters.resetRequestsFailed, 0, "resets counted as not made")
+	expect(t, f.logCount("did not reset session"), 0, "safety-net failure warnings")
 }
 
 // ---- RecoveryClockTest: the safety net
@@ -1239,7 +1259,7 @@ func TestNet_GapOfAResetNotMadeYetDoesNotKeepAProducerDown(t *testing.T) {
 	f.m.markDown(f.m.byID[pre], causeConnectionLost)
 	expectDown(t, f.feed, pre, true, "the producer")
 	l := f.m.session(sid(1)).lane(pre)
-	l.gap = f.m.openGap(nil, l.checkpoint, true)
+	l.gap = f.m.openGap(nil, l.checkpoint, true, causeStarting)
 	f.m.upIfNothingMissing(f.m.byID[pre])
 	expectDown(t, f.feed, pre, false, "the producer with only the net's gap open")
 
@@ -1933,7 +1953,7 @@ func TestNet_GapOpenBeforeTheNetOpensItsOwnIsNotTheNets(t *testing.T) {
 	f := upNet(t, all)
 	s := f.m.session(sid(1))
 	l := s.lane(pre)
-	l.gap = f.m.openGap(nil, l.checkpoint, false)
+	l.gap = f.m.openGap(nil, l.checkpoint, false, causeStarting)
 	f.m.trigger(s, f.m.byID[pre], oldAge, f.m.mono())
 	expect(t, l.gap != nil, true, "a gap after the trigger")
 	expect(t, l.gap.pendingReset, false, "the gap is not the net's after it joined a real one")

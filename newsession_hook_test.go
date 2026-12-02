@@ -39,9 +39,10 @@ func (*lossRecordingProcessor) OnFeedChannelResetDone(uuid.UUID, uint64, bool)  
 func (*lossRecordingProcessor) OnFeedSessionGone(uuid.UUID)                          {}
 func (*lossRecordingProcessor) OnClientSessionOpened(uuid.UUID, types.MessageInterest, recovery.Stamp) {
 }
-func (*lossRecordingProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp)         {}
-func (*lossRecordingProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)                {}
-func (*lossRecordingProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool) {}
+func (*lossRecordingProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {}
+func (*lossRecordingProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
+func (*lossRecordingProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
+}
 func (*lossRecordingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
 	return nil
 }
@@ -117,4 +118,8 @@ func TestNewSession_ChannelBoundHookReportsTheSessionsQueueBoundToRecovery(t *te
 			}
 		})
 	}
+}
+
+func (*lossRecordingProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
 }

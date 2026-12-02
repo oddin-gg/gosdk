@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -155,10 +156,11 @@ func (r *actorRig) startWith(interest types.MessageInterest, sessions ...int) {
 	r.a.handle(factStart{})
 }
 
-// postAlive posts an alive of the producer generated now.
+// postAlive posts an alive of the producer generated now, in the enable epoch the
+// producers have until a test changes their state: 0.
 func (r *actorRig) postAlive(producerID int, subscribed bool) {
 	now := r.stamp()
-	r.a.onAlive(producerID, now.Wall(), now, subscribed)
+	r.a.onAlive(producerID, now.Wall(), now, subscribed, 0)
 }
 
 func kinds(facts []fact) []string {
@@ -451,11 +453,11 @@ func TestActor_AskedForRequestsAreRememberedUpToTheCap(t *testing.T) {
 	r := newActorRig(t)
 	r.a.issuedKept = 3
 	for id := 1; id <= 5; id++ {
-		r.a.remember(id)
+		r.a.remember(id, liveID)
 		r.a.requestEnded(id)
 	}
-	r.a.remember(6)     // still in flight
-	r.a.requestEnded(5) // twice changes nothing
+	r.a.remember(6, liveID) // still in flight
+	r.a.requestEnded(5)     // twice changes nothing
 	for id, want := range map[int]bool{1: false, 2: false, 3: true, 4: true, 5: true, 6: true, 7: false} {
 		if got := r.a.wasIssued(id); got != want {
 			t.Errorf("wasIssued(%d) = %v, want %v", id, got, want)
@@ -478,9 +480,9 @@ func TestActor_AskedForRequestsAreRememberedUpToTheCap(t *testing.T) {
 func TestActor_RequestInFlightIsRememberedWhileLaterOnesEnd(t *testing.T) {
 	r := newActorRig(t)
 	const inFlight = 1_000_000
-	r.a.remember(inFlight)
+	r.a.remember(inFlight, liveID)
 	for id := 1; id <= issuedKept+500; id++ {
-		r.a.remember(id)
+		r.a.remember(id, liveID)
 		r.a.eventEnded(eventOutcome{producerID: liveID, requestID: id, status: types.RecoveryStatusFailed})
 	}
 	if err := r.a.onSnapshotComplete(sid(1), liveID, inFlight); err != nil {
@@ -513,9 +515,9 @@ func TestActor_RequestInFlightIsRememberedWhileLaterOnesEnd(t *testing.T) {
 func TestActor_EveryEndOfARequestLeavesNoIdInFlight(t *testing.T) {
 	r := newActorRig(t)
 	r.a.requestEnded(1) // never asked for: ignored
-	r.a.remember(1)
+	r.a.remember(1, liveID)
 	r.a.requestEnded(1)
-	r.a.remember(2)
+	r.a.remember(2, liveID)
 	r.a.eventEnded(eventOutcome{producerID: liveID, requestID: 2, status: types.RecoveryStatusTimedOut})
 	r.a.issuedMu.Lock()
 	defer r.a.issuedMu.Unlock()
@@ -551,7 +553,7 @@ func TestActor_AliveIsHandledWithTheStampItWasReceivedWith(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	received := r.stamp()
-	r.a.onAlive(liveID, received.Wall(), received, true)
+	r.a.onAlive(liveID, received.Wall(), received, true, 0)
 	r.clock.advance(time.Hour)
 	r.a.drain()
 	if got := r.a.machine.byID[liveID].lastAliveAt; got != received.Mono() {
@@ -581,7 +583,7 @@ func TestActor_AliveFromTheFutureMovesTheSafePointToTheSDKsNow(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	now := r.stamp()
-	r.a.onAlive(liveID, now.Wall().Add(time.Hour), now, true)
+	r.a.onAlive(liveID, now.Wall().Add(time.Hour), now, true, 0)
 	r.a.drain()
 	if got := r.a.machine.byID[liveID].safePoint; !got.Equal(now.Wall()) {
 		t.Fatalf("safe point %v, want the SDK's now %v", got, now.Wall())
@@ -1658,7 +1660,7 @@ func TestActor_AlivesKeepTheirOrderAgainstEssentialFactsAndPerProducer(t *testin
 			continue
 		}
 		at := base.Add(time.Duration(i) * time.Millisecond)
-		r.a.onAlive(producers[rng.Intn(3)], at, Stamp{wall: at, mono: time.Duration(i) * time.Millisecond}, rng.Intn(5) != 0)
+		r.a.onAlive(producers[rng.Intn(3)], at, Stamp{wall: at, mono: time.Duration(i) * time.Millisecond}, rng.Intn(5) != 0, 0)
 		postedAfter[i] = lastEssential
 	}
 	handledEssential := map[uint64]bool{}
@@ -1826,7 +1828,7 @@ func TestActor_EarliestOfTheStartsAndAlivesLeftUnhandledTakesThePointBack(t *tes
 	// an alive left unhandled: the point goes back to its mark
 	point, base = run(func(r *actorRig, base time.Time) {
 		at := base.Add(-5 * time.Minute)
-		r.a.onAlive(liveID, at, Stamp{wall: at, mono: r.stamp().mono}, true)
+		r.a.onAlive(liveID, at, Stamp{wall: at, mono: r.stamp().mono}, true, 0)
 	})
 	if want := base.Add(-5 * time.Minute); !point.Equal(want) {
 		t.Fatalf("an alive left: the point = %v, want its mark, %v", point, want)
@@ -1896,7 +1898,7 @@ func TestActor_UnsubscribedAliveReceivedBeforeTheAnswerArrivedDoesNotGiveTheReco
 	receivedBefore := r.stamp()
 	r.clock.advance(time.Second)
 	r.a.postAnswer(id, nil) // arrives a second later, and is posted first
-	r.a.onAlive(liveID, receivedBefore.Wall(), receivedBefore, false)
+	r.a.onAlive(liveID, receivedBefore.Wall(), receivedBefore, false, 0)
 	r.a.drain()
 	if got := r.a.machine.counters.abandoned; got != 0 {
 		t.Fatalf("the recovery was given up by an alive received before the answer arrived (%d)", got)
@@ -1995,4 +1997,236 @@ func TestActor_CloseSignalledBetweenTheLookAndTheTakeLeavesTheClosureToTheClose(
 	if got := r.timestampForRecovery(liveID); !got.Equal(behind.Wall()) {
 		t.Fatalf("closing moved the point to %v, want it where it was, %v", got, behind.Wall())
 	}
+}
+
+// A report that a session dropped what a recovery sent is queued for a request the actor asked
+// for and still remembers, in flight or ended: the session may have dropped a delivery before
+// another fact ended the request, and the report still counts once the machine handles it. One
+// never asked for, or forgotten, is dropped at admission, and a session's report of a request is
+// queued once, so a feed that keeps naming a request cannot grow the queue.
+func TestActor_DiscardReportIsQueuedForARequestTheActorRemembers(t *testing.T) {
+	r := newActorRig(t)
+	r.a.issuedKept = 1
+	queued := func() int {
+		r.a.essentialMu.Lock()
+		defer r.a.essentialMu.Unlock()
+		return len(r.a.essential)
+	}
+	r.a.remember(1, liveID)
+	r.a.requestEnded(1)
+	for range 10_000 {
+		if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil { // ended, still remembered
+			t.Fatal(err)
+		}
+		if err := r.a.onDiscarded(sid(1), liveID, 2); err != nil { // never asked for
+			t.Fatal(err)
+		}
+		if err := r.a.onDiscarded(sid(1), preID, 1); err != nil { // another producer's
+			t.Fatal(err)
+		}
+	}
+	if got := queued(); got != 1 {
+		t.Fatalf("facts queued for a request that ended and is remembered = %d, want 1", got)
+	}
+	r.a.remember(3, liveID)
+	r.a.requestEnded(3) // the actor forgets request 1
+	if err := r.a.onDiscarded(sid(2), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 1 {
+		t.Fatalf("a report of a forgotten request was queued (%d facts)", got)
+	}
+	r.a.issuedMu.Lock()
+	_, kept := r.a.discardQueued[1]
+	r.a.issuedMu.Unlock()
+	if kept {
+		t.Fatal("the reports of a forgotten request are still remembered")
+	}
+}
+
+// One report per session and request is queued, whatever the session sends: a session that
+// cycles one request in flight through nine unknown ids, which pushes it out of its own memory
+// of what it reported, queues one report, not one per cycle, and none more once the request has
+// ended. A report whose producer is not the request's is not queued. A request asked for again
+// under the same id, once the actor forgot it, is a new one: its reports are queued again.
+func TestActor_DiscardReportIsQueuedOnceForASessionAndRequestInFlight(t *testing.T) {
+	r := newActorRig(t)
+	queued := func() int {
+		r.a.essentialMu.Lock()
+		defer r.a.essentialMu.Unlock()
+		return len(r.a.essential)
+	}
+	r.a.remember(1, liveID)
+	for i := range 10_000 {
+		id := 1
+		if i%10 != 0 {
+			id = 1000 + i%10 // nine unknown ids
+		}
+		if err := r.a.onDiscarded(sid(1), liveID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := queued(); got != 1 {
+		t.Fatalf("reports queued for one session and one request in flight = %d, want 1", got)
+	}
+	if err := r.a.onDiscarded(sid(2), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 2 {
+		t.Fatalf("reports queued with a second session = %d, want 2", got)
+	}
+	r.a.remember(2, liveID)
+	if err := r.a.onDiscarded(sid(1), preID, 2); err != nil { // another producer's
+		t.Fatal(err)
+	}
+	if got := queued(); got != 2 {
+		t.Fatalf("a report of another producer's request was queued (%d)", got)
+	}
+	r.a.requestEnded(1)
+	if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 2 {
+		t.Fatalf("a second report of a session for a request that ended was queued (%d)", got)
+	}
+	r.a.remember(1, liveID) // the id asked for again
+	if err := r.a.onDiscarded(sid(1), liveID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := queued(); got != 3 {
+		t.Fatalf("reports queued for the request asked for again under the same id = %d, want 3", got)
+	}
+}
+
+// ---- a tick after the facts already queued
+
+// pastTheDeadlineWithoutATick moves the feed's clock past the snapshot-complete timeout with
+// alives of both producers on the alive channel and in session 2's queue, but no tick: the
+// deadline is due at the next one.
+func pastTheDeadlineWithoutATick(f *feed) {
+	for range 32 {
+		f.clock.advance(10 * time.Second)
+		for _, p := range []int{pre, live} {
+			f.alive(p)
+			f.sessionAlive(2, p)
+		}
+	}
+}
+
+// tickWithQueued runs the actor's loop on the feed's machine with only the ticker to wake it,
+// the report that session 2 dropped requestID already queued, until a tick has been handled.
+// It returns the kinds of the facts handled, in order.
+func tickWithQueued(t *testing.T, f *feed, requestID int) []string {
+	t.Helper()
+	r := newActorRig(t)
+	r.a.machine = f.m
+	r.a.remember(requestID, live)
+	if err := r.a.onDiscarded(sid(2), live, requestID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.a.wake: // the nudge of the report: only the ticker wakes the loop now
+	default:
+	}
+	r.a.tickEvery = 5 * time.Millisecond
+	h := r.record()
+	r.run()
+	eventually(t, "a tick", func() bool { return slices.Contains(kinds(h.all()), "factTick") })
+	if !r.stop() {
+		t.Fatal("the actor did not stop")
+	}
+	return kinds(h.all())
+}
+
+// A report of dropped messages that is already queued when the deadline of its recovery is
+// due at a tick is handled before the tick: the recovery ends for the drop, so the producer is
+// not told up, no failure is counted and no failed recovery is published, and it is asked for
+// again from where it started.
+func TestActor_TickHandlesTheDropReportAlreadyQueuedBeforeTheRecoveryDeadline(t *testing.T) {
+	f, rq := olderGapClosedNewerSessionAwaited(t)
+	f.complete(f.lastSnapshot(pre), 2)
+	f.accept(rq)
+	pastTheDeadlineWithoutATick(f)
+	told, infos, failed := len(f.statusesOf(live)), len(f.out.infos), f.m.counters.failed
+	handled := tickWithQueued(t, f, rq.requestID)
+	if handled[0] != "factDiscarded" {
+		t.Fatalf("handled %v: the tick came before the report queued ahead of it", handled)
+	}
+	for _, c := range f.statusesOf(live)[told:] {
+		if !c.down {
+			t.Fatalf("the live producer was told up (%s)", c.cause)
+		}
+	}
+	expect(t, f.m.counters.failed, failed, "recoveries counted as failed")
+	for _, i := range f.out.infos[infos:] {
+		if i.producerID == live && !i.info.Successful() {
+			t.Fatalf("a failed recovery of the live producer was published (request %d)", i.info.RequestID())
+		}
+	}
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != rq.requestID, true, "the recovery asked for again")
+	expectTime(t, again.after, rq.after, "where it starts")
+}
+
+// The same for an event recovery whose only session left awaited dropped it: it ends as failed
+// for the drop, not as timed out.
+func TestActor_TickHandlesTheDropReportAlreadyQueuedBeforeTheEventRecoveryDeadline(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	id := f.recoverEvent(live)
+	f.acceptEvent(id)
+	f.close(1)
+	pastTheDeadlineWithoutATick(f)
+	handled := tickWithQueued(t, f, id)
+	if handled[0] != "factDiscarded" {
+		t.Fatalf("handled %v: the tick came before the report queued ahead of it", handled)
+	}
+	ends := f.endsOf(id)
+	if len(ends) == 0 {
+		t.Fatal("the event recovery did not end")
+	}
+	expect(t, ends[0].status, types.RecoveryStatusFailed, "how it ended")
+	expect(t, errors.Is(ends[0].err, errDiscarded), true, "it ended for the drop")
+}
+
+// The tick waits for the essential facts queued when it fired, and for no more: one posted
+// while those are handled is handled after the tick, so a stream of facts cannot hold it back.
+func TestActor_TickWaitsOnlyForTheFactsQueuedWhenItFired(t *testing.T) {
+	r := newActorRig(t)
+	r.a.postEssential(factChannelReopened{session: sid(1)})
+	posted := false
+	var order []string
+	r.a.setBeforeHandle(func(f fact) {
+		order = append(order, kinds([]fact{f})[0])
+		if !posted {
+			posted = true
+			r.a.postEssential(factChannelLost{session: sid(1)})
+		}
+	})
+	r.a.tickTurn()
+	expect(t, strings.Join(order, " "), "factChannelReopened factTick", "the facts handled in the tick's turn")
+	expect(t, r.a.essentialQueued(), 1, "facts left queued for the drain after the tick")
+}
+
+// A close signalled while a tick's turn handles the facts queued before it stops that drain,
+// and the tick is not handled: the facts left are the close's, and no deadline is judged
+// without them (an event recovery timed out whose report of dropped messages was left, say).
+func TestActor_TickIsNotHandledWhenTheCloseInterruptsItsDrain(t *testing.T) {
+	r := newActorRig(t)
+	r.a.postEssential(factChannelReopened{session: sid(1)})
+	r.a.postEssential(factDiscarded{session: sid(1), producer: liveID, requestID: 1})
+	takes := 0
+	r.a.beforeEssential = func() {
+		takes++
+		if takes == 2 {
+			r.a.signalStop() // after the first fact, before the report
+		}
+	}
+	h := r.record()
+	r.a.tickTurn()
+	expect(t, strings.Join(kinds(h.all()), " "), "factChannelReopened", "the facts handled in the tick's turn")
+	expect(t, r.a.essentialQueued(), 1, "facts left for the close")
 }

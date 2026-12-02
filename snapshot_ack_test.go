@@ -3,6 +3,7 @@ package gosdk
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,14 +21,35 @@ import (
 type fakeSnapshotProcessor struct {
 	err   error
 	calls atomic.Int32
+	// discards are the reports of dropped recovery messages, as session, producer and request id.
+	discardMu sync.Mutex
+	discards  [][3]any
+	// completes are the completions, as session, producer and request id.
+	completes [][3]any
+	// order is the calls in the order they came: "discarded" and "complete".
+	order []string
+	// discardErr is what OnRecoveryDiscarded answers.
+	discardErr error
+}
+
+func (f *fakeSnapshotProcessor) OnRecoveryDiscarded(_ context.Context, s uuid.UUID, p, req int) error {
+	f.discardMu.Lock()
+	defer f.discardMu.Unlock()
+	f.discards = append(f.discards, [3]any{s, p, req})
+	f.order = append(f.order, "discarded")
+	return f.discardErr
 }
 
 func (f *fakeSnapshotProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {}
 func (f *fakeSnapshotProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
-func (f *fakeSnapshotProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool) {
+func (f *fakeSnapshotProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
-func (f *fakeSnapshotProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
+func (f *fakeSnapshotProcessor) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, req int) error {
 	f.calls.Add(1)
+	f.discardMu.Lock()
+	f.completes = append(f.completes, [3]any{s, p, req})
+	f.order = append(f.order, "complete")
+	f.discardMu.Unlock()
 	return f.err
 }
 
@@ -65,7 +87,7 @@ func TestSession_SnapshotComplete_AckOnlyWhenAdmitted(t *testing.T) {
 			sessionID:                uuid.New(),
 		}
 		var acked atomic.Int32
-		o.processFeedMessage(t.Context(), newFM(), types.AllMessageInterest, func() { acked.Add(1) }, false, nil)
+		o.processFeedMessage(t.Context(), newFM(), types.AllMessageInterest, func() { acked.Add(1) }, false, nil, 0)
 		if proc.calls.Load() != 1 {
 			t.Fatalf("OnSnapshotCompleteReceived calls = %d, want 1", proc.calls.Load())
 		}
@@ -84,7 +106,7 @@ func TestSession_SnapshotComplete_AckOnlyWhenAdmitted(t *testing.T) {
 			sessionID:                uuid.New(),
 		}
 		var acked atomic.Int32
-		o.processFeedMessage(t.Context(), newFM(), types.AllMessageInterest, func() { acked.Add(1) }, false, nil)
+		o.processFeedMessage(t.Context(), newFM(), types.AllMessageInterest, func() { acked.Add(1) }, false, nil, 0)
 		if proc.calls.Load() != 1 {
 			t.Fatalf("OnSnapshotCompleteReceived calls = %d, want 1", proc.calls.Load())
 		}

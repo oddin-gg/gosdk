@@ -634,7 +634,7 @@ func TestManager_FeedCallbacksBeforeOpenAreNoOps(t *testing.T) {
 	r.mgr.OnFeedSessionGone(s1)
 	r.mgr.OnMessageProcessed(s1, liveID, now.Wall(), now, 0)
 	r.mgr.OnSessionAlive(s1, liveID, now.Wall(), now, true, false)
-	r.mgr.OnAliveReceived(liveID, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, true)
+	r.mgr.OnAliveReceived(liveID, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, true, r.enableEpoch(liveID))
 	if _, ok := r.mgr.ProducerStatus(liveID); ok {
 		t.Fatal("a status exists before Open")
 	}
@@ -934,8 +934,8 @@ func TestManager_AliveMovesTheLastMessageTimestampOfAnEnabledProducerToItsReceiv
 	now := r.clock.Now()
 	received := now.Wall().Add(2 * time.Second)
 	ts := types.MessageTimestamp{Created: now.Wall().Add(-time.Minute), Received: received}
-	r.mgr.OnAliveReceived(liveID, ts, now, true)
-	r.mgr.OnAliveReceived(preID, ts, now, true)
+	r.mgr.OnAliveReceived(liveID, ts, now, true, r.enableEpoch(liveID))
+	r.mgr.OnAliveReceived(preID, ts, now, true, r.enableEpoch(preID))
 	r.sync()
 	live, _ := r.pm.GetProducer(t.Context(), liveID)
 	if got := live.LastMessageTimestamp(); !got.Equal(received) {
@@ -1081,5 +1081,51 @@ func TestManager_StartSetAfterTheSeedsWereReadAndBeforeTheActorIsAttachedIsTheSe
 	r.alive(liveID)
 	if got := r.waitSnapshots(1)[0].afterMillis; got != set.UnixMilli() {
 		t.Fatalf("the first recovery after %d, want the start set while Open ran, %d", got, set.UnixMilli())
+	}
+}
+
+// A recovery whose messages the session dropped because the client had the producer disabled
+// did not reach the client: the producer is not up on its snapshot_complete, and the recovery
+// is asked for again, through the actor's facts in order.
+func TestManager_RecoveryDroppedWhileTheProducerWasDisabledIsAskedForAgain(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	s1 := uuid.New()
+	r.openSession(s1, types.AllMessageInterest)
+	r.alive(liveID)
+	asked := r.waitSnapshots(1)
+	id := asked[0].requestID
+
+	if err := r.mgr.OnRecoveryDiscarded(t.Context(), s1, liveID, id); err != nil {
+		t.Fatalf("OnRecoveryDiscarded: %v", err)
+	}
+	r.snapshotComplete(s1, liveID, id)
+	r.sync()
+	if _, ok := r.status(liveID); ok {
+		t.Fatal("the producer came up on a recovery that did not reach the client")
+	}
+	r.alive(liveID)
+	again := r.waitSnapshots(2)
+	if again[1].requestID == id {
+		t.Fatal("the recovery was not asked for again")
+	}
+	r.snapshotComplete(s1, liveID, again[1].requestID)
+	eventually(t, "the live producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+}
+
+// An alive of the alive channel carries the producer's enable epoch as the manager reads it
+// when the alive is received: every change of the producer's enabled state counts.
+func TestManager_AliveCarriesTheEnableEpochItWasReceivedIn(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	for _, enabled := range []bool{false, true} {
+		if err := r.pm.SetProducerState(t.Context(), liveID, enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.alive(liveID)
+	r.sync()
+	if got := r.mgr.actor().machine.byID[liveID].subscribedEpoch; got != 2 {
+		t.Fatalf("the alive's enable epoch = %d, want 2 (disabled once, enabled once)", got)
 	}
 }

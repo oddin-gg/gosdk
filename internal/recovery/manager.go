@@ -632,7 +632,12 @@ func (m *Manager) OnSessionAlive(session uuid.UUID, producerID int, generatedAt 
 // queue can only delay an alive, never drop it. received is when the session
 // took it; the producer's last-message timestamp moves to the one the feed
 // stamped on it.
-func (m *Manager) OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received Stamp, isSubscribed bool) {
+//
+// enableEpoch is the producer's enable epoch, read by the session in one reading with
+// the enabled check that let the alive through: an alive a session drops because the
+// client disabled the producer is dropped at a check of a later epoch, so an alive of
+// the current epoch is the last the SDK received.
+func (m *Manager) OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received Stamp, isSubscribed bool, enableEpoch uint64) {
 	a := m.actor()
 	if a == nil {
 		return
@@ -642,7 +647,19 @@ func (m *Manager) OnAliveReceived(producerID int, timestamp types.MessageTimesta
 			m.logger.WithError(err).WithField("producer_id", producerID).Error("recovery: set producer last message timestamp")
 		}
 	}
-	a.onAlive(producerID, timestamp.Created, received, isSubscribed)
+	a.onAlive(producerID, timestamp.Created, received, isSubscribed, enableEpoch)
+}
+
+// OnRecoveryDiscarded tells the actor a session dropped, for a producer the client has
+// disabled, a message of the recovery requestID or its snapshot_complete: the recovery
+// does not count as delivered to the session. Like the snapshot_complete it is never
+// dropped; a non-nil error says the manager is closed.
+func (m *Manager) OnRecoveryDiscarded(_ context.Context, session uuid.UUID, producerID int, requestID int) error {
+	a := m.actor()
+	if a == nil {
+		return ErrManagerClosed
+	}
+	return a.onDiscarded(session, producerID, requestID)
 }
 
 // OnSnapshotCompleteReceived admits a snapshot_complete a session took to the

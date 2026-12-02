@@ -22,7 +22,12 @@ func (d DummyManager) OnMessageProcessingEnded(sessionID uuid.UUID, producerID i
 }
 
 // OnAliveReceived ...
-func (d DummyManager) OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received Stamp, isSubscribed bool) {
+func (d DummyManager) OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received Stamp, isSubscribed bool, enableEpoch uint64) {
+}
+
+// OnRecoveryDiscarded ...
+func (d DummyManager) OnRecoveryDiscarded(ctx context.Context, session uuid.UUID, producerID int, requestID int) error {
+	return nil
 }
 
 // OnSnapshotCompleteReceived ...

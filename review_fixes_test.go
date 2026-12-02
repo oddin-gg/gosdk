@@ -343,7 +343,7 @@ func (r *recordingRecoveryProcessor) OnMessageProcessingStarted(uuid.UUID, int, 
 func (r *recordingRecoveryProcessor) OnMessageProcessingEnded(_ uuid.UUID, _ int, ts time.Time) {
 	r.endedTimestamp.Store(&ts)
 }
-func (r *recordingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool) {
+func (r *recordingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
 func (r *recordingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
 	return nil
@@ -451,7 +451,7 @@ func TestSession_ProcessFeedMessage_AdvancesRecoveryCursorForAllTypes(t *testing
 			// switch (Alive/SnapshotComplete) won't match.
 			fm.Message = &feedXML.FixtureChange{ProductID: 1, EventID: "od:match:1"}
 
-			o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil)
+			o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil, 0)
 
 			got := rec.endedTimestamp.Load()
 			if got == nil {
@@ -493,7 +493,7 @@ func TestSession_ProcessFeedMessage_CanceledSendDoesNotAdvanceCursor(t *testing.
 	// ctx.Done() ready, so it deterministically returns false (not admitted).
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	o.processFeedMessage(ctx, fm, types.AllMessageInterest, func() {}, false, nil)
+	o.processFeedMessage(ctx, fm, types.AllMessageInterest, func() {}, false, nil, 0)
 
 	got := rec.endedTimestamp.Load()
 	if got == nil {
@@ -531,7 +531,7 @@ type noopRecoveryProcessor struct{}
 
 func (noopRecoveryProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery.Stamp) {}
 func (noopRecoveryProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
-func (noopRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool) {
+func (noopRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
 func (noopRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
 	return nil
@@ -565,7 +565,7 @@ func TestSession_ProcessFeedMessage_ReplayDoesNotNotifyCache(t *testing.T) {
 				sessionID:                uuid.New(),
 			}
 			fm := &types.FeedMessage{Message: &feedXML.Alive{ProductID: 1}}
-			o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil)
+			o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil, 0)
 
 			if got := spy.calls.Load(); got != tc.wantCalls {
 				t.Errorf("OnFeedMessageReceived calls = %d, want %d", got, tc.wantCalls)
@@ -1772,7 +1772,7 @@ func (c *countingRecoveryProcessor) OnMessageProcessingStarted(uuid.UUID, int, r
 func (c *countingRecoveryProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time) {
 	c.ended.Add(1)
 }
-func (c *countingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool) {
+func (c *countingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
 func (c *countingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int) error {
 	return nil
@@ -1829,7 +1829,7 @@ func TestSession_ProcessFeedMessage_BuildErrorEndsProcessing(t *testing.T) {
 		Message: &feedXML.FixtureChange{ProductID: 1, EventID: "od:match:1"},
 	}
 
-	o.processFeedMessage(t.Context(), fm, types.AllMessageInterest, nil, false, nil)
+	o.processFeedMessage(t.Context(), fm, types.AllMessageInterest, nil, false, nil, 0)
 
 	if got := rec.started.Load(); got != 1 {
 		t.Errorf("Started count = %d, want 1", got)
@@ -1860,7 +1860,7 @@ func TestSession_ProcessFeedMessage_UnrecognizedTypeEndsProcessing(t *testing.T)
 		Message: &feedXML.FixtureChange{ProductID: 1, EventID: "od:match:1"},
 	}
 
-	o.processFeedMessage(t.Context(), fm, types.AllMessageInterest, nil, false, nil)
+	o.processFeedMessage(t.Context(), fm, types.AllMessageInterest, nil, false, nil, 0)
 
 	if got := rec.started.Load(); got != 1 {
 		t.Errorf("Started count = %d, want 1", got)
@@ -2071,4 +2071,16 @@ func TestClient_reconcileBrokerMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (r *recordingRecoveryProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
+func (noopRecoveryProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
+func (c *countingRecoveryProcessor) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
+	return nil
 }

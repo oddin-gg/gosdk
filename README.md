@@ -378,7 +378,25 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   one is ignored, with a WARN.
 - **When it completes.** A recovery completes once every subscription that
   receives the producer has taken its `snapshot_complete`; a gap opened
-  meanwhile asks for one more, and the producer comes up when none is open. A
+  meanwhile asks for one more, and the producer comes up when none is open. What a disabled producer's subscription drops never reaches the client, a
+  recovery's messages and its `snapshot_complete` included, so a recovery that
+  arrived while the client had the producer disabled does not count as delivered:
+  at once, when the subscription reports the drop, it is left with a gap that starts
+  no later than the recovery did (and no later than any older start it still needed)
+  and the recovery stops waiting for it, so however that recovery ends nothing has to
+  remember the drop; a report handled after the recovery already ended without reaching
+  the subscription leaves the same gap. Its checkpoint does not move, the producer is
+  down for the gap once it is enabled, before anything is asked for again, and it is
+  asked for again then (no failure, no backoff); it is up when that one completes. A subscription that already took the recovery's
+  `snapshot_complete` has what it sent, and a duplicate dropped later changes nothing.
+  An event recovery that arrived so ends for that subscription at once, and as
+  failed when no subscription is left to wait for it. A producer that was left down when the client disabled it, a session
+  closing or a request refused, comes up once it is enabled again, if nothing is
+  missing, at the tick after the first alive received since then says it is
+  subscribed: the alives of a disabled producer are dropped, so one from before the
+  disabling says nothing, and an alive that says unsubscribed keeps it down. A recovery
+  that completes brings a producer up as before, whatever the alive that asked for it
+  said. A
   subscription of the `SystemAliveOnly` interest has no lane and is not waited
   for. A producer no subscription receives has nothing to recover: it comes up
   on a fresh alive.
@@ -446,7 +464,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   has what the recovery sent) cancel the reset. The net then waits before it tries
   again, 1, 2 or 4 minutes by the number of resets it has made in the last ten
   minutes, as between resets, unless a lost connection or channel cancelled it: that
-  is no failure of the net's. It does not reset a
+  is no failure of the net's. Only a refusal, a timeout, a producer that
+  is disabled and the checks at the last acceptance count as the net's failures (the
+  failure counter and one WARN with the reason); a recovery given up and the
+  subscription's own `snapshot_complete` cancel with the backoff and no count. A
+  disabled producer among those the net asked for is the reason that is reported,
+  counted and warned, whichever of these ended the reset. It does not reset a
   subscription whose backlog reaches past the producer's stateful recovery window
   (its checkpoint of any enabled producer it receives is older than the start a
   recovery could have, or lies within ten minutes of it, at most half the window,

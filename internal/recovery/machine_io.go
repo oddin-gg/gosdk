@@ -83,6 +83,9 @@ type producerCatalog interface {
 	producer(id int) (producer types.Producer, ok bool)
 	// enabled reports whether the producer is enabled.
 	enabled(id int) bool
+	// enableEpoch is the producer's enable epoch: how many times its enabled state
+	// has changed, unknownEpoch when that cannot be read.
+	enableEpoch(id int) uint64
 	// recoveryFrom is the recovery start the client set, the zero time for none.
 	recoveryFrom(id int) time.Time
 }
@@ -200,6 +203,9 @@ const (
 	// causeSafetyNetReset: a session that was too far behind has its channel
 	// replaced, and what its queue held with it.
 	causeSafetyNetReset
+	// causeRecoveryDiscarded: a recovery's messages were dropped because the client had
+	// the producer disabled, so a session still misses what it sent.
+	causeRecoveryDiscarded
 )
 
 var causeDescriptions = map[statusCause]string{
@@ -215,6 +221,7 @@ var causeDescriptions = map[statusCause]string{
 	causeSessionOpened:          "a session opened that has a recovery to make",
 	causeRecoveryFailed:         "recovery failed too often in a row",
 	causeSafetyNetReset:         "a session too far behind was reset",
+	causeRecoveryDiscarded:      "a recovery was dropped while the producer was disabled",
 }
 
 // String is the cause in a few words, for the log.

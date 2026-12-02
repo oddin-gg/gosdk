@@ -54,6 +54,14 @@ type factSnapshotComplete struct {
 	requestID int
 }
 
+// factDiscarded is a session dropping, for a producer the client has disabled, a message of
+// a recovery, or its snapshot_complete: what the recovery sent did not reach the client.
+type factDiscarded struct {
+	session   uuid.UUID
+	producer  int
+	requestID int
+}
+
 // factChannelLost is a session's channel lost, and the queue it held with it.
 type factChannelLost struct{ session uuid.UUID }
 
@@ -138,6 +146,7 @@ func (factStart) isFact()            {}
 func (factAlives) isFact()           {}
 func (factSnapshotComplete) isFact() {}
 func (factChannelLost) isFact()      {}
+func (factDiscarded) isFact()        {}
 func (factChannelReopened) isFact()  {}
 func (factResetDone) isFact()        {}
 func (factAnswered) isFact()         {}
@@ -152,6 +161,8 @@ type aliveSeen struct {
 	generatedAt time.Time
 	received    Stamp
 	subscribed  bool
+	// epoch is the producer's enable epoch when the alive was received.
+	epoch uint64
 }
 
 // aliveSlot is the alives of a fact not taken yet: the alives of a producer come

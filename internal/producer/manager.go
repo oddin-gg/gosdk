@@ -464,7 +464,10 @@ var ErrProducerNotFound = errors.New("producer not found in catalog")
 // SetProducerState ...
 func (m *Manager) SetProducerState(ctx context.Context, id int, enabled bool) error {
 	return m.mutateProducerByIDCtx(ctx, id, func(p *data) error {
-		p.enabled = enabled
+		if p.enabled != enabled {
+			p.enabled = enabled
+			p.enableEpoch++
+		}
 		return nil
 	})
 }
@@ -519,6 +522,20 @@ func (m *Manager) IsProducerEnabled(ctx context.Context, id int) (bool, error) {
 	producer.mu.RLock()
 	defer producer.mu.RUnlock()
 	return producer.enabled, nil
+}
+
+// ProducerEnableEpoch reports, in one reading, whether the producer is enabled and
+// its enable epoch: the number of times its enabled state has changed. Something
+// read of the producer with one epoch was read before any change that a later epoch
+// counts.
+func (m *Manager) ProducerEnableEpoch(ctx context.Context, id int) (enabled bool, epoch uint64, err error) {
+	producer, err := m.producer(ctx, id)
+	if err != nil {
+		return false, 0, err
+	}
+	producer.mu.RLock()
+	defer producer.mu.RUnlock()
+	return producer.enabled, producer.enableEpoch, nil
 }
 
 // IsProducerDown ...

@@ -441,12 +441,22 @@ func (r *rig) openSession(id uuid.UUID, interest types.MessageInterest) {
 	r.mgr.OnFeedChannelRestored(id)
 }
 
+// enableEpoch is the producer's enable epoch, as a session reads it with its enabled check;
+// 0, the first epoch, for one the producer list does not have yet.
+func (r *rig) enableEpoch(producerID int) uint64 {
+	_, epoch, err := r.pm.ProducerEnableEpoch(r.t.Context(), producerID)
+	if err != nil {
+		return 0
+	}
+	return epoch
+}
+
 // alive is a subscribed alive of the producer, generated now, on the alive channel.
 func (r *rig) alive(producerID int) { r.aliveOf(producerID, true) }
 
 func (r *rig) aliveOf(producerID int, subscribed bool) {
 	now := r.clock.Now()
-	r.mgr.OnAliveReceived(producerID, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, subscribed)
+	r.mgr.OnAliveReceived(producerID, types.MessageTimestamp{Created: now.Wall(), Received: now.Wall()}, now, subscribed, r.enableEpoch(producerID))
 }
 
 // processed is a live message of the producer, generated now, that the session finished.

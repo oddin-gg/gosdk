@@ -50,7 +50,7 @@ func TestSession_ProcessFeedMessage_ProcessedFactCarriesTheRecoveryRequestID(t *
 				l := &factLog{}
 				o := factSession(l, &stepClock{})
 				fm := &types.FeedMessage{Message: tc.msg(requestID)}
-				o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil)
+				o.processFeedMessage(context.Background(), fm, types.AllMessageInterest, nil, false, nil, 0)
 				env := <-o.msgCh
 				if env.settled == nil {
 					t.Fatal("no processed fact rides the envelope")
@@ -108,7 +108,7 @@ func TestSession_ProcessFeedMessage_SystemAliveSessionIsNotClientProcessing(t *t
 			BasicFeedMessage: types.BasicFeedMessage{Timestamp: types.MessageTimestamp{Created: created}},
 			Message:          &feedXML.Alive{ProductID: 1, Subscribed: &subscribed},
 		}
-		o.processFeedMessage(context.Background(), fm, interest, nil, false, nil)
+		o.processFeedMessage(context.Background(), fm, interest, nil, false, nil, 0)
 		return rec
 	}
 

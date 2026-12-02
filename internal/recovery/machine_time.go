@@ -59,7 +59,9 @@ func (m *machine) tick() {
 			continue
 		}
 		t.disabledSeen = false
-		m.downWhileResetting(t)
+		// a gap opened while the producer was disabled could not be told: it is seen the
+		// first time the producer is enabled
+		m.downForWhatIsMissing(t)
 		if a := t.active; a != nil {
 			if m.stalledAmong(a.awaited, a.seen, mono) {
 				// a session with a client message in processing for longer than the
@@ -91,12 +93,13 @@ func (m *machine) tick() {
 			}
 			if !t.inactive && mono-last > m.settings.maxInactivity {
 				t.inactive = true
-				m.openProducerGap(t, t.lastAliveMark)
+				m.openProducerGap(t, t.lastAliveMark, causeAliveIntervalViolation)
 				// a producer that went silent while a recovery was in flight may have lost it
 				m.giveUp(t, mono, "the producer sent no alive for "+m.settings.maxInactivity.String(), false)
 				m.markDown(t, causeAliveIntervalViolation)
 			}
 			m.checkDelay(t, mono)
+			m.upIfNothingMissing(t)
 		}
 		m.maybeRequest(t, mono)
 	}
