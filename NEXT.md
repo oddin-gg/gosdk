@@ -1087,9 +1087,10 @@ stamped ahead moves the window's start no further forward than the raise does: a
 inside the window is asked for from where it began, not from the cap. That earliest clock
 reads early by the transit of an alive that was delayed, and the API refuses a start
 before its window, so retries would keep failing while delayed alives keep arriving: a
-start clamped to the window's start, or raised to it, goes `windowEdgeMargin` (one
-minute) after it. A gap that began inside the window is not clamped and keeps its start;
-one older than the window loses up to the margin at its edge. An alive with no positive timestamp, or stamped more than a
+start before the window's start plus `windowEdgeMargin` (one minute) is clamped to that,
+and a start raised to the window's start goes the margin after it. A gap that began inside the window past the margin
+is not clamped and keeps its start; one older than that loses up to the margin at its
+edge. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
 alive taken showed it, moved by any step of the SDK's clock since, is no clock
 (`farClocks.clock`): the actor refuses it where it comes in, counts it and logs a warning

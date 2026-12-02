@@ -1079,9 +1079,10 @@ func TestMachineClock_RecoveryAskedForAfterAStepStartsAWindowBackFromTheProducer
 	for _, step := range []time.Duration{30 * time.Second, -30 * time.Second} {
 		f := newFeed(t)
 		window := 3 * 24 * time.Hour
-		// the client's start is inside the producer's stateful window by two seconds, and
-		// outside it by the time the second request goes out five seconds on
-		from := f.now().Add(-window + 2*time.Second)
+		// the client's start is inside the producer's stateful window, past windowEdgeMargin, by
+		// two seconds, and inside the margin by the time the second request goes out five
+		// seconds on
+		from := f.now().Add(-window + windowEdgeMargin + 2*time.Second)
 		f.cat.from[pre] = from
 		f.open(1, all)
 		f.startFeed()
@@ -1781,6 +1782,36 @@ func TestMachineTime_DelayedAliveMovesNoRecoveryStartBeforeTheWindow(t *testing.
 	if retry := f.lastSnapshot(pre); retry.after.Before(trueStart) {
 		t.Fatalf("the retry starts at %s, before the window's start %s", retry.after, trueStart)
 	}
+}
+
+// A producer on time with a recovery window of an hour, a client's start 60 minutes 15
+// seconds back, the queue not bound, an alive delayed in transit by 30 seconds and then one on
+// time: the earliest reading places the window's start 60 minutes 30 seconds back, before the
+// client's start, which lies before the window's true start all the same. The start lies
+// before the window's start that reading places plus windowEdgeMargin, and is asked for from
+// there, inside the window, not from where it began, which the API refuses.
+func TestMachineTime_StartInsideTheEdgeMarginOfADelayedAlivesWindowIsAskedFromTheMargin(t *testing.T) {
+	const delay = 30 * time.Second
+	f := newFeedWith(t, defaultSettings(), 60)
+	start := f.now().Add(-(60*time.Minute + 15*time.Second))
+	f.cat.from[pre] = start
+	f.open(1, all)
+	f.startFeed()
+	f.lost(1)
+	f.aliveOffBy(pre, -delay, true)
+	f.clock.advance(time.Second)
+	f.alive(pre)
+	f.reopened(1)
+	expect(t, len(f.snapshots(pre)), 1, "recoveries once the queue is bound")
+	low := f.now().Add(-delay - time.Hour)
+	expect(t, start.Before(low), false, "the start lies inside the window by the earliest reading")
+	trueStart := f.now().Add(-time.Hour)
+	got := f.lastSnapshot(pre).after
+	if got.Before(trueStart) {
+		t.Fatalf("the recovery starts at %s, before the window's start %s", got, trueStart)
+	}
+	expectTime(t, got, low.Add(windowEdgeMargin), "the recovery's start")
+	expectTime(t, f.m.byID[pre].active.netAfter, start, "the start the net judges, the client's start")
 }
 
 // One alive stamped more than a day behind the SDK's clock between alives on time is no

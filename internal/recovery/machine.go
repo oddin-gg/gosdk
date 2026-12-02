@@ -1846,11 +1846,13 @@ func (m *machine) oldestGap(t *track) time.Time {
 // the alives of the last minute show (earliestNow), the reading the raise takes
 // too: one alive stamped ahead, the last, say, moves neither the clamp nor the
 // raise forward by itself, so a gap inside the window is asked for from where it
-// began, and the cap holds, as it holds the points. A start clamped or raised to the
-// window's start goes windowEdgeMargin after it.
+// began, and the cap holds, as it holds the points. A start before the window's start
+// plus windowEdgeMargin is clamped to that; one raised to the window's start goes
+// windowEdgeMargin after it.
 //
-// judged is the start without that margin: what the safety net judges the recovery's
-// start by (netAfter), so the margin makes none of its checks less cautious.
+// judged is the start without that margin, the gap's start clamped to the window's start:
+// what the safety net judges the recovery's start by (netAfter), so the margin makes none
+// of its checks less cautious.
 func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time) {
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 || oldestGap.IsZero() {
@@ -1861,8 +1863,10 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 	low := t.earliestNow(now).Add(-window)
 	edge := low.Add(windowEdgeMargin)
 	after, judged = m.capped(t, oldestGap), m.capped(t, oldestGap)
-	if oldestGap.Before(low) {
-		after, judged = m.capped(t, edge), m.capped(t, low)
+	if oldestGap.Before(edge) {
+		// before the window's start, or inside it by less than the margin, which an alive
+		// delayed in transit puts before the window's true start: from the margin after it
+		after, judged = m.capped(t, edge), m.capped(t, laterOf(oldestGap, low))
 	}
 	if low.After(now.wall) && judged.Before(low) {
 		// a producer's clock ahead of the SDK's by more than its window: the cap at the
@@ -1875,13 +1879,14 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 }
 
 // windowEdgeMargin is how far after the window's start (earliestNow less the window) a
-// recovery's start goes when it is clamped or raised to that start. The earliest clock
+// recovery's start goes when it is clamped or raised to that start; a start inside the
+// window by less than the margin is clamped to it as well. The earliest clock
 // the alives of the last minute show reads early by the transit of an alive that was
 // delayed, and the API refuses a start before its window: with the window's start read
 // so, every retry would be refused for as long as delayed alives keep arriving. The
 // margin keeps the start inside the window for a delay of up to a minute. A gap that
-// began inside the window is asked for from where it began; one older than the window
-// loses up to the margin at its edge, past what the window already cut from it.
+// began inside the window past the margin is asked for from where it began; one older
+// than that loses up to the margin at its edge, past what the window already cut from it.
 const windowEdgeMargin = time.Minute
 
 // windowStart is the earliest start a recovery of the producer may have now: the
@@ -3887,7 +3892,8 @@ type active struct {
 	// after is where it starts, the zero time for a full snapshot.
 	after time.Time
 	// netAfter is after without windowEdgeMargin, where a start clamped or raised to
-	// the window's start took it: what the safety net judges the start by
+	// the window's start took it, the gap's start clamped to the window's start: what
+	// the safety net judges the start by
 	// (earlierThanCheckpoints, askedFromTheWindowEdge), as cautious as without the margin.
 	netAfter time.Time
 	// issuedWall is when it was asked for by the SDK's wall clock: what the
