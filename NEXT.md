@@ -1065,6 +1065,43 @@ completes once every session that receives the producer has taken its
 seconds, then every 60 seconds, with the producer down. The oldest gap or
 checkpoint is the producer's resume point (`Producer.TimestampForRecovery`).
 
+Every point (a checkpoint, a message's or an alive's mark, the time a completed
+recovery moves a checkpoint to, a recovery's start, the resume point) is placed no
+later than `track.pointNow`: the earliest of the producer's clock as each alive of the
+last minute (`offsetWindow`) shows it, each with a clock ahead of the SDK's taken as the
+SDK's (`clockOffset.notAhead`); the alives the actor joins in one slot keep the clock
+each of them shows (`aliveSlot.clocks`, `machine.clockSeen`), each counted once. One
+alive stamped ahead moves no point forward; the cost is a recovery that repeats up to
+the lead of a producer whose clock is steadily ahead, and one whose clock every alive of
+the last minute shows ahead by more than its stateful recovery window is asked for from
+the window's start as the earliest of them places it (`track.earliestNow`), which then
+lies after the SDK's clock; one alive stamped ahead places no such start by itself. An alive with no positive timestamp, or stamped more than a
+day behind the SDK's clock (`farBehind`), is no clock (`clockSample`): the actor refuses
+it where it comes in, counts it and logs a warning (the first, then one in a thousand),
+so it enters no offset, joins no slot and moves nothing; a producer whose every alive is
+refused so is silent to the SDK. Ages, lateness, the safety net and
+the order of messages against a request read `producerNow`, the last alive's offset, as
+before. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
+known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
+recovery of the producer is asked for, an alive that places the producer's clock at the
+first alive earlier takes them back to it, the first one handled too when the first alives
+join in one slot, as the lowest of the slot places it, and with no start set an initial snapshot
+interval is counted back from the producer's clock there (`unrecoveredStart`). Every
+time.Time the machine compares is wall time only: the stamps are made so (`stampOf`) and
+the client's start is taken so, as Go's monotonic reading in a time.Time from time.Now
+would compare two of them by itself, against the wall clock after a step; durations
+between events, a completed handle's grace period included, read the stamps' monotonic
+side. The producers' clocks are trusted to run steadily, ahead of the SDK's or behind it:
+a step back or a jump forward is an operational fault, not handled, as the feed is
+trusted to stamp its messages.
+A session's
+end (`OnFeedSessionGone`) is told once both its channel consumer and its loop have
+exited (`sessionGone`): a graceful close stops the consumer first, and a
+snapshot_complete the loop still drains reaches the recovery before the end. An event recovery no session awaits and none saw ends failed with
+`errNotAwaited`, on the API's acceptance or when its last awaited session closes, never
+completed: nothing says its snapshot reached the client.
+
 ### Staying quiet for API-only clients
 
 There is no per-actor "dormant/armed" lifecycle and no `arm` event. Quietness

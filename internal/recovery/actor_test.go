@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -365,6 +366,229 @@ func TestActor_AlivesInARowTakeOneSlotAndAnUnsubscribedOneInItStillOpensTheGap(t
 	if r.a.machine.byID[preID].hasAlive != true {
 		t.Fatal("the other producer's alive was not taken")
 	}
+}
+
+// Alives joined in one slot keep the producer's clock as each of them shows it: an alive
+// of a producer behind the SDK's clock and one stamped ahead, queued before the actor
+// drains, leave the safe point no later than the producer's clock as the first shows it.
+func TestActor_AlivesJoinedInASlotKeepTheClockEachShows(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	const behind = 10 * time.Second
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-behind), now, true, 0)
+	r.clock.advance(time.Second)
+	now = r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(30*time.Second), now, true, 0)
+	r.a.drain()
+	tr := r.a.machine.byID[liveID]
+	producerNow := now.Wall().Add(-behind)
+	if tr.safePoint.After(producerNow) {
+		t.Fatalf("safe point %v after the producer's clock %v", tr.safePoint, producerNow)
+	}
+}
+
+// Each alive counts once among the offsets of the last minute, whether the actor hands it
+// over alone or joined with others: forty alives in forty seconds, the first of a producer's
+// clock ten seconds behind, keep that one among them, so the producer's now a point is
+// placed at stays ten seconds behind the SDK's clock.
+func TestActor_EachAliveCountsOnceAmongTheOffsetsOfTheLastMinute(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-10*time.Second), now, true, 0)
+	r.a.drain()
+	for range 39 {
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+		r.a.drain()
+	}
+	tr := r.a.machine.byID[liveID]
+	if got := len(tr.recentOffsets); got != 40 {
+		t.Fatalf("offsets kept = %d, want one for each of the 40 alives", got)
+	}
+	now = r.stamp()
+	if got, want := tr.pointNow(now), now.Wall().Add(-10*time.Second); got.After(want) {
+		t.Fatalf("producer's now for the points %v, after %v", got, want)
+	}
+}
+
+// The clocks a slot keeps are the newest maxRecentOffsets of the alives joined in it.
+func TestAliveSlot_KeepsTheClocksOfTheNewestAlivesUpToTheCap(t *testing.T) {
+	var s aliveSlot
+	for i := range maxRecentOffsets + 6 {
+		s.add(aliveSeen{generatedAt: time.Unix(int64(i+1), 0), subscribed: true})
+	}
+	expect(t, len(s.clocks), maxRecentOffsets, "clocks kept")
+	expect(t, s.clocks[len(s.clocks)-1].generatedAt.Unix(), int64(maxRecentOffsets+6), "the newest kept")
+	expect(t, s.clocks[0].generatedAt.Unix(), int64(7), "the oldest kept")
+}
+
+// An alive with no positive timestamp joined in a slot with a valid one stays out of the
+// clocks the points read, as an alive handled on its own does.
+func TestActor_AliveWithoutAPositiveStampJoinedInASlotStaysOutOfTheClocks(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	now := r.stamp()
+	r.a.onAlive(liveID, time.UnixMilli(0), now, true, 0)
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	tr := r.a.machine.byID[liveID]
+	if got := len(tr.recentOffsets); got != 1 {
+		t.Fatalf("offsets kept = %d, want the valid alive's alone", got)
+	}
+	now = r.stamp()
+	expectTime(t, tr.pointNow(now), now.Wall(), "the producer's now for the points")
+}
+
+// An alive stamped more than a day behind the SDK's clock is refused where it comes in and
+// counted: on its own, it enters no offset; joined in a slot after an alive on time, it does
+// not take that alive's place, which the machine still handles.
+func TestActor_AliveStampedMoreThanADayBehindIsRefusedAndCounted(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	tr := r.a.machine.byID[liveID]
+	kept := len(tr.recentOffsets)
+	r.clock.advance(time.Second)
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-farBehind-time.Millisecond), now, true, 0)
+	r.a.drain()
+	expect(t, len(tr.recentOffsets), kept, "offsets kept after the alive more than a day behind")
+	expectTime(t, tr.pointNow(r.stamp()), r.stamp().Wall(), "the producer's now for the points")
+	expect(t, r.a.counters.alivesRefused.Load(), uint64(1), "alives refused")
+
+	r.clock.advance(time.Second)
+	onTime := r.stamp()
+	r.postAlive(liveID, true)
+	r.clock.advance(time.Second)
+	now = r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-farBehind-time.Millisecond), now, true, 0)
+	r.a.drain()
+	expect(t, tr.lastAliveAt, onTime.mono, "the last alive the machine handled")
+	expectTime(t, tr.pointNow(r.stamp()), r.stamp().Wall(), "the producer's now for the points, joined")
+	expect(t, r.a.counters.alivesRefused.Load(), uint64(2), "alives refused")
+}
+
+// A client's start ahead, and the first two alives of a producer half a minute behind the
+// SDK's clock joined in one slot while the actor was busy: the lanes take the producer's
+// clock as the first of them shows it, as they do when each alive is handled on its own,
+// not as the second, ten seconds later, would place it.
+func TestActor_FirstAlivesJoinedInASlotHoldTheStartWhereTheFirstShowsTheClock(t *testing.T) {
+	for _, joined := range []bool{true, false} {
+		r := newActorRigAs(t, func(pm *producer.Manager, clock *fakeClock) {
+			if err := pm.SetProducerRecoveryFromTimestamp(t.Context(), liveID, clock.Now().Wall().Add(59*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		})
+		r.startWith(types.AllMessageInterest, 1)
+		r.a.drain()
+		first := r.stamp()
+		r.a.onAlive(liveID, first.Wall().Add(-30*time.Second), first, true, 0)
+		if !joined {
+			r.a.drain()
+		}
+		r.clock.advance(10 * time.Second)
+		now := r.stamp()
+		r.a.onAlive(liveID, now.Wall().Add(-30*time.Second), now, true, 0)
+		r.a.drain()
+		cp := r.a.machine.session(sid(1)).lane(liveID).checkpoint
+		expectTime(t, cp, first.Wall().Add(-30*time.Second), "the session's checkpoint, joined "+strconv.FormatBool(joined))
+	}
+}
+
+// A client's start ahead, and the first two alives of a producer joined in one slot while the
+// actor was busy: the first stamped ahead of the SDK's clock, the second, ten seconds later,
+// showing the producer half a minute behind it. The slot asks for the first recovery at once,
+// and it starts, as the session's checkpoint does, at the producer's clock at the first alive's
+// receipt as the second places it, not at the SDK's clock the first alive alone placed it at.
+func TestActor_FirstAlivesJoinedInASlotTakeTheStartBackToTheFirstAsTheLowestPlacesIt(t *testing.T) {
+	r := newActorRigAs(t, func(pm *producer.Manager, clock *fakeClock) {
+		if err := pm.SetProducerRecoveryFromTimestamp(t.Context(), liveID, clock.Now().Wall().Add(59*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	r.startWith(types.AllMessageInterest, 1)
+	r.a.drain()
+	first := r.stamp()
+	r.a.onAlive(liveID, first.Wall().Add(20*time.Second), first, true, 0)
+	r.clock.advance(10 * time.Second)
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-30*time.Second), now, true, 0)
+	r.a.drain()
+	want := first.Wall().Add(-30 * time.Second)
+	a := r.a.machine.byID[liveID].active
+	if a == nil {
+		t.Fatal("the slot asked for no recovery")
+	}
+	expectTime(t, a.after, want, "the first recovery")
+	expectTime(t, r.a.machine.session(sid(1)).lane(liveID).checkpoint, want, "the session's checkpoint")
+}
+
+// A client's start ahead, the session's queue not bound, so nothing is asked for: the first
+// two alives of a producer half a minute behind, half a minute apart, joined in one slot,
+// then an alive in a fact of its own showing the producer a minute behind. The slot's first
+// alive is the first the producer's clock is known at, so the later alive takes the
+// session's start back to the producer's clock at its receipt, a minute behind it.
+func TestActor_LaterAliveTakesTheStartBackToTheFirstAliveOfASlot(t *testing.T) {
+	r := newActorRigAs(t, func(pm *producer.Manager, clock *fakeClock) {
+		if err := pm.SetProducerRecoveryFromTimestamp(t.Context(), liveID, clock.Now().Wall().Add(59*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	r.startWith(types.AllMessageInterest, 1)
+	r.a.handle(factChannelLost{session: sid(1), gen: 1})
+	r.a.drain()
+	first := r.stamp()
+	r.a.onAlive(liveID, first.Wall().Add(-30*time.Second), first, true, 0)
+	r.clock.advance(30 * time.Second)
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-30*time.Second), now, true, 0)
+	r.a.drain()
+	r.clock.advance(10 * time.Second)
+	now = r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-time.Minute), now, true, 0)
+	r.a.drain()
+	if r.a.machine.byID[liveID].active != nil {
+		t.Fatal("a recovery was asked for while the session's queue is not bound")
+	}
+	expectTime(t, r.a.machine.session(sid(1)).lane(liveID).checkpoint, first.Wall().Add(-time.Minute), "the session's checkpoint")
+}
+
+// An initial snapshot interval, a producer up, and a slot of two alives: the clocks of the
+// slot take nothing back once the machine has handled an alive of the producer, so the
+// session's checkpoint and the resume point stay where the processed message put them, not
+// the interval back.
+func TestActor_SlotOfAlivesOfAProducerUpTakesNothingBack(t *testing.T) {
+	r := newActorRig(t)
+	r.a.machine.settings.initialSnapshot = 30 * time.Minute
+	r.startWith(types.AllMessageInterest, 1)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	id := r.a.machine.byID[liveID].active.requestID
+	r.a.postAnswer(id, nil)
+	r.clock.advance(time.Second)
+	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: id, taken: r.stamp()})
+	r.a.drain()
+	if r.a.machine.byID[liveID].down {
+		t.Fatal("the producer is not up after its first recovery")
+	}
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	taken := r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+	r.drainAll()
+	cp := r.a.machine.session(sid(1)).lane(liveID).checkpoint
+	expectTime(t, cp, taken.Wall(), "the session's checkpoint before the slot")
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	expectTime(t, r.a.machine.session(sid(1)).lane(liveID).checkpoint, cp, "the session's checkpoint after the slot")
+	expectTime(t, r.timestampForRecovery(liveID), cp, "the resume point after the slot")
 }
 
 // An alive is never dropped for want of room: the sample queue full changes

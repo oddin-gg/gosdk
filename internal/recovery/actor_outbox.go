@@ -79,6 +79,8 @@ func (c *actorCatalog) recoveryFrom(id int) time.Time {
 	if err != nil {
 		return time.Time{}
 	}
+	// wall time only, as every time the machine compares (stampOf)
+	at = at.Round(0)
 	c.seeds[id] = at
 	return at
 }

@@ -193,15 +193,34 @@ func TestMachineMark_MessageAheadOfTheProducersClockIsMarkedAtTheProducersNow(t 
 	expectTime(t, f.m.markOf(pre, earlier, at), earlier, "a second behind")
 }
 
-func TestMachineMark_BeforeTheFirstAliveOnlyAGrossFutureIsBounded(t *testing.T) {
+// Before the producer's first alive its clock is unknown: a message is marked no later
+// than the SDK's now, a little ahead or far.
+func TestMachineMark_BeforeTheFirstAliveAMessageIsMarkedNoLaterThanTheSDKsNow(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
 	at := f.stamp()
 	slightly := f.now().Add(30 * time.Second)
-	expectTime(t, f.m.markOf(pre, slightly, at), slightly, "30 s ahead is a fast clock")
+	expectTime(t, f.m.markOf(pre, slightly, at), f.now(), "30 s ahead")
+	earlier := f.now().Add(-time.Second)
+	expectTime(t, f.m.markOf(pre, earlier, at), earlier, "a second behind")
 	expectTime(t, f.m.markOf(pre, f.now().Add(time.Hour), at), f.now(), "an hour ahead")
 	expectTime(t, f.m.markOf(99, f.now().Add(time.Hour), at), f.now(), "a producer not tracked")
+}
+
+// A producer's clock ahead of the SDK's, as its alives say: a message stamped by it is
+// marked no later than the SDK's now, so a step back of that clock leaves nothing behind
+// the checkpoint.
+func TestMachineMark_MessageOfAProducerAheadOfTheSDKIsMarkedNoLaterThanTheSDKsNow(t *testing.T) {
+	f := upWith(t, all)
+	for range 3 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, 10*time.Minute, true)
+	}
+	at := f.stamp()
+	expectTime(t, f.m.markOf(pre, f.now().Add(10*time.Minute), at), f.now(), "stamped at the producer's now")
+	earlier := f.now().Add(-time.Second)
+	expectTime(t, f.m.markOf(pre, earlier, at), earlier, "a second behind the SDK's")
 }
 
 func TestMachineMark_AliveFromTheFutureIsMarkedAtTheSDKsNow(t *testing.T) {

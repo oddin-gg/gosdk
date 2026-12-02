@@ -23,7 +23,18 @@ type Stamp struct {
 }
 
 // NewStamp builds a stamp from its two readings.
-func NewStamp(wall time.Time, mono time.Duration) Stamp { return Stamp{wall: wall, mono: mono} }
+func NewStamp(wall time.Time, mono time.Duration) Stamp { return stampOf(wall, mono) }
+
+// stampOf is the one way a reading becomes a stamp: its wall side without the monotonic
+// reading Go keeps in a time.Time from time.Now. Two times that both carry one compare by
+// it alone, and a step of the wall clock moves the wall reading and not it: a point taken
+// from the SDK's clock would compare against a stored checkpoint by the wrong clock, and
+// could be taken for the earlier of the two while its wall time is the later. What the
+// machine compares as wall time is wall time only; durations between two events are read
+// on the mono side.
+func stampOf(wall time.Time, mono time.Duration) Stamp {
+	return Stamp{wall: wall.Round(0), mono: mono}
+}
 
 // Wall is the wall-clock reading.
 func (s Stamp) Wall() time.Time { return s.wall }
@@ -53,7 +64,7 @@ func (systemClock) Now() Stamp {
 	// One time.Now call serves both readings, so they are taken at the
 	// same moment.
 	t := time.Now()
-	return Stamp{wall: t, mono: t.Sub(processStart)}
+	return stampOf(t, t.Sub(processStart))
 }
 
 // wallStep is how far the difference between a stamp's wall and mono
@@ -100,11 +111,26 @@ func wallMinusMono(s Stamp) time.Duration {
 // clock not having moved with it. Less than that is the jitter of reading
 // two clocks, or a slew, and leaves it.
 func (o clockOffset) at(reading Stamp) time.Duration {
+	return o.offset + o.step(reading)
+}
+
+// notAhead is the offset as of a reading, with a producer's clock that was
+// ahead of the SDK's wall clock taken as the SDK's: what a point may be placed
+// at never runs ahead of the SDK's clock as it read when the offset was
+// measured, moved by any step of it since, as at moves it.
+func (o clockOffset) notAhead(reading Stamp) time.Duration {
+	return max(o.offset, 0) + o.step(reading)
+}
+
+// step is how far the wall clock stepped between the measure and the reading:
+// zero for less than wallStep, which is the jitter of reading two clocks, or a
+// slew.
+func (o clockOffset) step(reading Stamp) time.Duration {
 	step := wallMinusMono(reading) - o.skew
 	if step > wallStep || step < -wallStep {
-		return o.offset + step
+		return step
 	}
-	return o.offset
+	return 0
 }
 
 // producerNow is the producer's clock now: the SDK's wall clock at the

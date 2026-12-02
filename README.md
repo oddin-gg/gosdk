@@ -365,6 +365,17 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   the messages still in a subscription's buffer are lost, up to the buffer's size
   per subscription, and the point does not cover them: they lie before it (see
   Delivery guarantees).
+- **The producer's now a point is placed at.** A checkpoint, the point a completed
+  recovery moves a checkpoint to, the start of a recovery and the resume point are never
+  later than the producer's clock as every alive of the last minute shows it, a clock
+  ahead of the SDK's counting as the SDK's. One alive stamped ahead moves none of them
+  forward. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
+  the SDK's clock: they repeat up to that lead more than needed. An alive stamped more
+  than a day behind the SDK's clock, or with no positive timestamp, shows no clock: the
+  SDK ignores it and logs a WARN (the first, then one in a thousand). A producer's clock is
+  trusted to run steadily, ahead of the SDK's or behind it: one that steps back or jumps
+  forward is not handled, as the feed is trusted to stamp its messages. A subscription's
+  lateness and the safety net still read the producer's clock as its last alive shows it.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
   is the seed of a producer's first recovery, and the zero time clears it (a full
   snapshot). After `Connect` the zero time does nothing: what was set before it stays
@@ -372,7 +383,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   and a value the client sets after `Connect` replaces it, whether it is earlier or
   later (a value the seed already has does nothing; a lane whose queue was lost starts
   from the lost queue's checkpoint if that is earlier; a recovery already in flight
-  keeps what it asked for, and one more is asked for from the new value). Once the
+  keeps what it asked for, and one more is asked for from the new value). A start
+  ahead of the producer's clock is taken as the producer's now, read when a
+  subscription takes it, and the producer's first alive lowers what a subscription
+  took before its clock was known to it, so a start in the future is never kept as a
+  checkpoint or a resume point. Once the
   producer has a point of its own, an earlier value only lowers where the next
   recovery starts and opens no request, the point it is at does nothing, and a later
   one is ignored, with a WARN.
@@ -419,10 +434,15 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer has taken its `snapshot_complete`; it fails when the API refuses it,
   when the queue it waits for is lost (the connection, or a subscription's
   channel), and when nothing of it is heard for `WithSnapshotCompleteDeadline`
-  after the API accepted it. A producer going down for any other reason (a
+  after the API accepted it. One that no subscription awaits, because none
+  received the producer when it was asked for or the last that did closed before
+  taking its `snapshot_complete`, is still asked for and has its request id, but
+  nothing says its snapshot reached the client: it fails, for "no session awaits its
+  snapshot complete, so nothing says it arrived", once the API has accepted it. A producer going down for any other reason (a
   processing delay, an alive interval, an unsubscribed alive) does not end it. One asked for while a subscription
   is waiting for its queue to be bound waits for it. At most 128 per producer are
-  pending; an identical request while one is in flight is that one.
+  pending; an identical request while one is in flight is that one, unless no
+  subscription awaits that one any more: then it is a new request.
 - **The safety net.** A subscription whose live messages stay older than
   `WithStaleMessageLimit` (default 2 minutes, by the producer's clock, measured
   against the offset taken from its alives) for `WithStaleMessageWindow` (default

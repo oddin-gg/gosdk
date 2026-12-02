@@ -59,7 +59,10 @@ import (
 // with a producer's own timestamps (the clock offset, the cap at the
 // producer's now) is wall time. A step of the wall clock after an offset was
 // measured would read as an age, so the offset is moved by the step where it is
-// read: see clockOffset.at.
+// read: see clockOffset.at. Every time.Time the machine compares is wall time only:
+// the stamps are made so (stampOf), the client's start is taken so, and a producer's
+// stamps are parsed from the feed; Go's monotonic reading in a time.Time from
+// time.Now would compare two of them by itself, against the wall clock after a step.
 //
 // Event recoveries. The client may ask for one event's messages again, odds
 // only or stateful; any number run beside a producer's recovery, and each is
@@ -305,7 +308,8 @@ func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, open
 // asked for. A lane of a producer that has recovered starts at the producer's
 // now, with no gap: it has nothing from before it, and misses nothing a
 // recovery could bring; its checkpoint is that reading of the producer's clock
-// at openedAt, the reading taken before the session's queue was bound.
+// at openedAt, as a point may be placed at it (pointNow), the reading taken
+// before the session's queue was bound.
 func (m *machine) addLane(s *session, t *track, openedAt Stamp) {
 	l := &lane{producer: t.id}
 	s.lanes = append(s.lanes, l)
@@ -313,13 +317,13 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) {
 		return
 	}
 	if !t.everRecovered {
-		l.gap = m.openGap(nil, m.seed(t), false, causeSessionOpened)
+		l.gap = m.openGap(nil, m.seedAt(t, openedAt), false, causeSessionOpened)
 		l.checkpoint = l.gap.from
 		// a producer that is up with a recovery to make is down until it is made
 		m.markDown(t, causeSessionOpened)
 		return
 	}
-	l.checkpoint = t.producerNow(openedAt)
+	l.checkpoint = t.pointNow(openedAt)
 }
 
 // sessionClosed removes a session: it leaves the checkpoints and the
@@ -360,7 +364,8 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		delete(e.awaited, id)
 		delete(e.seen, id)
 		// as for a recovery: with no snapshot_complete seen, and none left to wait
-		// for, the API's answer decides (a snapshot_complete seen has accepted it)
+		// for, the API's answer decides (a snapshot_complete seen has accepted it);
+		// with none left, eventNoneAwaited says whether it completed
 		if e.allSeen() && e.accepted {
 			if len(e.awaited) == 0 {
 				m.eventNoneAwaited(e)
@@ -573,22 +578,24 @@ func (m *machine) rewind(producerID int, to time.Time) {
 
 // reseed replaces the seed of a producer that has not completed a first recovery: what
 // its lanes got from the old one (the gap, and the checkpoint that no message moved)
-// becomes the new one.
+// becomes the new one, capped at the producer's now as every lane takes it (seed). A
+// value the client set already does nothing.
 func (m *machine) reseed(t *track, to time.Time) {
-	if m.seed(t).Equal(to) {
+	if m.clientStart(t).Equal(to) {
 		return
 	}
 	t.seeded = &to
+	seed := m.seed(t)
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil || l.gap == nil {
 			continue
 		}
-		from := to
+		from := seed
 		if l.hasLoss {
 			// the queue was lost at a checkpoint, or the producer stopped sending: what that
 			// left out is missing whatever the start
-			from = earlierOf(to, l.lossFrom)
+			from = earlierOf(seed, l.lossFrom)
 		}
 		if l.checkpoint.Equal(l.gap.from) {
 			// no message moved it past the seed
@@ -872,13 +879,16 @@ func (m *machine) notSeen(s *session, mono time.Duration) {
 // alive is an alive from the SDK's own alive channel: the producer is there. It
 // measures the producer's clock offset and alive interval; subscribed, it is the
 // point everything before was sent; unsubscribed, the producer has stopped
-// sending since the last one that was. One without a positive timestamp is
-// ignored: as the producer's clock it would put the producer's now at or before
-// the epoch, and every recovery and resume point capped at it with it.
+// sending since the last one that was. One that shows no producer's clock
+// (clockSample), with no positive timestamp or stamped more than farBehind
+// behind the SDK's clock, is ignored: as the producer's clock it would put the
+// producer's now that far back, and every recovery and resume point capped at it
+// with it.
 //
 // markAt is what the safe point is taken from: generatedAt, or the producer's now
-// at receipt when the alive is stamped ahead of it. The offset is measured from
-// generatedAt as it is: it is the producer's clock. received is when the SDK
+// at receipt when the alive is stamped ahead of it, and no later than pointNow at
+// receipt. The offset is measured from generatedAt as it is: it is the producer's
+// clock, which ages are judged by. received is when the SDK
 // received it: the wall reading is compared with the producer's clock and
 // published, the monotonic one measures the alive interval and orders it against
 // the recovery's acceptance.
@@ -894,7 +904,7 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	if t == nil || !m.catalog.enabled(t.id) {
 		return
 	}
-	if !validStamp(generatedAt) {
+	if !clockSample(generatedAt, received) {
 		return
 	}
 	m.downForWhatIsMissing(t)
@@ -912,10 +922,35 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		measured := min(max(received.mono-t.lastAliveAt, time.Second), max(time.Second, m.settings.maxInactivity))
 		t.aliveInterval += (measured - t.aliveInterval) / 4
 	}
+	first := !t.hasAlive
 	t.hasAlive = true
 	t.lastAliveAt = received.mono
-	t.lastAliveMark = markAt
 	t.offset = measureOffset(generatedAt, received)
+	t.recentOffsets = recentOffsets(t.recentOffsets, t.offset, received.mono)
+	// the mark is a point: no later than the producer's now as the SDK has evidence
+	// for it, which this alive alone does not move forward
+	point := t.pointNow(received)
+	if t.firstClock.wall.IsZero() {
+		t.firstClock, t.firstPoint = received, point
+	}
+	if first {
+		// the producer's clock is known from now on: a client's start the lanes took
+		// before it, at the SDK's clock, goes back to it should the producer's be behind
+		m.holdLanesAt(t, m.unrecoveredStart(t, point))
+	}
+	if !t.everRecovered && t.active == nil {
+		// nothing asked for yet: an alive that shows the producer's clock behind what the
+		// first showed takes that start back to the producer's clock at the first, as the
+		// offsets known now place it. So does the first alive handled here when the slot it
+		// was joined in began with another (clockSeen): the lowest of the slot places it
+		// before the request this alive may ask for
+		if at := t.pointNow(t.firstClock); at.Before(t.firstPoint) {
+			t.firstPoint = at
+			m.holdLanesAt(t, m.unrecoveredStart(t, at))
+		}
+	}
+	markAt = earlierOf(markAt, point)
+	t.lastAliveMark = markAt
 	if t.inactive {
 		// an alive after a gap re-arms the cap at once
 		t.inactive = false
@@ -945,6 +980,46 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		t.gap = nil
 		m.bringUp(t, causeRecoveryCompleted)
 	}
+}
+
+// clockSeen records the producer's clock as an alive the actor joined with others
+// shows it, among the offsets of the last minute that the points read (pointNow), and,
+// before the machine has handled an alive of the producer, holds the lanes at the
+// producer's now at its receipt (holdLanesAt): the alive itself, if the machine is given
+// it, is handled by alive. One the machine would
+// ignore is ignored here too, and a producer the catalog does not have is counted by
+// alive alone.
+func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stamp) {
+	if _, ok := m.catalog.producer(producerID); !ok && m.byID[producerID] == nil {
+		return
+	}
+	t := m.known(producerID)
+	if t == nil || !m.catalog.enabled(t.id) || !clockSample(generatedAt, received) {
+		return
+	}
+	offset := measureOffset(generatedAt, received)
+	t.recentOffsets = recentOffsets(t.recentOffsets, offset, received.mono)
+	if t.firstClock.wall.IsZero() {
+		t.firstClock, t.firstPoint = received, received.wall.Add(-offset.notAhead(received))
+	}
+	if !t.hasAlive {
+		// the producer's clock is known from this alive's receipt on, not from the later one
+		// of the slot that alive handles: a client's start the lanes took before it goes back
+		// to the producer's now at this receipt, as alive would take it back had this one
+		// been handled on its own
+		m.holdLanesAt(t, m.unrecoveredStart(t, received.wall.Add(-offset.notAhead(received))))
+	}
+}
+
+// unrecoveredStart is what a lane of a producer that has not recovered may hold at most once
+// the producer's clock shows its now at point: point, or, with no start set by the client and
+// an initial snapshot interval, the interval counted back from point, as a lane opened before
+// the producer's clock was known counted it back from the SDK's.
+func (m *machine) unrecoveredStart(t *track, point time.Time) time.Time {
+	if m.clientStart(t).IsZero() && m.settings.initialSnapshot > 0 {
+		return point.Add(-m.settings.initialSnapshot)
+	}
+	return point
 }
 
 // processed says a session has finished a message of the producer. A live one
@@ -1214,15 +1289,19 @@ func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 }
 
 // eventNoneAwaited ends an accepted event recovery that no session is awaited for: as
-// completed when nothing was dropped or a session that had it closed, else as failed, for
-// the sessions took it out of it.
+// failed for the drop when sessions took it out of it and none that had it closed; as
+// failed, not completed, when no session saw its snapshot_complete (eventNotAwaited); else
+// as completed.
 func (m *machine) eventNoneAwaited(e *eventActive) {
-	if len(e.discarded) > 0 && !e.delivered {
+	switch {
+	case len(e.discarded) > 0 && !e.delivered:
 		m.counters.eventAbandoned++
 		m.failEvent(e, types.RecoveryStatusFailed, errDiscarded)
-		return
+	case !e.seenAny:
+		m.eventNotAwaited(e)
+	default:
+		m.eventCompleted(e)
 	}
-	m.eventCompleted(e)
 }
 
 // downForWhatIsMissing puts an enabled producer down that is up, or down only for a
@@ -1338,6 +1417,7 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 			// sessions still awaited
 			first := !e.seen[id]
 			e.seen[id] = true
+			e.seenAny = true
 			// a snapshot_complete says the API took the request, whatever it answers later
 			e.accepted = true
 			switch {
@@ -1490,6 +1570,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 		issuedMono:  mono,
 		seq:         m.nextSeq(),
 		requestedAt: t.producerNow(now),
+		asOf:        t.pointNow(now),
 		covers:      m.gapSeq,
 		awaited:     m.awaited(t),
 		seen:        make(map[uuid.UUID]bool),
@@ -1524,6 +1605,43 @@ func (m *machine) request(t *track, mono time.Duration) {
 // whyFirstFoundLate is why a recovery starts before a session's checkpoint when the
 // session's own late start accounts for it.
 const whyFirstFoundLate = "where the session was first found late"
+
+// holdLanesAt lowers what the producer's lanes hold after point, the producer's now as a
+// point may be placed at it (pointNow), to it, never raising anything: a client's start a
+// lane took at the SDK's clock before the producer's clock was known. The machine holds
+// them so at the producer's first alive, when its clock is known: a recovery is capped
+// there (capped), a completion moves no checkpoint back, and a point kept ahead of it would
+// start a later loss's gap where no recovery reached, and the resume point with it. Every
+// point taken since is taken capped (seed, markOf, the request's asOf). What a lane holds
+// is its checkpoint, its gap's start and the late start the gap took in (which a reset of
+// the net that is not made gives back to the lane, dropPending), where a lost queue began
+// and where the lane was late from.
+func (m *machine) holdLanesAt(t *track, point time.Time) {
+	lower := func(at *time.Time) {
+		if at.After(point) {
+			*at = point
+		}
+	}
+	for _, s := range m.sessions {
+		l := s.lane(t.id)
+		if l == nil {
+			continue
+		}
+		lower(&l.checkpoint)
+		if l.gap != nil {
+			lower(&l.gap.from)
+			if l.gap.fromLate {
+				lower(&l.gap.lateFrom)
+			}
+		}
+		if l.hasLoss {
+			lower(&l.lossFrom)
+		}
+		if l.lateSet {
+			lower(&l.lateFrom)
+		}
+	}
+}
 
 // earlierThanCheckpoints finds, for each session that awaits the recovery a, why it
 // starts before that session's checkpoint now, when it does.
@@ -1667,14 +1785,30 @@ func (m *machine) oldestGap(t *track) time.Time {
 }
 
 // after is where a recovery starts: the oldest open gap, clamped to the
-// producer's stateful recovery window and capped at the producer's now; the zero
-// time asks for a full snapshot.
+// producer's stateful recovery window and capped at the producer's now, but never
+// before the window's start when every alive of the last minute places that after
+// the SDK's clock, a producer ahead of the SDK by more than its window; the zero
+// time asks for a full snapshot. One alive stamped ahead, the last say, places no
+// such start by itself: the cap holds, as it holds the points.
 func (m *machine) after(t *track, oldestGap time.Time) time.Time {
 	after := oldestGap
-	if start, ok := m.windowStart(t); ok && !after.IsZero() {
+	start, ok := m.windowStart(t)
+	if ok && !after.IsZero() {
 		after = laterOf(after, start)
 	}
-	return m.capped(t, after)
+	after = m.capped(t, after)
+	if ok && !after.IsZero() {
+		now := m.clock.Now()
+		window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
+		if low := t.earliestNow(now).Add(-window); low.After(now.wall) && after.Before(low) {
+			// a producer's clock ahead of the SDK's by more than its window: the cap at the
+			// SDK's clock would ask from before the window, which the API refuses; the window's
+			// start, as the alives of the minute agree on it, is all there is to ask for, as
+			// for any gap older than the window
+			after = low
+		}
+	}
+	return after
 }
 
 // windowStart is the earliest start a recovery of the producer may have now: the
@@ -1688,16 +1822,16 @@ func (m *machine) windowStart(t *track) (time.Time, bool) {
 	return t.producerNow(m.clock.Now()).Add(-window), true
 }
 
-// capped is point, but no later than the producer's now (the SDK's, corrected
-// by the offset of the producer's last alive): a timestamp from the producer's
-// future, a component's fast clock or a bad value, moves neither a recovery nor a
+// capped is point, but no later than the producer's now as a point may be placed
+// at it (pointNow): a timestamp from the producer's future, a component's fast
+// clock, an alive stamped ahead or a bad value, moves neither a recovery nor a
 // resume point past what the producer has sent. The zero time, a full snapshot,
 // stays as it is.
 func (m *machine) capped(t *track, point time.Time) time.Time {
 	if point.IsZero() {
 		return point
 	}
-	return earlierOf(point, t.producerNow(m.clock.Now()))
+	return earlierOf(point, t.pointNow(m.clock.Now()))
 }
 
 // accepted says the API took the request; arrived is when it did, on the monotonic
@@ -1890,7 +2024,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		if a.seen[s.id] {
 			// the snapshot is as of the request, and what came after was in the queue before it
 			l.jump(mono)
-			l.checkpoint = laterOf(l.checkpoint, a.requestedAt)
+			l.checkpoint = laterOf(l.checkpoint, a.asOf)
 		}
 	}
 	t.rearm()
@@ -2093,6 +2227,10 @@ var (
 	// errDiscarded is why an event recovery ends as failed: what it sent was dropped
 	// because the client had the producer disabled.
 	errDiscarded = errors.New("its messages were dropped because the producer was disabled")
+	// errNotAwaited is why an event recovery ends failed, not completed, when no session
+	// awaits its snapshot_complete and none saw it: no session received the producer when
+	// it was asked for, or the last that did closed before it.
+	errNotAwaited = errors.New("no session awaits its snapshot complete, so nothing says it arrived")
 )
 
 // recoverEvent asks for one event's messages again, odds or stateful, and
@@ -2101,7 +2239,8 @@ var (
 // the producer has maxPendingEventRecoveries in flight. A producer the catalog
 // has disabled is not refused: the request is the client's, whatever the
 // producer's state. A request for an event and kind that is
-// in flight, or waiting for a channel, is that one: it gets its id. The
+// in flight, or waiting for a channel, is that one: it gets its id, unless no session
+// awaits the one in flight any more and none saw its snapshot_complete. The
 // outcome comes through the outbox, whenever it is: a refusal here is no
 // outcome, the caller has no recovery.
 func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool) (int, error) {
@@ -2113,7 +2252,11 @@ func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool)
 		return 0, fmt.Errorf("recovery: unknown producer %d", producerID)
 	}
 	for _, e := range m.eventRecoveries {
-		if e.producerID == producerID && e.eventID == eventID && e.stateful == stateful {
+		// one no session awaits any more, and none saw, is not joined: its snapshot may have
+		// gone before a session opened since was bound, and it ends failed (eventNotAwaited);
+		// the ask is a new request, which the sessions that receive the producer now await
+		if e.producerID == producerID && e.eventID == eventID && e.stateful == stateful &&
+			(len(e.awaited) > 0 || e.seenAny) {
 			return e.requestID, nil
 		}
 	}
@@ -2260,7 +2403,8 @@ func (m *machine) eventAnswered(e *eventActive, err error, mono time.Duration) {
 		e.accepted = true
 		e.heardAt = mono
 		if len(e.awaited) == 0 {
-			// no session takes snapshot_completes: nothing would ever complete it
+			// no session takes its snapshot_complete: nothing says its snapshot reached
+			// the client, and nothing would ever complete it
 			m.eventNoneAwaited(e)
 		}
 	default:
@@ -2284,6 +2428,15 @@ func (m *machine) eventCompleted(e *eventActive) {
 		t.rememberEvent(ended{requestID: e.requestID, seq: e.seq})
 	}
 	m.endEvent(e, types.RecoveryStatusCompleted, nil)
+}
+
+// eventNotAwaited ends the event recovery the API accepted that no session awaits and
+// none saw: failed, not completed, as nothing says its snapshot reached the client. It
+// was asked for, and its caller had its request id.
+func (m *machine) eventNotAwaited(e *eventActive) {
+	m.counters.eventAbandoned++
+	m.log.Infof("Event recovery %d of %s ended, not completed: %s", e.requestID, e.eventID.ToString(), errNotAwaited)
+	m.failEvent(e, types.RecoveryStatusFailed, errNotAwaited)
 }
 
 // failEvent ends the event recovery without completing: what it sent may still
@@ -2434,10 +2587,34 @@ func (m *machine) publishResumePoints() {
 	}
 }
 
-// seed is the client's recovery start, or the zero time for a full snapshot:
-// what the client set before the feed opened, or since while the producer had not
-// recovered.
+// seed is the client's recovery start, or the zero time for a full snapshot, as a
+// lane takes it: clientStart capped at the producer's now (capped), so that no lane
+// holds a point in the producer's future, however far ahead the client set it.
 func (m *machine) seed(t *track) time.Time {
+	return m.capped(t, m.clientStart(t))
+}
+
+// seedAt is the start a lane opened at the reading at takes of a producer that has not
+// recovered: the client's start capped at the producer's now then (pointNow), the reading
+// the session took before its queue was bound, however late the open is handled; with
+// none, and an initial snapshot interval, that interval counted back from the producer's
+// now then, not from the SDK's clock, which a producer behind by more than the interval
+// would leave in its future. The zero time, a full snapshot, stays as it is.
+func (m *machine) seedAt(t *track, at Stamp) time.Time {
+	from := m.clientStart(t)
+	switch {
+	case !from.IsZero():
+		return earlierOf(from, t.pointNow(at))
+	case m.settings.initialSnapshot > 0:
+		return t.pointNow(at).Add(-m.settings.initialSnapshot)
+	default:
+		return from
+	}
+}
+
+// clientStart is the start the client set: before the feed opened, or since while
+// the producer had not recovered; the zero time for a full snapshot.
+func (m *machine) clientStart(t *track) time.Time {
 	if t.seeded != nil {
 		return *t.seeded
 	}
@@ -3133,6 +3310,19 @@ func (m *machine) mono() time.Duration { return m.clock.Now().mono }
 // stamped with none, or with a time before the epoch, moves nothing.
 func validStamp(at time.Time) bool { return at.UnixMilli() > 0 }
 
+// farBehind is how far behind the SDK's clock an alive may be stamped and still show
+// the producer's clock: a day. Beyond, the stamp is a bad value, as one at the epoch is.
+const farBehind = 24 * time.Hour
+
+// clockSample reports whether an alive generated at generatedAt and received at
+// received shows the producer's clock: its stamp is a time (validStamp), and no more
+// than farBehind behind the SDK's clock at its receipt. One that does not is no
+// clock sample: it enters no offset, so the points ignore it, and it moves nothing
+// else.
+func clockSample(generatedAt time.Time, received Stamp) bool {
+	return validStamp(generatedAt) && received.wall.Sub(generatedAt) <= farBehind
+}
+
 // futureSkew is how far ahead of the SDK's wall clock a timestamp may be and
 // still count as the producer's clock being a little fast.
 const futureSkew = time.Minute
@@ -3151,16 +3341,16 @@ func aliveMark(generatedAt time.Time, received Stamp) time.Time {
 
 // markOf is the mark of a message of the producer generated at generatedAt and
 // taken by a session at the reading at: generatedAt, but no later than the
-// producer's now at that reading, by its last alive. The checkpoint is a running
-// maximum, so a timestamp ahead of the producer's clock would hold it ahead of
-// everything the producer sends for good, and a loss would start its gap there.
-// Before the producer's first alive it is aliveMark's bound.
+// producer's now at that reading as a point may be placed at it (pointNow). The
+// checkpoint is a running maximum, so a timestamp ahead of the producer's clock
+// would hold it ahead of everything the producer sends for good, and a loss would
+// start its gap there. A producer the machine does not know has aliveMark's bound.
 func (m *machine) markOf(producerID int, generatedAt time.Time, at Stamp) time.Time {
 	t := m.byID[producerID]
-	if t == nil || !t.hasAlive {
+	if t == nil {
 		return aliveMark(generatedAt, at)
 	}
-	return earlierOf(generatedAt, t.producerNow(at))
+	return earlierOf(generatedAt, t.pointNow(at))
 }
 
 func laterOf(a, b time.Time) time.Time {
@@ -3211,6 +3401,15 @@ type track struct {
 	subscribedEpoch uint64
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset
+	// recentOffsets are the offsets measured on the alives of the last offsetWindow,
+	// the last one always among them, oldest first: what pointNow reads.
+	recentOffsets []measuredOffset
+	// firstClock is when the SDK received the first alive of the producer it read, and
+	// firstPoint the producer's now then, as a point may be placed at it, as the offsets
+	// known last placed it: until the first recovery is asked for, an alive that places it
+	// earlier takes the lanes back to it.
+	firstClock Stamp
+	firstPoint time.Time
 	// aliveInterval is how often the producer sends an alive, a moving average.
 	aliveInterval time.Duration
 	// inactive says the producer went too long without an alive, and no alive has
@@ -3312,6 +3511,80 @@ func remembered(list []ended, e ended) []ended {
 // correct, and the producer's clock reads as the SDK's.
 func (t *track) producerNow(at Stamp) time.Time {
 	return at.wall.Add(-t.offsetAt(at))
+}
+
+// pointNow is the producer's clock at a reading as far as the SDK has evidence
+// for it: what a request's time, a checkpoint and a resume point are placed at,
+// never producerNow when that runs ahead. It is the earliest of the producer's
+// clock as each alive of the last offsetWindow shows it, the last alive's always
+// among them, each with a producer's clock ahead of the SDK's taken as the SDK's
+// (clockOffset.notAhead). So an alive stamped ahead moves no point forward by
+// itself, the alives before it hold it, and a producer's clock that runs ahead of
+// the SDK's places no point there: the SDK's clock is the one it trusts for that.
+// An alive stamped more than farBehind behind the SDK's clock is no clock sample
+// (clockSample) and never among them: a bad value, it would rest the points there
+// for the whole of offsetWindow. Ages and lateness are judged by producerNow, the producer's clock as
+// its last alive shows it, not by this: they compare two readings of that one
+// clock. Before the first alive it is the SDK's wall clock.
+func (t *track) pointNow(at Stamp) time.Time {
+	if !t.hasAlive {
+		return at.wall
+	}
+	offset := t.offset.notAhead(at)
+	for _, o := range t.recentOffsets {
+		if at.mono-o.at <= offsetWindow {
+			offset = max(offset, o.offset.notAhead(at))
+		}
+	}
+	return at.wall.Add(-offset)
+}
+
+// earliestNow is the earliest producer's clock the alives of the last offsetWindow
+// show at a reading, the last alive's among them: pointNow without the SDK's clock
+// as its bound, so a producer's clock that every one of them shows ahead of the
+// SDK's is read as it is. Before the first alive it is the SDK's wall clock.
+func (t *track) earliestNow(at Stamp) time.Time {
+	if !t.hasAlive {
+		return at.wall
+	}
+	offset := t.offset.at(at)
+	for _, o := range t.recentOffsets {
+		if at.mono-o.at <= offsetWindow {
+			offset = max(offset, o.offset.at(at))
+		}
+	}
+	return at.wall.Add(-offset)
+}
+
+// offsetWindow is how long an offset measured on an alive holds the producer's now
+// back for the points (pointNow).
+const offsetWindow = time.Minute
+
+// maxRecentOffsets bounds the offsets kept for offsetWindow. Beyond it the oldest go:
+// a producer sends an alive every few seconds, far fewer than this in the window.
+const maxRecentOffsets = 64
+
+// measuredOffset is an offset and when its alive was received, on the monotonic clock.
+type measuredOffset struct {
+	at     time.Duration
+	offset clockOffset
+}
+
+// recentOffsets is list with the offset measured at at, and without those measured
+// more than offsetWindow before it or beyond maxRecentOffsets. An alive is in it once: the
+// actor records the clock of every alive it joined (clockSeen) before it hands over those
+// the machine needs (alive), and one handed over is the same reading, not a second one.
+func recentOffsets(list []measuredOffset, offset clockOffset, at time.Duration) []measuredOffset {
+	list = slices.DeleteFunc(list, func(o measuredOffset) bool { return at-o.at > offsetWindow })
+	m := measuredOffset{at: at, offset: offset}
+	if slices.Contains(list, m) {
+		return list
+	}
+	list = append(list, m)
+	if len(list) > maxRecentOffsets {
+		list = slices.Delete(list, 0, len(list)-maxRecentOffsets)
+	}
+	return list
 }
 
 // offsetAt is the offset of the producer's clock as of a reading.
@@ -3541,8 +3814,12 @@ type active struct {
 	issuedMono time.Duration
 	// seq is its sequence number: what orders it among the requests sent.
 	seq uint64
-	// requestedAt is when it was asked for, by the producer's clock.
+	// requestedAt is when it was asked for, by the producer's clock: what orders the
+	// messages a session takes against it.
 	requestedAt time.Time
+	// asOf is when it was asked for, by the producer's clock as a point may be placed
+	// at it (pointNow): what the checkpoint of a session that saw it moves to.
+	asOf time.Time
 	// covers is the number of the last gap it covers.
 	covers uint64
 	// earlier says, for each session that awaits it, why it asked for history from
@@ -3626,6 +3903,9 @@ type eventActive struct {
 	// has closed since.
 	discarded map[uuid.UUID]bool
 	delivered bool
+	// seenAny says a session it awaited saw its snapshot_complete, one that closed
+	// since included: only then did its snapshot reach the client.
+	seenAny bool
 	// accepted says the API took it, or a snapshot_complete said so.
 	accepted bool
 	// heardAt is when the API accepted it, or a session that awaits it last took

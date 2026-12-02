@@ -292,7 +292,7 @@ func (f *fakeManagerOps) completeHandle(id int, status types.RecoveryRequestStat
 	}
 	f.mu.Unlock()
 	if found != nil {
-		found.complete(status, err, time.Now())
+		found.complete(status, err, SystemClock().Now())
 	}
 	return found
 }
@@ -335,7 +335,7 @@ func (f *fakeManagerOps) processingSince() map[uuid.UUID]time.Duration {
 	return out
 }
 
-func (f *fakeManagerOps) gcHandles(time.Time) {
+func (f *fakeManagerOps) gcHandles(Stamp) {
 	f.mu.Lock()
 	f.gcs++
 	f.mu.Unlock()
@@ -371,6 +371,8 @@ type rig struct {
 
 	mu       sync.Mutex
 	messages []types.RecoveryMessage
+	// collected is closed once the collector has taken the last message of the stream.
+	collected chan struct{}
 }
 
 func newRig(t *testing.T, edit ...func(*minimalCfg)) *rig {
@@ -401,12 +403,14 @@ func (r *rig) open() {
 		r.t.Fatalf("Open: %v", err)
 	}
 	r.out = out
+	r.collected = make(chan struct{})
 	r.mgr.actor().setBeforeHandle(func(f fact) {
 		if b, ok := f.(factBarrier); ok {
 			close(b.done)
 		}
 	})
 	go func() {
+		defer close(r.collected)
 		for m := range out {
 			r.mu.Lock()
 			r.messages = append(r.messages, m)
@@ -414,6 +418,19 @@ func (r *rig) open() {
 		}
 	}()
 	r.t.Cleanup(r.mgr.Close)
+}
+
+// closeAndCollect closes the manager, which closes its stream once the actor has
+// stopped, and waits until the collector has taken everything streamed: what streamed
+// holds then is all there was.
+func (r *rig) closeAndCollect() {
+	r.t.Helper()
+	r.mgr.Close()
+	select {
+	case <-r.collected:
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("the stream was not closed")
+	}
 }
 
 // streamed are the messages the manager published so far.

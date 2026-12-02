@@ -220,8 +220,10 @@ type oddsFeedSessionImpl struct {
 	logger            *log.Logger
 	exceptionStrategy ExceptionStrategy
 
-	closeFn   context.CancelFunc
-	msgCh     chan sessionEnvelope
+	closeFn context.CancelFunc
+	msgCh   chan sessionEnvelope
+	// gone tells the recovery of the session's end; nil for a replay session.
+	gone      *sessionGone
 	done      chan struct{} // closed by goroutine after it exits
 	closeOnce sync.Once
 	isReplay  bool
@@ -304,42 +306,51 @@ func (o *oddsFeedSessionImpl) Open(
 	o.closeFn = cancel
 	o.done = make(chan struct{})
 
-	go func(messageInterest *types.MessageInterest) {
-		// The goroutine owns msgCh: it's the sole sender and the sole
-		// closer. Close() signals exit via loopCtx; this defer guarantees
-		// msgCh is closed exactly once after the last send completes.
-		defer func() {
-			close(o.msgCh)
-			close(o.done)
-		}()
-		for {
-			// Non-blocking cancellation pre-check: the select below picks
-			// uniformly among READY arms, so after StrategyThrow's
-			// terminal error (emitUnparsable cancels loopCtx and returns)
-			// a continuously-ready delivery channel could keep winning —
-			// the session would keep processing and ACKING deliveries
-			// AFTER its terminal error. Checking ctx first makes the
-			// Throw exit deterministic: at most the envelope already in
-			// flight when the error fired is processed, never a
-			// successor.
-			if loopCtx.Err() != nil {
-				return
-			}
-			select {
-			case <-loopCtx.Done():
-				return
-			case env, ok := <-ch:
-				if !ok {
-					// Channel consumer closed its outgoing channel — final
-					// shutdown signal. Exit; defer closes msgCh + done.
-					return
-				}
-				o.processMessage(loopCtx, env, messageInterest, reportExtendedData)
-			}
-		}
-	}(messageInterest)
+	go o.loop(loopCtx, ch, messageInterest, reportExtendedData)
 
 	return nil
+}
+
+// loop is the session's goroutine: it processes what the channel consumer hands
+// over, in order, until the consumer closes ch or loopCtx ends.
+func (o *oddsFeedSessionImpl) loop(loopCtx context.Context, ch <-chan feed.QueueEnvelope, messageInterest *types.MessageInterest, reportExtendedData bool) {
+	// The goroutine owns msgCh: it's the sole sender and the sole
+	// closer. Close() signals exit via loopCtx; this defer guarantees
+	// msgCh is closed exactly once after the last send completes.
+	defer func() {
+		close(o.msgCh)
+		// after everything the consumer handed over: a snapshot_complete taken
+		// above is posted before the session's end; and before done, so a close
+		// that waited for the loop returns with the end told, once the consumer
+		// has exited too
+		o.gone.loopExited()
+		close(o.done)
+	}()
+	for {
+		// Non-blocking cancellation pre-check: the select below picks
+		// uniformly among READY arms, so after StrategyThrow's
+		// terminal error (emitUnparsable cancels loopCtx and returns)
+		// a continuously-ready delivery channel could keep winning —
+		// the session would keep processing and ACKING deliveries
+		// AFTER its terminal error. Checking ctx first makes the
+		// Throw exit deterministic: at most the envelope already in
+		// flight when the error fired is processed, never a
+		// successor.
+		if loopCtx.Err() != nil {
+			return
+		}
+		select {
+		case <-loopCtx.Done():
+			return
+		case env, ok := <-ch:
+			if !ok {
+				// Channel consumer closed its outgoing channel — final
+				// shutdown signal. Exit; defer closes msgCh + done.
+				return
+			}
+			o.processMessage(loopCtx, env, messageInterest, reportExtendedData)
+		}
+	}
 }
 
 // Close tears down the session in the correct order to avoid
@@ -928,7 +939,26 @@ func newSession(
 		sportIDPrefix,
 		amqpPrefetch,
 	)
+	return newSessionOver(consumer, producerManager, cacheManager, feedMessageFactory, recoverMessageProcessor,
+		exchangeName, sportIDPrefix, isReplay, logger, exceptionStrategy)
+}
+
+// newSessionOver is a session over the channel consumer, wired to the recovery as
+// newSession wires it.
+func newSessionOver(
+	consumer *feed.ChannelConsumer,
+	producerManager *producer.Manager,
+	cacheManager cacheNotifier,
+	feedMessageFactory *factory.FeedMessageFactory,
+	recoverMessageProcessor recoveryMessageProcessor,
+	exchangeName string,
+	sportIDPrefix string,
+	isReplay bool,
+	logger *log.Logger,
+	exceptionStrategy ExceptionStrategy,
+) sdkOddsFeedSession {
 	sessionID := uuid.New()
+	var gone *sessionGone
 	if !isReplay {
 		// A lost channel loses the exclusive queue and everything
 		// published until the rebind; the recovery manager closes that
@@ -940,7 +970,8 @@ func newSession(
 		})
 		consumer.SetChannelBoundHook(func(gen uint64) { recoverMessageProcessor.OnFeedChannelRestored(sessionID, gen) })
 		consumer.SetChannelRestoredHook(func(gen uint64) { recoverMessageProcessor.OnFeedChannelRestored(sessionID, gen) })
-		consumer.SetConsumerGoneHook(func() { recoverMessageProcessor.OnFeedSessionGone(sessionID) })
+		gone = &sessionGone{post: func() { recoverMessageProcessor.OnFeedSessionGone(sessionID) }}
+		consumer.SetConsumerGoneHook(gone.consumerExited)
 		consumer.SetChannelResetDoneHook(func(number uint64, replaced bool, ended, gen uint64) {
 			recoverMessageProcessor.OnFeedChannelResetDone(sessionID, number, replaced, ended, gen)
 		})
@@ -958,5 +989,37 @@ func newSession(
 		logger:                   logger,
 		exceptionStrategy:        exceptionStrategy,
 		msgCh:                    make(chan sessionEnvelope),
+		gone:                     gone,
+	}
+}
+
+// sessionGone tells the recovery that a session has ended once both its channel
+// consumer has exited and its loop has processed what the consumer handed over:
+// a graceful close stops the consumer first and the loop drains after it, and a
+// snapshot_complete among what it drains must reach the recovery before the end,
+// or a recovery that waits only for the session would end without it. nil does
+// nothing: a replay session tells nothing.
+type sessionGone struct {
+	mu                 sync.Mutex
+	consumer, loopDone bool
+	post               func()
+}
+
+// consumerExited says the channel consumer has exited for good.
+func (g *sessionGone) consumerExited() { g.arrive(func() { g.consumer = true }) }
+
+// loopExited says the session's loop has exited.
+func (g *sessionGone) loopExited() { g.arrive(func() { g.loopDone = true }) }
+
+func (g *sessionGone) arrive(mark func()) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	mark()
+	both := g.consumer && g.loopDone
+	g.mu.Unlock()
+	if both {
+		g.post()
 	}
 }

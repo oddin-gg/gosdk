@@ -81,7 +81,8 @@ type startRelay struct {
 func (r *startRelay) tell(id int, at time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	f := factRewind{producer: id, to: at}
+	// wall time only, as every time the machine compares (stampOf)
+	f := factRewind{producer: id, to: at.Round(0)}
 	if r.actor == nil {
 		r.pending = append(r.pending, f)
 		return
@@ -776,18 +777,20 @@ func (m *Manager) completeHandle(requestID int, status types.RecoveryRequestStat
 	if h == nil {
 		return nil
 	}
-	h.complete(status, err, m.clock().Now().Wall())
+	h.complete(status, err, m.clock().Now())
 	return h
 }
 
-func (m *Manager) gcHandles(now time.Time) {
+// gcHandles forgets the handles that ended longer than the grace period before now, on the
+// monotonic clock: a step of the wall clock neither keeps nor drops one.
+func (m *Manager) gcHandles(now Stamp) {
 	m.handlesMu.Lock()
 	defer m.handlesMu.Unlock()
 	for id, h := range m.handles {
 		if !h.IsTerminal() {
 			continue
 		}
-		if now.Sub(h.endedAt) > HandleGCGracePeriod {
+		if now.mono-h.endedMono > HandleGCGracePeriod {
 			delete(m.handles, id)
 		}
 	}
@@ -803,7 +806,7 @@ func (m *Manager) failPendingHandles(err error) {
 	}
 	m.handlesMu.RUnlock()
 	for _, h := range pending {
-		h.complete(types.RecoveryStatusFailed, err, m.clock().Now().Wall())
+		h.complete(types.RecoveryStatusFailed, err, m.clock().Now())
 	}
 }
 

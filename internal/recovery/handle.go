@@ -31,6 +31,8 @@ type Handle struct {
 	err       error
 	startedAt time.Time
 	endedAt   time.Time
+	// endedMono is when it ended on the monotonic clock: what its grace period counts on.
+	endedMono time.Duration
 }
 
 // NewHandle creates a Pending handle. The Manager registers it before
@@ -107,7 +109,7 @@ func (h *Handle) Snapshot() types.RecoveryResult {
 // but not yet closed done — a reader could see Snapshot() report a
 // terminal status while IsTerminal() was false and Done() still
 // blocked. One terminal-state boundary, not two.
-func (h *Handle) complete(status types.RecoveryRequestStatus, err error, endedAt time.Time) {
+func (h *Handle) complete(status types.RecoveryRequestStatus, err error, ended Stamp) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.status != types.RecoveryStatusPending {
@@ -115,7 +117,7 @@ func (h *Handle) complete(status types.RecoveryRequestStatus, err error, endedAt
 	}
 	h.status = status
 	h.err = err
-	h.endedAt = endedAt
+	h.endedAt, h.endedMono = ended.wall, ended.mono
 	close(h.done)
 }
 

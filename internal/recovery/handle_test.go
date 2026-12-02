@@ -39,7 +39,7 @@ func TestHandle_StartsPending(t *testing.T) {
 func TestHandle_Complete_ClosesDone(t *testing.T) {
 	urn, _ := types.ParseURN("od:match:1")
 	h := NewHandle(7, 1, *urn, time.Now())
-	h.complete(types.RecoveryStatusCompleted, nil, time.Now())
+	h.complete(types.RecoveryStatusCompleted, nil, NewStamp(time.Now(), 0))
 
 	if !h.IsTerminal() {
 		t.Error("IsTerminal should be true after complete")
@@ -73,7 +73,7 @@ func TestHandle_Result_BlocksUntilDone(t *testing.T) {
 
 	bang := errors.New("boom")
 	endTime := time.Now()
-	h.complete(types.RecoveryStatusFailed, bang, endTime)
+	h.complete(types.RecoveryStatusFailed, bang, NewStamp(endTime, 0))
 
 	select {
 	case res := <-resultCh:
@@ -91,9 +91,9 @@ func TestHandle_Result_BlocksUntilDone(t *testing.T) {
 func TestHandle_CompleteIsIdempotent(t *testing.T) {
 	urn, _ := types.ParseURN("od:match:1")
 	h := NewHandle(7, 1, *urn, time.Now())
-	h.complete(types.RecoveryStatusCompleted, nil, time.Now())
+	h.complete(types.RecoveryStatusCompleted, nil, NewStamp(time.Now(), 0))
 	// Second call must not panic from a duplicate close.
-	h.complete(types.RecoveryStatusFailed, errors.New("late"), time.Now())
+	h.complete(types.RecoveryStatusFailed, errors.New("late"), NewStamp(time.Now(), 0))
 	if h.Status() != types.RecoveryStatusCompleted {
 		t.Errorf("status changed after second complete: %v", h.Status())
 	}
@@ -118,7 +118,7 @@ func TestHandle_ConcurrentCompleteAndRead(t *testing.T) {
 		}()
 	}
 
-	go h.complete(types.RecoveryStatusCompleted, nil, time.Now())
+	go h.complete(types.RecoveryStatusCompleted, nil, NewStamp(time.Now(), 0))
 
 	wg.Wait()
 }
@@ -189,17 +189,17 @@ func TestManager_GcCompletedHandles(t *testing.T) {
 	urn, _ := types.ParseURN("od:match:1")
 
 	old := NewHandle(1, 1, *urn, time.Now())
-	old.complete(types.RecoveryStatusCompleted, nil, time.Now().Add(-2*HandleGCGracePeriod))
+	old.complete(types.RecoveryStatusCompleted, nil, NewStamp(time.Now(), time.Hour))
 	m.registerHandle(old)
 
 	recent := NewHandle(2, 1, *urn, time.Now())
-	recent.complete(types.RecoveryStatusCompleted, nil, time.Now())
+	recent.complete(types.RecoveryStatusCompleted, nil, NewStamp(time.Now(), time.Hour+2*HandleGCGracePeriod))
 	m.registerHandle(recent)
 
 	pending := NewHandle(3, 1, *urn, time.Now().Add(-2*HandleGCGracePeriod))
 	m.registerHandle(pending)
 
-	m.gcHandles(time.Now())
+	m.gcHandles(NewStamp(time.Now(), time.Hour+2*HandleGCGracePeriod+time.Second))
 
 	if _, ok := m.LookupHandle(1); ok {
 		t.Error("old completed handle should have been GC'd")
@@ -220,7 +220,7 @@ func TestManager_FailPendingHandles(t *testing.T) {
 	m.registerHandle(pending)
 
 	completed := NewHandle(2, 1, *urn, time.Now())
-	completed.complete(types.RecoveryStatusCompleted, nil, time.Now())
+	completed.complete(types.RecoveryStatusCompleted, nil, NewStamp(time.Now(), 0))
 	m.registerHandle(completed)
 
 	bang := errors.New("manager closed")
@@ -235,5 +235,20 @@ func TestManager_FailPendingHandles(t *testing.T) {
 	// The already-completed handle stays Completed.
 	if completed.Status() != types.RecoveryStatusCompleted {
 		t.Errorf("completed Status changed to %v after failPending", completed.Status())
+	}
+}
+
+// A handle's grace period counts on the monotonic clock: a step of the wall clock forward
+// past it drops no handle that ended a moment ago.
+func TestManager_GcCountsTheGraceOnTheMonotonicClock(t *testing.T) {
+	m := newTestManager(t)
+	urn, _ := types.ParseURN("od:match:1")
+	h := NewHandle(1, 1, *urn, time.Now())
+	ended := time.Now()
+	h.complete(types.RecoveryStatusCompleted, nil, NewStamp(ended, time.Hour))
+	m.registerHandle(h)
+	m.gcHandles(NewStamp(ended.Add(2*HandleGCGracePeriod), time.Hour+time.Second))
+	if _, ok := m.LookupHandle(1); !ok {
+		t.Error("a handle that ended a second ago was dropped after a step of the wall clock")
 	}
 }
