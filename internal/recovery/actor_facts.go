@@ -20,11 +20,14 @@ type fact interface{ isFact() }
 // ---- essential facts
 
 // factOpened is a session of the client registered, its queue not bound yet. at
-// is the reading of the clock taken before the queue is bound.
+// is the reading of the clock taken before the queue is bound, and registered the
+// reading of the enabled state of each producer of its interest taken with it, before
+// the session's consumer could drop a delivery of a disabled producer.
 type factOpened struct {
-	session  uuid.UUID
-	interest types.MessageInterest
-	at       Stamp
+	session    uuid.UUID
+	interest   types.MessageInterest
+	at         Stamp
+	registered map[int]enableReading
 }
 
 // factClosed is a session of the client gone.

@@ -140,7 +140,7 @@ func TestMachineHold_SessionOpeningHoldsTheRequestsOfItsProducersUntilItsQueueIs
 	expectCalls(t, f, pre, 0, "no session receives the producer")
 
 	f.opened = append(f.opened, 1)
-	f.m.sessionOpening(sid(1), prematch, f.stamp())
+	f.m.sessionOpening(sid(1), prematch, f.stamp(), f.cat.registration())
 	expectCalls(t, f, pre, 0, "its queue is not bound")
 	f.clock.advance(time.Second)
 	f.alive(pre)
@@ -156,7 +156,7 @@ func TestMachineHold_EventRecoveryAskedForWhileASessionIsOpeningWaitsForItsQueue
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
-	f.m.sessionOpening(sid(2), liveOnly, f.stamp())
+	f.m.sessionOpening(sid(2), liveOnly, f.stamp(), f.cat.registration())
 
 	id := f.event(live, 1)
 	expect(t, len(f.eventsAsked()), 0, "sent while a session awaits its queue")
@@ -170,7 +170,7 @@ func TestMachineHold_SessionWhoseOpenFailedIsNoLongerWaitedFor(t *testing.T) {
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
-	f.m.sessionOpening(sid(2), liveOnly, f.stamp())
+	f.m.sessionOpening(sid(2), liveOnly, f.stamp(), f.cat.registration())
 	id := f.event(live, 1)
 	f.m.sessionClosed(sid(2))
 	expect(t, len(f.eventsAsked()), 1, "the request goes out once nothing awaits a queue")
@@ -717,7 +717,7 @@ func TestMachineClose_NothingLeftUnhandledMakesThePointLaterThanHandlingItWould(
 		},
 		"session opened": func(f *feed, handle bool, _ map[int]time.Time) {
 			if handle {
-				f.m.sessionOpening(sid(2), all, f.stamp())
+				f.m.sessionOpening(sid(2), all, f.stamp(), f.cat.registration())
 			}
 		},
 		"rewind earlier": func(f *feed, handle bool, backTo map[int]time.Time) {

@@ -520,7 +520,8 @@ func (m *Manager) OnClientSessionOpened(session uuid.UUID, messageInterest types
 		return
 	}
 	if a := m.actor(); a != nil {
-		a.postEssential(factOpened{session: session, interest: messageInterest, at: openedAt})
+		a.postEssential(factOpened{session: session, interest: messageInterest, at: openedAt,
+			registered: a.catalog.enableReadings(messageInterest)})
 	}
 }
 

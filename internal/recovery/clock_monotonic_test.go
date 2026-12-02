@@ -94,7 +94,7 @@ func TestMachineClock_WallStepOfTheSystemClockMovesNoResumePointPastTheCheckpoin
 		gen := st.wall.Round(0).Add(-c.step).Add(ahead)
 		f.m.alive(pre, gen, aliveMark(gen, st), st, true)
 	}
-	f.m.sessionOpened(sid(1), all, c.Now())
+	f.m.sessionOpened(sid(1), all, c.Now(), f.cat.registration())
 	f.m.channelReopened(sid(1), f.gen(1))
 	f.m.start()
 	f.m.connectionUp()
