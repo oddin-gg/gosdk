@@ -844,3 +844,27 @@ func TestDisabledPeriod_AnEnableRightAfterARequestsReadingAsksOnceForBoth(t *tes
 	expectCalls(t, f, live, 2, "a minute later: one recovery covered the lost queue and the disabled period")
 	expectDown(t, f, live, false, "the live producer")
 }
+
+// A completion whose reading of the producer's state fails does not tell the producer up: that
+// reading may come after a disable. The next tick whose reading shows no change brings it up,
+// nothing being missing.
+func TestDisabledPeriod_ACompletionWhoseReadingFailsIsUpAtTheNextGoodReading(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.lost(1)
+	f.reopened(1)
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	told := len(f.statusesOf(live))
+	f.cat.unreadable = map[int]bool{live: true}
+	f.complete(r, 1)
+	for _, c := range f.statusesOf(live)[told:] {
+		if !c.down {
+			t.Fatalf("told up (%s) on a reading of the state that failed", c.cause)
+		}
+	}
+	delete(f.cat.unreadable, live)
+	f.advance(time.Second)
+	expectDown(t, f, live, false, "the live producer at the tick after a good reading")
+	expectCalls(t, f, live, 2, "after the good reading")
+}
