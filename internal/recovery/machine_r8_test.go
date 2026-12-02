@@ -303,3 +303,27 @@ func TestNet_WindowCheckReadsTheStartTheResetsLossUses(t *testing.T) {
 	f.lost(1)
 	expectTime(t, l.gap.from, edge.Add(time.Minute), "where the loss's gap starts")
 }
+
+// Two losses of the connection, each followed by its replacement queue's announcement: a
+// late delivery of the queue the second loss took, handled after it, is of a dead queue and
+// is no evidence of the lane's lateness.
+func TestDelay_DeliveryOfTheQueueASecondReconnectLostIsNoEvidence(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	for range 2 {
+		f.connectionDown()
+		f.m.connectionUp()
+		// the transport announces the queue bound in place of the lost one
+		f.m.channelReopened(sid(1), f.gen(1))
+		f.alive(pre)
+		f.complete(f.lastSnapshot(pre), 1)
+		f.runWithAlives(10 * time.Second)
+	}
+	taken := f.stamp()
+	lostGen := f.gen(1)
+	f.connectionDown()
+	at := taken.Wall().Add(-lateBy)
+	f.m.processed(sid(1), lostGen, pre, at, at, taken, 0)
+	l := laneOf(f, 1, pre)
+	expect(t, l.lateSet, false, "a late start from a delivery of the lost queue")
+}

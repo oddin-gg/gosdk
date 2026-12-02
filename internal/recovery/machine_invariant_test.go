@@ -616,7 +616,12 @@ func (w *world) transport() {
 				// its channel, lost before the connection went, is opened with the rest
 				delete(w.reopenAt, s.n)
 				w.call(func() { w.f.reopened(s.n) })
+				continue
 			}
+			// the transport announces the queue bound in place of the one the connection
+			// took (connectionDown moved the session to it), as it announces every one: the
+			// next loss retires it, not the one before
+			w.call(func() { w.f.m.channelReopened(sid(s.n), w.f.gen(s.n)) })
 		}
 	}
 	for _, s := range w.sess {
