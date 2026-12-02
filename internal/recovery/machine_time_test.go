@@ -1098,7 +1098,7 @@ func TestMachineClock_RecoveryAskedForAfterAStepStartsAWindowBackFromTheProducer
 
 		expect(t, len(f.snapshots(pre)), asked+1, "asked for again")
 		producerNow := f.now().Add(-step)
-		expectTime(t, f.lastSnapshot(pre).after, producerNow.Add(-window), "the start of the window")
+		expectTime(t, f.lastSnapshot(pre).after, producerNow.Add(-window+windowEdgeMargin), "the start of the window")
 	}
 }
 
@@ -1698,10 +1698,51 @@ func TestMachineTime_AliveStampedAheadMovesNoRecoveryStartPastTheWindowAsTheEarl
 			expect(t, len(f.snapshots(pre)), 0, "recoveries while the queue is not bound")
 			f.reopened(1)
 			expect(t, len(f.snapshots(pre)), 1, "recoveries once the queue is bound")
-			// the client's start, or the window's start an hour before the producer's clock
-			want := laterOf(start, f.now().Add(-time.Hour))
+			// the client's start, or, before the window, the window's start an hour before
+			// the producer's clock, and the margin after it
+			want := start
+			if low := f.now().Add(-time.Hour); start.Before(low) {
+				want = low.Add(windowEdgeMargin)
+			}
 			expectTime(t, f.lastSnapshot(pre).after, want, "the first recovery's start")
 		})
+	}
+}
+
+// A producer on time with a recovery window of an hour, a client's start 90 minutes back, the
+// queue not bound, an alive delayed in transit by 30 seconds and then one on time: the earliest
+// clock the alives of the last minute show reads the producer's clock 30 seconds early, and
+// the window's start with it. The recovery asks from the window's start that reading places
+// and windowEdgeMargin after it, not before the window's true start, which the API refuses;
+// a retry with another alive delayed the same way inside the minute does so too.
+func TestMachineTime_DelayedAliveMovesNoRecoveryStartBeforeTheWindow(t *testing.T) {
+	const delay = 30 * time.Second
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.cat.from[pre] = f.now().Add(-90 * time.Minute)
+	f.open(1, all)
+	f.startFeed()
+	f.lost(1)
+	f.aliveOffBy(pre, -delay, true)
+	f.clock.advance(time.Second)
+	f.alive(pre)
+	f.reopened(1)
+	expect(t, len(f.snapshots(pre)), 1, "recoveries once the queue is bound")
+	first := f.lastSnapshot(pre)
+	trueStart := f.now().Add(-time.Hour)
+	if first.after.Before(trueStart) {
+		t.Fatalf("the first recovery starts at %s, before the window's start %s", first.after, trueStart)
+	}
+	expectTime(t, first.after, trueStart.Add(-delay+windowEdgeMargin), "the first recovery's start")
+
+	f.refuse(first)
+	asked := len(f.snapshots(pre))
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -delay, true)
+	f.advance(backoffs[0])
+	expect(t, len(f.snapshots(pre)), asked+1, "asked for again")
+	trueStart = f.now().Add(-time.Hour)
+	if retry := f.lastSnapshot(pre); retry.after.Before(trueStart) {
+		t.Fatalf("the retry starts at %s, before the window's start %s", retry.after, trueStart)
 	}
 }
 
@@ -1782,5 +1823,5 @@ func TestMachineTime_ProducerAheadByMoreThanItsWindowIsAskedFromTheWindowsStart(
 	f.reopened(1)
 	f.aliveOffBy(pre, 90*time.Minute, true)
 	windowStart := f.now().Add(90*time.Minute - 60*time.Minute)
-	expectTime(t, f.lastSnapshot(pre).after, windowStart, "the recovery's start")
+	expectTime(t, f.lastSnapshot(pre).after, windowStart.Add(windowEdgeMargin), "the recovery's start")
 }

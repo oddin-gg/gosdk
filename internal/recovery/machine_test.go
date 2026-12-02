@@ -82,7 +82,7 @@ func TestMachine_RecoveryStartIsClampedToTheStatefulRecoveryWindow(t *testing.T)
 	f.startFeed()
 	f.clock.advance(time.Hour)
 	f.alive(pre)
-	expectTime(t, f.lastSnapshot(pre).after, f.now().Add(-3*24*time.Hour), "the clamped start")
+	expectTime(t, f.lastSnapshot(pre).after, f.now().Add(-3*24*time.Hour+windowEdgeMargin), "the clamped start")
 }
 
 // RecoveryMachineTest: aRecoveryClampedToTheStatefulRecoveryWindowIsAWarningWithWhatIsDropped
@@ -407,7 +407,7 @@ func TestMachine_WindowIsCountedBackByTheProducersClockWhicheverWayItIsOff(t *te
 		// the producer's clock behind the SDK's by the offset, or ahead of it
 		at := f.now().Add(-offset)
 		f.m.alive(pre, at, at, f.stamp(), true)
-		expectTime(t, f.lastSnapshot(pre).after, f.now().Add(-offset-3*24*time.Hour),
+		expectTime(t, f.lastSnapshot(pre).after, f.now().Add(-offset-3*24*time.Hour+windowEdgeMargin),
 			"the window start, with an offset of "+offset.String())
 	}
 }
@@ -997,7 +997,7 @@ func TestMachine_ResumePointIsNotClampedToTheStatefulRecoveryWindow(t *testing.T
 	f.startFeed()
 	f.clock.advance(time.Hour)
 	f.alive(pre)
-	expectTime(t, f.lastSnapshot(pre).after, f.now().Add(-3*24*time.Hour), "the request is clamped")
+	expectTime(t, f.lastSnapshot(pre).after, f.now().Add(-3*24*time.Hour+windowEdgeMargin), "the request is clamped")
 	got, _ := f.resume(pre)
 	expectTime(t, got, from, "the resume point is not")
 }

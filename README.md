@@ -415,11 +415,15 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   ahead of the SDK's counting as the SDK's. The alives of the SDK's own alive channel
   received while the client has the producer disabled count among them: its clock runs
   all the same, though they say nothing of its status. One alive stamped ahead moves none
-  of them forward, also the first after an enable. The stateful recovery window a
-  recovery's start is clamped to is placed by the earliest clock those alives show, so one
-  alive stamped ahead does not move the clamp forward either: a gap inside the window is
-  asked for from where it began. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
-  the SDK's clock: they repeat up to that lead more than needed. An alive stamped more
+  of them forward, also the first after an enable. The stateful recovery window a recovery's start is clamped to is placed by the
+  earliest clock those alives show, so one alive stamped ahead does not move the clamp
+  forward either: a gap inside the window is asked for from where it began. An alive
+  delayed on its way makes that clock read early by its delay, and the API refuses a start
+  before its window: a start clamped to the window's start, or raised to it for a producer
+  ahead of the SDK by more than its window, is asked for one minute after it. A gap older
+  than the window loses up to that minute more at its edge. A producer
+  whose clock is steadily ahead of the SDK's gets its recoveries from the SDK's clock:
+  they repeat up to that lead more than needed. An alive stamped more
   than a day behind the SDK's clock and the producer's clock as its alives showed it, or
   with no positive timestamp, shows no clock: the SDK ignores it and logs a WARN (the
   first, then one in a thousand). Three such alives in a row, each stamped later than the
@@ -432,7 +436,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   forward is not handled, as the feed is trusted to stamp its messages. A subscription's
   lateness and the safety net still read the producer's clock as its last alive shows it;
   for the net's window checks that places the window's start no earlier, so where the two
-  readings disagree a reset is refused, not made.
+  readings disagree a reset is refused, not made. The net judges a recovery's start without
+  that minute, as cautiously as it would without it.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
   is the seed of a producer's first recovery, and the zero time clears it (a full
   snapshot). After `Connect` the zero time does nothing: what was set before it stays

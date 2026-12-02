@@ -183,3 +183,30 @@ func TestNet_RecoveryRecordsWhyItStartedBeforeTheCheckpoint(t *testing.T) {
 	_, ok = f.m.byID[live].active.earlier[sid(1)]
 	expect(t, ok, false, "a recovery from the checkpoint")
 }
+
+// A rewind older than the window has the net's recovery start windowEdgeMargin after the
+// window's start; the check at the last acceptance judges it where the window's start
+// placed it, without the margin, so the margin makes the check no less cautious. The
+// session is 20 minutes behind, and an alive delayed by nine minutes and a half before the
+// last acceptance moves the window's edge back by that much: the recovery's start without
+// the margin lies less than the ten minutes of the margin to the edge inside the window, and
+// the reset is not made. Judged with the margin, it would lie past them, and it would be.
+func TestNet_WindowEdgeCheckJudgesAClampedRecoveryWithoutTheEdgeMargin(t *testing.T) {
+	f := upNetNeverLate(t, 60)
+	f.runFor(70 * time.Minute)
+	f.freshLive()
+	f.processed(1, pre, f.now().Add(-30*time.Minute), 0) // a checkpoint later than the rewind
+	f.m.rewind(pre, f.now().Add(-90*time.Minute))
+	before := f.calls()
+	f.stale(1, 20*time.Minute, 5*time.Minute, f.untilAsked(before))
+	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
+	low := f.m.byID[pre].earliestNow(f.clock.Now()).Add(-time.Hour)
+	expectTime(t, preReq.after, low.Add(windowEdgeMargin), "the recovery starts after the window's start by the margin")
+	expectTime(t, f.m.byID[pre].active.netAfter, low, "the start the net judges")
+	f.accept(preReq)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -(9*time.Minute + 30*time.Second), true)
+	f.accept(liveReq)
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
+}

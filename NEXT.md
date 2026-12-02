@@ -1084,7 +1084,12 @@ the window's start as the earliest of them places it (`track.earliestNow`), whic
 lies after the SDK's clock; one alive stamped ahead places no such start by itself. The
 clamp to the window reads that same earliest clock (`machine.after`), so the last alive
 stamped ahead moves the window's start no further forward than the raise does: a gap
-inside the window is asked for from where it began, not from the cap. An alive with no positive timestamp, or stamped more than a
+inside the window is asked for from where it began, not from the cap. That earliest clock
+reads early by the transit of an alive that was delayed, and the API refuses a start
+before its window, so retries would keep failing while delayed alives keep arriving: a
+start clamped to the window's start, or raised to it, goes `windowEdgeMargin` (one
+minute) after it. A gap that began inside the window is not clamped and keeps its start;
+one older than the window loses up to the margin at its edge. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
 alive taken showed it, moved by any step of the SDK's clock since, is no clock
 (`farClocks.clock`): the actor refuses it where it comes in, counts it and logs a warning
@@ -1100,7 +1105,10 @@ clocks; `machine.alive`, the entry the tests drive without the actor, judges the
 its own. Ages, lateness, the safety net and
 the order of messages against a request read `producerNow`, the last alive's offset, as
 before; the net's window checks (`windowStart`) so place the window's start no earlier
-than the clamp does, and where the two readings disagree a reset is refused, never made. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+than the clamp does, and where the two readings disagree a reset is refused, never made.
+The net judges a recovery's start without the margin (`active.netAfter`, read by
+`earlierThanCheckpoints` and `askedFromTheWindowEdge`), so the margin makes none of its
+checks less cautious. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
 recovery of the producer is asked for, an alive that places the producer's clock at the
