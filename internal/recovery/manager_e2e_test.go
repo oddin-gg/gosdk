@@ -1223,3 +1223,87 @@ func TestManager_ASessionWhoseOpenIsQueuedBehindAnEnableGetsTheDisabledPeriod(t 
 	r.snapshotComplete(s2, liveID, second.requestID)
 	eventually(t, "the live producer up again", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
 }
+
+// lateID is a producer of the catalog that is not active when the feed opens: the recovery
+// starts without it, and learns it from its first alive once the client enables it.
+const lateID = 4
+
+// newRigWithLateProducer is newRig with the late producer in the catalog besides the fixture's.
+func newRigWithLateProducer(t *testing.T) *rig {
+	t.Helper()
+	body := strings.Replace(producersBody, "</producers>",
+		`  <producer id="4" name="late" description="Late" active="false" api_url="https://x" scope="live" stateful_recovery_window_in_minutes="60"/>
+</producers>`, 1)
+	return newRigWith(t, func(w http.ResponseWriter, req *http.Request) bool {
+		if !strings.HasSuffix(req.URL.Path, "/descriptions/producers") {
+			return false
+		}
+		_, _ = io.WriteString(w, body)
+		return true
+	})
+}
+
+// A session registers with a reading of the enabled state of every producer of the catalog in
+// its interest, not only of those active when the feed opened: the machine tracks a producer
+// it learns later all the same, and judges a session's new lane of it by that reading.
+func TestManager_ARegistrationReadsEveryProducerOfTheCatalog(t *testing.T) {
+	r := newRigWithLateProducer(t)
+	r.open()
+	if err := r.pm.SetProducerState(t.Context(), lateID, true); err != nil {
+		t.Fatal(err)
+	}
+	readings := r.mgr.actor().catalog.enableReadings(types.AllMessageInterest)
+	got, ok := readings[lateID]
+	if !ok {
+		t.Fatal("the registration has no reading of the producer the catalog had not activated")
+	}
+	if want := (enableReading{enabled: true, epoch: r.enableEpoch(lateID)}); got != want {
+		t.Fatalf("the reading of the late producer = %+v, want %+v", got, want)
+	}
+	for _, id := range []int{liveID, preID, mixedID} {
+		if _, ok := readings[id]; !ok {
+			t.Fatalf("the registration has no reading of producer %d", id)
+		}
+	}
+}
+
+// A producer the catalog has but had not activated when the feed opened, which the client
+// enables and the machine learns from its first alive, recovers and is up. A session that opens
+// later reads its enabled state as it registers, as it reads every producer of the catalog: it
+// stayed enabled throughout, so the session's open owes no gap of a disabled period and takes
+// it down for nothing.
+func TestManager_ASessionOpenedLaterKeepsUpAProducerLearnedAfterTheStart(t *testing.T) {
+	r := newRigWithLateProducer(t)
+	r.open()
+	if err := r.pm.SetProducerState(t.Context(), lateID, true); err != nil {
+		t.Fatal(err)
+	}
+	if r.enableEpoch(lateID) == 0 {
+		t.Fatal("the producer enabled after the start has the first enable epoch")
+	}
+	s1, s2 := uuid.New(), uuid.New()
+	r.openSession(s1, types.AllMessageInterest)
+	r.alive(lateID)
+	first := r.waitSnapshots(1)[0]
+	if first.producer != "late" {
+		t.Fatalf("the first recovery is of producer %q, want late", first.producer)
+	}
+	r.snapshotComplete(s1, lateID, first.requestID)
+	eventually(t, "the late producer up", func() bool { s, ok := r.status(lateID); return ok && !s.IsDown() })
+	told := len(r.statuses(lateID))
+	r.clock.advance(time.Second)
+	r.openSession(s2, types.AllMessageInterest)
+	r.sync()
+	r.clock.advance(time.Second)
+	r.alive(lateID)
+	r.sync()
+	if s, ok := r.status(lateID); !ok || s.IsDown() {
+		t.Fatal("the late producer is down once a session opened, though it stayed enabled")
+	}
+	if got := r.statuses(lateID)[told:]; len(got) != 0 {
+		t.Fatalf("the late producer's statuses since the session opened = %d, want none", len(got))
+	}
+	if got := len(r.hits.snapshots()); got != 1 {
+		t.Fatalf("snapshot recoveries = %d, want the first alone", got)
+	}
+}

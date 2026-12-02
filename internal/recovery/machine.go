@@ -276,7 +276,7 @@ type enableReading struct {
 // session's queue is bound, so no message in the queue is older than the
 // lane's checkpoint; registered is the reading of each producer's enabled state the
 // caller took then too, before the session could drop a delivery of a disabled producer
-// (missedToggle). A producer it has no reading of counts as one whose reading failed.
+// (missedToggle). A producer it has no reading of is judged by the machine's reading alone.
 func (m *machine) sessionOpened(id uuid.UUID, interest types.MessageInterest, openedAt Stamp, registered map[int]enableReading) {
 	m.openSession(id, interest, openedAt, registered, true)
 }
@@ -309,7 +309,8 @@ func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, open
 			// lane is judged by it against the reading taken at the registration
 			enabled := m.seeEnabling(t)
 			l := m.addLane(s, t, openedAt)
-			m.missedToggle(t, l, registered[t.id], enabled)
+			reading, read := registered[t.id]
+			m.missedToggle(t, l, reading, read, enabled)
 		}
 	}
 	for _, l := range s.lanes {
@@ -363,13 +364,19 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) *lane {
 //     registration that the last good reading had already acted on, with the producer enabled,
 //     owes the gap now, as no later reading shows it again.
 //
+// A producer the registration has no reading of (read false), one the catalog did not have as
+// the session registered, has no epoch to compare: no change since the registration is owed for
+// it, and the machine's reading alone decides, the disabled start of a producer it reads
+// disabled or whose reading failed. Its zero value, the first epoch, would count as a change for
+// a producer enabled since, and take it down for a disabled period it never had.
+//
 // Before the start, nothing: the start gives every lane its seed, and the first reading after
 // it the disabled start of a producer still disabled.
-func (m *machine) missedToggle(t *track, l *lane, registered enableReading, enabled bool) {
+func (m *machine) missedToggle(t *track, l *lane, registered enableReading, read, enabled bool) {
 	if !m.started {
 		return
 	}
-	moved := registered.epoch == unknownEpoch || !t.epochKnown || t.epochSeen != registered.epoch
+	moved := read && (registered.epoch == unknownEpoch || !t.epochKnown || t.epochSeen != registered.epoch)
 	switch {
 	case t.epochUnread && moved && t.epochKnown && t.enabledSeen, !t.epochUnread && enabled && moved:
 		from := l.start()

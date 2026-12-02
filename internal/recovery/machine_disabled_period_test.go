@@ -1026,3 +1026,61 @@ func TestDisabledPeriod_AnEnableUnreadAtTheNetsLastAcceptanceVetoesTheReset(t *t
 	expectDown(t, f.feed, live, true, "the live producer enabled again")
 	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
 }
+
+// A session whose registration has no reading of a producer, one the catalog did not have as the
+// session registered, is judged by the machine's reading at the open alone. The producer reads
+// enabled: nothing since the registration is owed, whatever its enable epoch, which is no change
+// from a reading that was never taken. It reads disabled: the lane's start is its disabled start,
+// and the enable asks from there.
+func TestDisabledPeriod_ASessionWithNoReadingOfAProducerAtItsRegistrationGoesByTheMachinesReading(t *testing.T) {
+	// up is the live producer, recovered, disabled and enabled once and recovered again: its
+	// enable epoch is past the first
+	up := func(t *testing.T) *feed {
+		t.Helper()
+		f := upWith(t, all)
+		f.runWithAlives(30 * time.Second)
+		f.cat.setDisabled(live, true)
+		f.advance(time.Second)
+		f.cat.setDisabled(live, false)
+		f.advance(time.Second)
+		f.complete(f.lastSnapshot(live), 1)
+		expectDown(t, f, live, false, "the live producer once its disabled period is recovered")
+		if f.cat.epochs[live] == 0 {
+			t.Fatal("the live producer's enable epoch is the first")
+		}
+		return f
+	}
+	t.Run("enabled", func(t *testing.T) {
+		f := up(t)
+		asked, told := len(f.snapshots(live)), len(f.statusesOf(live))
+		at, registered := f.stamp(), f.cat.registration()
+		delete(registered, live)
+		f.clock.advance(time.Second)
+		f.openRegistered(2, all, at, registered)
+		if g := f.m.session(sid(2)).lane(live).gap; g != nil {
+			t.Fatal("the session has a gap of the live producer")
+		}
+		expect(t, len(f.statusesOf(live)), told, "the live producer's status changes at the open")
+		f.runWithAlives(time.Minute)
+		expectCalls(t, f, live, asked, "a minute after the session opened")
+		expectDown(t, f, live, false, "the live producer")
+	})
+	t.Run("disabled", func(t *testing.T) {
+		f := up(t)
+		f.cat.setDisabled(live, true)
+		f.advance(time.Second)
+		at, registered := f.stamp(), f.cat.registration()
+		delete(registered, live)
+		f.clock.advance(time.Second)
+		f.openRegistered(2, all, at, registered)
+		f.advance(time.Second)
+		f.cat.setDisabled(live, false)
+		asked := len(f.snapshots(live))
+		f.advance(time.Second)
+		f.recoverTheDisabledPeriod(live, asked, 1, 2)
+		if after := f.lastSnapshot(live).after; after.After(at.wall) {
+			t.Fatalf("the recovery starts at %s, after the session opened at %s", fmtTime(after), fmtTime(at.wall))
+		}
+		expectDown(t, f, live, false, "the live producer once its disabled period is recovered")
+	})
+}
