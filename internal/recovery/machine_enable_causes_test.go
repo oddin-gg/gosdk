@@ -270,28 +270,33 @@ func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaits
 }
 
 // An alive received before the client disabled and enabled the producer again, and handled
-// after (the actor was behind), is of an earlier enable epoch: it does not let the tick bring
-// the producer up, nor does an alive received since while the recovery of the disabled period
-// is in flight; its completion does.
+// after (the actor was behind), is of an earlier enable epoch: it does not let the tick bring the
+// producer up, though nothing is missing. The recovery of the disabled period completes on a
+// reading of the state that fails, which tells nothing up, and leaves the producer down with no
+// gap and no recovery in flight; once the state is read again, the tick goes by the last alive
+// alone, and that one is of the earlier epoch. An alive of the current epoch brings it up.
 func TestUpAfterDisabled_AliveReceivedBeforeADisablingAndHandledAfterItDoesNotCount(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.lost(1)
-	f.reopened(1)
-	f.alive(live)
-	r := f.lastSnapshot(live)
-	f.cat.setDisabled(live, true)
-	f.complete(r, 1)
-	f.cat.setDisabled(live, false)
 	received := f.cat.enableEpoch(live)
 	f.cat.setDisabled(live, true)
-	f.cat.setDisabled(live, false)
-	f.m.aliveOfEpoch(live, f.now(), f.now(), f.stamp(), true, received)
 	f.advance(time.Second)
-	expectDown(t, f, live, true, "the live producer after an alive of an earlier epoch")
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.alive(live)
+	d := f.lastSnapshot(live)
+	f.m.aliveOfEpoch(live, f.now(), f.now(), f.stamp(), true, received)
+	f.cat.unreadable = map[int]bool{live: true}
+	f.complete(d, 1)
+	delete(f.cat.unreadable, live)
+	if tr := f.m.byID[live]; !tr.down || tr.active != nil || f.m.hasDownGaps(tr) {
+		t.Fatalf("the live producer after the completion read nothing: down %v, a recovery in flight %v, gaps open %v",
+			tr.down, tr.active != nil, f.m.hasDownGaps(tr))
+	}
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer at the tick, its last alive of an earlier epoch")
 	f.alive(live)
 	f.advance(time.Second)
-	expectDown(t, f, live, true, "the live producer after an alive of its epoch, the disabled period not recovered")
-	f.complete(f.lastSnapshot(live), 1)
-	expectDown(t, f, live, false, "the live producer once the disabled period is recovered")
+	expectDown(t, f, live, false, "the live producer at the tick after an alive of its epoch")
+	expectCalls(t, f, live, 2, "recoveries: the first and the disabled period's")
 }
