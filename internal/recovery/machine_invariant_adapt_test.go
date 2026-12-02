@@ -17,14 +17,20 @@ func sessionStateSize(s *session) int {
 	return n
 }
 
-// closeWithSamplesQueued is what the actor does with the samples it holds as it closes.
-// closing are the essential facts handled at the close, the sessions' closures.
+// closeWithSamplesQueued is what the actor does as it closes, once the machine knows: the
+// samples it holds first, then the essential facts handled at the close (closing, the
+// sessions' closures), each followed by a look at the lanes that have turned quiet, with
+// the resume points published after each, as the actor publishes them.
 func closeWithSamplesQueued(m *machine, facts []fact, closing []func()) {
 	for _, f := range facts {
 		m.sampleAtClose(f)
 	}
+	m.publishResumePoints()
 	for _, fn := range closing {
 		fn()
+		m.publishResumePoints()
+		m.quietLanesAtClose()
+		m.publishResumePoints()
 	}
 }
 
