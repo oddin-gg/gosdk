@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -223,7 +224,9 @@ func TestClient_RetryAfterPastAndZeroLeaveTheBackoffAlone(t *testing.T) {
 				t.Fatalf("attempts = %d, want 2", got)
 			}
 			gap := time.Duration(arrived[1].Load() - arrived[0].Load())
-			if gap > 1500*time.Millisecond {
+			// The behaviour guarded against waits a minute or more; 5 s tells
+			// the two apart with room for a loaded runner.
+			if gap > 5*time.Second {
 				t.Fatalf("retried after %v, want the backoff's half second", gap)
 			}
 		})
@@ -262,42 +265,75 @@ func TestClient_RetryAfterBeyondTheDeadlineFailsTheCall(t *testing.T) {
 // cancellation, not with the 429 that an oversized Retry-After would make final.
 func TestClient_CancellationWhileReadingA429IsNotMaskedByRetryAfter(t *testing.T) {
 	t.Parallel()
-	cancelWhileReadingA429(t, 3)
+	err := cancelWhileReadingA429(t, 3)
+	// A further attempt is still due, so the 429 is not the final error: the
+	// call ends with the cancellation alone. Without the ctx.Err() check the
+	// oversized Retry-After would make the 429 final first.
+	var apiErr *Error
+	if errors.As(err, &apiErr) {
+		t.Fatalf("the 429 is in the final error of a cancelled caller: %v", err)
+	}
 }
 
 // The same on the last attempt: backoff/v5 checks the attempt limit before the
 // cancellation, so the call must return the context's error itself.
 func TestClient_CancellationWhileReadingTheLast429Attempt(t *testing.T) {
 	t.Parallel()
-	cancelWhileReadingA429(t, 1)
+	_ = cancelWhileReadingA429(t, 1)
 }
 
-func cancelWhileReadingA429(t *testing.T, attempts int) {
+// firstReadTransport signals when the client first reads a response body, that
+// is when it is inside the 429 branch waiting for the rest of the body.
+type firstReadTransport struct {
+	base http.RoundTripper
+	read chan struct{}
+	once sync.Once
+}
+
+func (f *firstReadTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := f.base.RoundTrip(r)
+	if err == nil {
+		resp.Body = &firstReadBody{ReadCloser: resp.Body, f: f}
+	}
+	return resp, err
+}
+
+type firstReadBody struct {
+	io.ReadCloser
+	f *firstReadTransport
+}
+
+func (b *firstReadBody) Read(p []byte) (int, error) {
+	b.f.once.Do(func() { close(b.f.read) })
+	return b.ReadCloser.Read(p)
+}
+
+func cancelWhileReadingA429(t *testing.T, attempts int) error {
 	t.Helper()
-	reading := make(chan struct{})
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", strconv.FormatInt(time.Now().Unix()+300, 10))
 		w.WriteHeader(http.StatusTooManyRequests)
 		w.(http.Flusher).Flush()
-		close(reading)
 		<-release // the body is never finished
 	}))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(release) })
 	c := newTestClient(t, srv)
 	c.maxAttempts = attempts
+	tr := &firstReadTransport{base: c.httpClient.Transport, read: make(chan struct{})}
+	c.httpClient.Transport = tr
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	go func() {
-		<-reading
-		// long enough for the client to have the headers and wait for the body
-		time.Sleep(300 * time.Millisecond)
+		// the client has the 429's headers and waits for its body
+		<-tr.read
 		cancel()
 	}()
 	_, err := c.FetchProducers(ctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("the cancellation is lost: %v", err)
 	}
+	return err
 }
