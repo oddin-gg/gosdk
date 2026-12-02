@@ -2770,3 +2770,24 @@ func TestActor_MarkerOfAnotherClientsRequestEndsTheTimeOfTheReplayedMessageBefor
 	l := m.session(sid(1)).lane(preID)
 	expect(t, l.lateSet && l.genuine, true, "0.1 s of replay excuses no 20.5 s wait")
 }
+
+// The catalog reads a producer's enable epoch as the producer manager has it, and an epoch it
+// cannot read as unknownEpoch, which no alive carries: read as 0, the first epoch, a subscribed
+// alive of a producer never disabled would match it and could bring the producer up.
+func TestActorCatalog_EnableEpochThatCannotBeReadIsUnknown(t *testing.T) {
+	r := newActorRig(t)
+	_, want, err := r.pm.ProducerEnableEpoch(t.Context(), liveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.a.catalog.enableEpoch(liveID); got != want {
+		t.Fatalf("the enable epoch of a producer the manager has = %d, want %d", got, want)
+	}
+	const missing = 999
+	if _, _, err := r.pm.ProducerEnableEpoch(t.Context(), missing); err == nil {
+		t.Fatalf("the producer manager has producer %d", missing)
+	}
+	if got := r.a.catalog.enableEpoch(missing); got != unknownEpoch {
+		t.Fatalf("the enable epoch of a producer the manager cannot read = %d, want unknownEpoch", got)
+	}
+}

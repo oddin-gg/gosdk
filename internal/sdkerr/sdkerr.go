@@ -31,9 +31,22 @@ type BrokerError struct {
 	Server bool
 	// Recover is true when the broker says the operation may succeed if retried.
 	Recover bool
+
+	// text replaces the usual text when that would hold a piece of the access
+	// token: a token short enough to appear in the fixed prefix or the code.
+	text string
+}
+
+// WithText sets the whole text of e's Error, for one whose usual text would hold
+// a piece of the access token.
+func WithText(e *BrokerError, text string) {
+	e.text = text
 }
 
 func (e *BrokerError) Error() string {
+	if e.text != "" {
+		return e.text
+	}
 	if e.Reason == "" {
 		return fmt.Sprintf("gosdk: broker error (code %d)", e.Code)
 	}

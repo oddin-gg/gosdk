@@ -212,7 +212,8 @@ func olderGapClosedNewerSessionAwaited(t *testing.T) (*feed, snapshotRequest) {
 // Session 2 drops the recovery while the producer is disabled; the fact that ends the recovery
 // (its channel lost, its deadline at an enabled tick, the API's refusal) is handled before or
 // after the report. Either way session 2 is left a gap from where the recovery started, the
-// producer is down for it, and the replacement asks from there.
+// producer is down for it, and the replacement asks from there; a report handled once the
+// producer can be asked for asks at once.
 func TestDiscardOrder_DropHandledAfterTheRecoveryEndedIsTheSameAsBefore(t *testing.T) {
 	for _, ending := range []string{"channel lost", "timed out", "refused"} {
 		for _, dropFirst := range []bool{true, false} {
@@ -252,6 +253,13 @@ func TestDiscardOrder_DropHandledAfterTheRecoveryEndedIsTheSameAsBefore(t *testi
 				}
 				expect(t, f.laneGap(2, live), true, "session 2's gap")
 				expectTime(t, f.laneGapFrom(2, live), r.after, "where session 2's gap starts")
+				if !dropFirst {
+					// the producer is enabled and can be asked for: the report asks at once,
+					// with no failure and no backoff, not at a later tick
+					expect(t, f.inFlight(live) != 0 && f.inFlight(live) != r.requestID, true,
+						"the replacement in flight at the report, before the clock moves")
+					expect(t, f.m.byID[live].failures, 0, "failures in a row")
+				}
 				f.advance(time.Second)
 				expectDown(t, f, live, true, "the live producer")
 				if f.lastSnapshot(live).requestID == r.requestID {
@@ -336,4 +344,72 @@ func TestDiscardOrder_DropWhileTheSessionsResetIsUnderWayKeepsTheRecoverysStart(
 		t.Fatal("the live recovery was not asked again")
 	}
 	expectTime(t, again.after, r.after, "where the replacement starts")
+}
+
+// A recovery times out without reaching the session; its replacement reaches the session and
+// completes. A message of the first recovery the session drops only after that, while the client
+// has the producer disabled, says nothing against what the session has: the replacement gave it
+// the same state, later. The session is left no gap, the producer stays up once it is enabled,
+// and nothing is asked again.
+func TestDiscardOrder_DropOfAnEndedRecoveryAfterItsReplacementReachedTheSessionCountsNothing(t *testing.T) {
+	f, r := liveRecoveryInFlight(t)
+	f.accept(r)
+	f.runWithAlives(f.m.settings.snapshotCompleteTimeout + 10*time.Second)
+	if f.inFlight(live) == r.requestID {
+		t.Fatal("the recovery did not time out")
+	}
+	if s := f.untilReasked(r, 2*time.Minute); s < 0 {
+		t.Fatal("no replacement was asked for")
+	}
+	second := f.lastSnapshot(live)
+	f.complete(second, 1)
+	expectDown(t, f, live, false, "the live producer once the replacement completed")
+	asked := len(f.snapshots(live))
+
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	expect(t, f.laneGap(1, live), false, "session 1's gap after the late drop of the ended recovery")
+	delete(f.cat.disabled, live)
+	f.runWithAlives(time.Minute)
+	expectDown(t, f, live, false, "the live producer once enabled again")
+	expect(t, len(f.snapshots(live)), asked, "recoveries of the live producer asked for")
+}
+
+// Two sessions await the recovery and it times out reaching neither. Its replacement reaches
+// session 1 alone, so what the first recovery did not deliver to session 2 still counts, and session 2 never got what the replacement sent: its drop still sends its gap back
+// to where the first recovery started, to be asked for again.
+func TestDiscardOrder_DropOfAnEndedRecoveryCountsForTheSessionTheReplacementDidNotReach(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.lost(1)
+	f.runWithAlives(30 * time.Second)
+	f.lost(2)
+	f.reopened(1)
+	f.reopened(2)
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	if f.inFlight(live) != r.requestID {
+		t.Fatal("no live recovery in flight")
+	}
+	f.accept(r)
+	f.runWithAlives(f.m.settings.snapshotCompleteTimeout + 10*time.Second)
+	if f.inFlight(live) == r.requestID {
+		t.Fatal("the recovery did not time out")
+	}
+	if s := f.untilReasked(r, 2*time.Minute); s < 0 {
+		t.Fatal("no replacement was asked for")
+	}
+	second := f.lastSnapshot(live)
+	f.accept(second)
+	f.snapshotComplete(1, live, second.requestID)
+
+	f.cat.disabled[live] = true
+	if !f.laneGapFrom(2, live).After(r.after) {
+		t.Fatal("session 2's gap starts no later than where the first recovery started")
+	}
+	f.m.recoveryDiscarded(sid(2), live, r.requestID)
+	expectTime(t, f.laneGapFrom(2, live), r.after, "where session 2's gap starts after the late drop of the ended recovery")
 }

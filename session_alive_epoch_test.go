@@ -41,7 +41,8 @@ func (l *aliveEpochLog) OnAliveReceived(_ int, _ types.MessageTimestamp, _ recov
 
 // An alive of the alive channel carries the enable epoch read with the enabled check that let
 // it through: a disabling and enabling after the check, while the session handles it, is
-// later than the alive, which must not count as one received since.
+// later than the alive, which must not count as one received since. The producer was
+// disabled and enabled once before, so the epoch of the check is not the first, 0.
 func TestSession_AliveCarriesTheEnableEpochOfTheCheckThatLetItThrough(t *testing.T) {
 	cfg := &fakeOFC{}
 	srv := catalogFixtureServer(t)
@@ -52,9 +53,17 @@ func TestSession_AliveCarriesTheEnableEpochOfTheCheckThatLetItThrough(t *testing
 	if err := pm.Open(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	for _, enabled := range []bool{false, true} {
+		if err := pm.SetProducerState(t.Context(), 1, enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_, checked, err := pm.ProducerEnableEpoch(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if checked == 0 {
+		t.Fatal("the enable epoch is still the first after a disabling and an enabling")
 	}
 	l := &aliveEpochLog{}
 	o := &oddsFeedSessionImpl{

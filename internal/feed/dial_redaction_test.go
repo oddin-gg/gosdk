@@ -136,7 +136,8 @@ var fixedAMQPErrors = []*amqp.Error{
 
 // The library's fixed-text errors (a refused login, an unknown vhost, an
 // exhausted channel space) stay matchable with errors.Is, returned bare or
-// wrapped, and the reply code stays reachable as *BrokerError.
+// wrapped, and the reply code stays reachable as *BrokerError. A local close
+// (amqp.ErrClosed) is no broker's reply and is no *BrokerError.
 func TestSafeErrorKeepsTheLibrarySentinels(t *testing.T) {
 	const tok = `dummy"AAAA\BBBB@secret%part+x`
 	for _, sentinel := range fixedAMQPErrors {
@@ -150,7 +151,14 @@ func TestSafeErrorKeepsTheLibrarySentinels(t *testing.T) {
 					t.Errorf("errors.Is(%v) lost: %v", sentinel, err)
 				}
 				var be *sdkerr.BrokerError
-				if sentinel != amqp.ErrClosed && (!errors.As(err, &be) || be.Code != sentinel.Code) {
+				switch {
+				case sentinel == amqp.ErrClosed:
+					// the library's own close of a channel or connection: the client's,
+					// no reply of the broker's
+					if errors.As(err, &be) {
+						t.Errorf("a local close is reported as a *BrokerError (code %d): %v", be.Code, err)
+					}
+				case !errors.As(err, &be) || be.Code != sentinel.Code:
 					t.Errorf("the reply code is lost: %v", err)
 				}
 				assertNoToken(t, err, tok, tokenForms(tok), &logs)
@@ -856,5 +864,27 @@ func TestPartialEchoBoundary(t *testing.T) {
 	other := newSafeError(errors.New("failure near yUiopAsd"), tok)
 	if other.Error() == "" || strings.Contains(other.Error(), "yUiopAsd") {
 		t.Errorf("text = %q", other.Error())
+	}
+}
+
+// A token short enough to appear in the fixed text of a broker error (its prefix, its
+// code) is kept out of that text too: the *BrokerError a caller reaches with errors.As
+// says nothing of the token, as the error around it does not, and keeps the code.
+func TestBrokerErrorTextHoldsNoShortToken(t *testing.T) {
+	for _, tok := range []string{"g", "gosdk", "D", "e", "403", "gosdk: broker error (code 403)"} {
+		for name, reason := range map[string]string{"clean reason": "refused", "reason with the token": "user " + tok} {
+			t.Run(tok+"/"+name, func(t *testing.T) {
+				err := newSafeError(&amqp.Error{Code: amqp.AccessRefused, Reason: reason, Server: true}, tok)
+				var be *sdkerr.BrokerError
+				if !errors.As(err, &be) || be.Code != amqp.AccessRefused || !be.Server {
+					t.Fatalf("the reply is not reachable as *BrokerError: %v", err)
+				}
+				for _, e := range walkErrors(err) {
+					if text := e.Error(); text == "" || strings.Contains(text, tok) {
+						t.Errorf("%T text %q: empty, or holds the token %q", e, text, tok)
+					}
+				}
+			})
+		}
 	}
 }
