@@ -1069,7 +1069,9 @@ Every point (a checkpoint, a message's or an alive's mark, the time a completed
 recovery moves a checkpoint to, a recovery's start, the resume point) is placed no
 later than `track.pointNow`: the earliest of the producer's clock as each alive of the
 last minute (`offsetWindow`) shows it, each with a clock ahead of the SDK's taken as the
-SDK's (`clockOffset.notAhead`); the alives the actor joins in one slot keep the clock
+SDK's (`clockOffset.notAhead`), leaving out an earlier one whose clock lies further behind
+the last alive's than the producer's stateful recovery window, a bad stamp no recovery
+could start from; the alives the actor joins in one slot keep the clock
 each of them shows (`aliveSlot.clocks`, `machine.clockSeen`), each counted once. One
 alive stamped ahead moves no point forward; the cost is a recovery that repeats up to
 the lead of a producer whose clock is steadily ahead. Ages, lateness, the safety net and
@@ -1077,8 +1079,9 @@ the order of messages against a request read `producerNow`, the last alive's off
 before. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
-recovery of the producer is asked for, a later alive that places the producer's clock at
-the first alive earlier takes them back to it, and with no start set an initial snapshot
+recovery of the producer is asked for, an alive that places the producer's clock at the
+first alive earlier takes them back to it, the first one handled too when the first alives
+join in one slot, as the lowest of the slot places it, and with no start set an initial snapshot
 interval is counted back from the producer's clock there (`unrecoveredStart`). Every
 time.Time the machine compares is wall time only: the stamps are made so (`stampOf`) and
 the client's start is taken so, as Go's monotonic reading in a time.Time from time.Now
