@@ -435,6 +435,31 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer has a point of its own, an earlier value only lowers where the next
   recovery starts and opens no request, the point it is at does nothing, and a later
   one is ignored, with a WARN.
+- **A producer the client disables and enables again.** While the client has a
+  producer disabled (`SetProducerEnabled(ctx, id, false)`), every subscription drops
+  and acks its messages and alives, and nothing is asked for it. Each subscription
+  that receives it remembers where it had got to when the client disabled it, its
+  disabled start: its checkpoint, or the earlier point it was late from; a gap it has
+  open keeps its own earlier start. The disabled start holds the resume point back, so
+  a client that closes while the producer is disabled and starts again from
+  `TimestampForRecovery()` recovers the period. When the client enables the producer
+  again, every subscription that receives it gets a gap from its disabled start (one
+  opened while the producer was disabled, from where it opened), the producer is down
+  for it (the status reason `OtherProducerStatusReason`, or the reason of a safety-net
+  reset or of the producer's own silence or unsubscribed alive, when one of those is
+  open), and a recovery is asked for from the earliest start, as for any gap: at once
+  when an alive came within `WithMaxInactivity`, else at the next alive, with the
+  usual limits, backoff, deadline and window clamp, so a disable longer than the
+  producer's stateful recovery window is asked for from the window's start. The
+  producer is up when that recovery completes. The same holds for a disable of any
+  length, and for a disable and an enable between two looks of the SDK (it counts
+  every change of the enabled state, and reads that count before it handles each
+  message, alive and completion of the producer, before each request and at least
+  once a second): the SDK cannot tell that nothing was dropped, so it asks once. A
+  recovery in flight when the producer is enabled again is as of its request, before
+  the disable: once it completes, one more is asked for the disabled period. Toggling
+  a producer often costs one recovery per enable, under the usual limits. Its silence
+  counts from the enable: the alives it sent while disabled were dropped.
 - **When it completes.** A recovery completes once every subscription that
   receives the producer has taken its `snapshot_complete`; a gap opened
   meanwhile asks for one more, and the producer comes up when none is open. What a disabled producer's subscription drops never reaches the client, a
@@ -450,11 +475,7 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   asked for again then (no failure, no backoff); it is up when that one completes. A subscription that already took the recovery's
   `snapshot_complete` has what it sent, and a duplicate dropped later changes nothing.
   An event recovery that arrived so ends for that subscription at once, and as
-  failed when no subscription is left to wait for it. A producer that was left down when the client disabled it, a session
-  closing or a request refused, comes up once it is enabled again, if nothing is
-  missing, at the tick after the first alive received since then says it is
-  subscribed: the alives of a disabled producer are dropped, so one from before the
-  disabling says nothing, and an alive that says unsubscribed keeps it down. A recovery
+  failed when no subscription is left to wait for it. A recovery
   that completes brings a producer up as before, whatever the alive that asked for it
   said. A
   subscription of the `SystemAliveOnly` interest has no lane and is not waited
