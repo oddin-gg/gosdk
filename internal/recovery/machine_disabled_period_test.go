@@ -1006,3 +1006,23 @@ func TestDisabledPeriod_ASessionWhoseOpenReadsNothingAfterAnEnableAlreadyReadGet
 	f.complete(f.lastSnapshot(live), 2)
 	expectDown(t, f, live, false, "the live producer once the session's gap is recovered")
 }
+
+// The net asked for a recovery of each producer of a late session, and the client disables the
+// live producer and enables it again before the API accepts the last of them, with no reading in
+// between: the final acceptance reads the enable first, and the gap of the disabled period,
+// which the net's recovery in flight does not cover, vetoes the reset as any open gap does.
+func TestDisabledPeriod_AnEnableUnreadAtTheNetsLastAcceptanceVetoesTheReset(t *testing.T) {
+	f := upNet(t, all)
+	before := f.calls()
+	if f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before)) < 0 {
+		t.Fatal("the net did not ask for the recoveries of its reset")
+	}
+	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
+	f.accept(liveReq)
+	f.cat.setDisabled(live, true)
+	f.cat.setDisabled(live, false)
+	f.accept(preReq)
+	expect(t, len(f.out.resets), 0, "resets asked for at the last acceptance")
+	expectDown(t, f.feed, live, true, "the live producer enabled again")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+}

@@ -53,9 +53,6 @@ type fakeCatalog struct {
 	// hidden producers are known by id but not listed: ones the catalog had not
 	// activated when the machine was made.
 	hidden map[int]bool
-	// flipAfterRead toggles a producer after the next read of it, which still gets the
-	// old answer: armed by flipAfterNextRead.
-	flipAfterRead map[int]bool
 	// epochs are the producers' enable epochs; seen is the state each was last read
 	// in. A change made with setDisabled counts at once; one written to disabled counts
 	// when a read finds it, as a test that writes the map has the machine read it.
@@ -82,8 +79,7 @@ func (c *fakeCatalog) enableEpoch(id int) uint64 {
 	return c.epochs[id]
 }
 
-// enableState reads the state and the epoch at once; it leaves a toggle armed by
-// flipAfterNextRead to the next read of enabled.
+// enableState reads the state and the epoch at once.
 func (c *fakeCatalog) enableState(id int) (bool, uint64) {
 	c.observe(id)
 	if c.unreadable[id] {
@@ -114,15 +110,6 @@ func (c *fakeCatalog) flip(id int) {
 	} else {
 		c.disabled[id] = true
 	}
-}
-
-// flipAfterNextRead arms the toggle of the producer's enabled state after the next read
-// of it: that read gets the old answer, every later one the new.
-func (c *fakeCatalog) flipAfterNextRead(id int) {
-	if c.flipAfterRead == nil {
-		c.flipAfterRead = map[int]bool{}
-	}
-	c.flipAfterRead[id] = true
 }
 
 // registration reads every producer's enabled state as a session registers, as the actor's
@@ -167,13 +154,7 @@ func (c *fakeCatalog) producer(id int) (types.Producer, bool) {
 }
 func (c *fakeCatalog) enabled(id int) bool {
 	c.observe(id)
-	answer := !c.disabled[id]
-	if c.flipAfterRead[id] {
-		// a client toggles the producer right after the machine's first look at it
-		delete(c.flipAfterRead, id)
-		c.flip(id)
-	}
-	return answer
+	return !c.disabled[id]
 }
 func (c *fakeCatalog) recoveryFrom(id int) time.Time { return c.from[id] }
 

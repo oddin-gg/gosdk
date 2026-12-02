@@ -115,7 +115,9 @@ func TestNet_ProducerEnabledWhileTheResetIsUnderWayIsAskedForOnceItIsDone(t *tes
 }
 
 // A producer enabled after the net asked, before the last acceptance, has no
-// recovery of the net's that covers what the reset drops of it: no reset.
+// recovery of the net's that covers what the reset drops of it: no reset. The last
+// acceptance reads the enable first: the lane of that producer gets the gap of its
+// disabled period, and no other lane a gap.
 func TestNet_ProducerEnabledBeforeTheLastAcceptanceCancelsTheReset(t *testing.T) {
 	f := upNet(t, all)
 	f.cat.disabled[live] = true
@@ -129,7 +131,13 @@ func TestNet_ProducerEnabledBeforeTheLastAcceptanceCancelsTheReset(t *testing.T)
 	expect(t, s.pending == nil, true, "a reset pending")
 	expect(t, s.nextResetAt > f.m.mono(), true, "the net waits before it tries again")
 	for _, l := range s.lanes {
-		expect(t, l.gap == nil, true, "a gap of the lane")
+		if l.producer == live {
+			if l.gap == nil || l.gap.cause != causeEnabledAgain || l.gap.pendingReset {
+				t.Fatalf("the live lane's gap is not that of its disabled period alone: %+v", l.gap)
+			}
+			continue
+		}
+		expect(t, l.gap == nil, true, "a gap of the prematch lane")
 	}
 }
 
@@ -746,8 +754,8 @@ func TestNet_ProducerEnabledWhileTheLastAcceptanceIsCheckedIsOneEnabledDuringThe
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	expect(t, f.calls(), before+1, "requests: prematch only")
 
-	// the first look at the live producer in the last acceptance says disabled, the next enabled
-	f.cat.flipAfterNextRead(live)
+	// the first reading of the live producer in the last acceptance says disabled, the next enabled
+	f.cat.flipAfterNextStateRead(live)
 	f.lastAcceptanceNow()
 	expectSessions(t, f.resetSessions(), []int{1}, "resets: judged on the first reading")
 	expectDown(t, f.feed, live, true, "the live producer, down for the reset")
