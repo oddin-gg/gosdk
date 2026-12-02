@@ -150,6 +150,35 @@ func TestDelay_LossHandledBeforeALateDeliveryOfItsQueueStartsBeforeTheCompletion
 	expect(t, l.gap != nil && !l.gap.from.After(finished), true, "the loss's gap starts before the completion")
 }
 
+// The same, the lane having taken an on-time alive after the completion while the late
+// message was still held: its last take is after the completion, and only what the session
+// has reported (session.settled), before it, says where the loss's gap must start.
+func TestDelay_LossAfterAHeldAliveStartsWhereTheDeliveryNotReportedWasTaken(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	finished := laneOf(f, 1, pre).checkpoint
+	quietFor(f, 15*time.Second, 2) // session 1 takes nothing
+	f.lost(2)
+	f.reopened(2)
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	taken := f.stamp() // session 1 takes a late message, not reported yet
+	f.clock.advance(10 * time.Millisecond)
+	f.complete(r, 1, 2) // and the marker after it, handled first
+	f.clock.advance(10 * time.Millisecond)
+	// an on-time alive taken while the message is held
+	f.m.sessionAlive(sid(1), f.gen(1), pre, f.now(), f.now(), f.stamp(), true, true)
+	l := laneOf(f, 1, pre)
+	s := f.m.session(sid(1))
+	expect(t, l.lastAt > taken.Mono() && s.settled < taken.Mono(), true, "the last take after the completion, the session settled before the delivery")
+	f.lost(1)
+	expect(t, l.gap != nil && !l.gap.from.After(finished), true, "the loss's gap starts before the completion")
+}
+
 // A marker the actor handled ends the time of the replayed message before it also for a
 // look at the clock before the next message: the silence after it is not the replay's.
 func TestReplay_TickCountsNoReplayTimePastAMarkerAlreadyHandled(t *testing.T) {
