@@ -509,7 +509,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   client sets before the producer's first recovery completed, also one set before the SDK
   has seen a disable and an enable, never moves a subscription's gap past its disabled
   start, and one ahead of the producer's clock is capped at the producer's time when the
-  client set it, not when the SDK handles it. A subscription opened while the producer is
+  client set it, not when the SDK handles it, also when the start is the first the SDK
+  hears of the producer. A subscription opened while the producer is
   disabled has its disabled start where it opened. The SDK reads the enabled state of
   every producer of the catalog as a subscription registers (an entry whose scope the SDK
   does not know is left out), before it takes anything: one whose open the SDK handles
@@ -517,7 +518,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   from where it opened all the same. A producer the SDK learns only after a subscription
   registered (one the catalog had not activated when the feed opened) is recovered for
   that subscription from no later than where it registered, unless both readings show it
-  enabled with no change between them. With a
+  enabled with no change between them. Before the SDK has an alive of a producer, where a
+  subscription registered and a start the client set are placed by the SDK's clock; the
+  producer's first alive shows its clock, and they go back to the producer's time at that
+  moment, so a producer whose clock runs behind the SDK's is asked for from no later than
+  its own time then. With a
   producer disabled before the feed opened every
   subscription has the seed as its disabled start. So a subscription that had taken nothing of the producer when it was disabled
   is recovered from the seed it had then (a full snapshot, when that was the seed), and a
