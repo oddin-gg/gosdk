@@ -68,10 +68,11 @@ func TestInvariant_RandomRuns(t *testing.T) {
 // Runs that broke a rule, named by what broke: the first five when the exemption of a late
 // delivery went by the life of the requests the session awaited, the next when one replayed
 // message could count without bound, the next when a delay gap could be asked for between
-// two ticks into a lane quiet since the first, the last two when a reset not made dropped
+// two ticks into a lane quiet since the first, the next two when a reset not made dropped
 // the late start its gap had taken in, and then gave it back as a gap to a lane late again,
-// the last when another client's marker did not end the replayed message's time. Each must
-// hold its rules now.
+// the next when another client's marker did not end the replayed message's time, and the
+// last when the test counted a disabled producer's replay, which the machine never hears
+// of, as excusing a lateness. Each must hold its rules now.
 func TestInvariant_RegressionRuns(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -88,6 +89,7 @@ func TestInvariant_RegressionRuns(t *testing.T) {
 		{"a refused preflight of the net dropped the genuine late start its gap had taken in", 1464, worldOptions{eagerNet: true}},
 		{"a reset not made gave a lane late again its start back as a gap, which went out into the backlog", 60829, worldOptions{eagerNet: true}},
 		{"another client's marker was dropped, and one replayed message excused a lateness its second did not", 201692, worldOptions{eagerNet: true}},
+		{"a disabled producer's replay, which the session reports nothing of, was counted as excusing a lateness", 901157, worldOptions{}},
 	} {
 		t.Run(c.name, func(t *testing.T) { runWorld(t, c.seed, c.opts) })
 	}
@@ -263,7 +265,7 @@ type world struct {
 	// lastDelayOnly is, by producer, when the last recovery of a delay gap alone went out.
 	lastDelayOnly map[int]time.Duration
 	// lastGenuine is when a delivery last waited longer than the limit with the replay in
-	// its wait, by producer.
+	// its wait taken out, or with a producer disabled in its wait, by producer.
 	lastGenuine map[laneKey]time.Duration
 	calm        bool
 	calmDelay   map[laneKey][]time.Duration
@@ -996,7 +998,10 @@ func (w *world) handleSample(pf postedFact) {
 	for _, sp := range s.spans {
 		replay += overlap(sp, wait)
 	}
-	if age-replay > limit {
+	if age-replay > limit || (age > limit && w.anyDisabledSince(wait.from)) {
+		// a disabled producer's replay in the wait is one the session reports nothing of:
+		// the machine may judge the delivery genuine, and a recovery of its delay gap after it
+		// is its due
 		w.lastGenuine[laneKey{sid(s.n), it.producer}] = m.mono()
 	}
 	if age > limit && replay == 0 && !w.anyDisabledSince(wait.from) && m.catalog.enabled(it.producer) {
