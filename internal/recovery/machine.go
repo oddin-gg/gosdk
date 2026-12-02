@@ -928,10 +928,22 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	// the mark is a point: no later than the producer's now as the SDK has evidence
 	// for it, which this alive alone does not move forward
 	point := t.pointNow(received)
-	if first {
+	if t.firstClock.wall.IsZero() {
+		t.firstClock, t.firstPoint = received, point
+	}
+	switch {
+	case first:
 		// the producer's clock is known from now on: a client's start the lanes took
 		// before it, at the SDK's clock, goes back to it should the producer's be behind
 		m.holdLanesAt(t, point)
+	case !t.everRecovered && t.active == nil:
+		// nothing asked for yet: a later alive that shows the producer's clock behind
+		// what the first showed takes that start back to the producer's clock at the
+		// first, as the offsets known now place it, as the two joined in one slot would
+		if at := t.pointNow(t.firstClock); at.Before(t.firstPoint) {
+			t.firstPoint = at
+			m.holdLanesAt(t, at)
+		}
 	}
 	markAt = earlierOf(markAt, point)
 	t.lastAliveMark = markAt
@@ -983,6 +995,9 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 	}
 	offset := measureOffset(generatedAt, received)
 	t.recentOffsets = recentOffsets(t.recentOffsets, offset, received.mono)
+	if t.firstClock.wall.IsZero() {
+		t.firstClock, t.firstPoint = received, received.wall.Add(-offset.notAhead(received))
+	}
 	if !t.hasAlive {
 		// the producer's clock is known from this alive's receipt on, not from the later one
 		// of the slot that alive handles: a client's start the lanes took before it goes back
@@ -3354,6 +3369,12 @@ type track struct {
 	// recentOffsets are the offsets measured on the alives of the last offsetWindow,
 	// the last one always among them, oldest first: what pointNow reads.
 	recentOffsets []measuredOffset
+	// firstClock is when the SDK received the first alive of the producer it read, and
+	// firstPoint the producer's now then, as a point may be placed at it, as the offsets
+	// known last placed it: until the first recovery is asked for, an alive that places it
+	// earlier takes the lanes back to it.
+	firstClock Stamp
+	firstPoint time.Time
 	// aliveInterval is how often the producer sends an alive, a moving average.
 	aliveInterval time.Duration
 	// inactive says the producer went too long without an alive, and no alive has

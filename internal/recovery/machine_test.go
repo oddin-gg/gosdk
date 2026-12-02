@@ -325,6 +325,34 @@ func TestMachine_SessionOpenedLaterCountsTheInitialIntervalBackFromTheProducersC
 	expectTime(t, cp, f.now().Add(-time.Hour-30*time.Second), "the checkpoint of the session")
 }
 
+// A client's start ahead, a producer half a minute behind the SDK's clock whose first alive
+// is stamped ahead of it, and the session's queue not bound, so nothing is asked for: the
+// alive ten seconds later shows the producer's clock behind, and the session's start goes
+// back to the producer's clock at the first alive as that alive places it, as it would had
+// the two been joined in one slot, so the resume point does not follow the producer's clock
+// past what the session never received.
+func TestMachine_LaterAliveBeforeTheFirstRecoveryTakesTheStartBackToTheFirstAlive(t *testing.T) {
+	f := newFeed(t)
+	f.cat.from[pre] = f.now().Add(59 * time.Second)
+	f.open(1, all)
+	f.startFeed()
+	f.lost(1)
+	f.clock.advance(time.Second)
+	first := f.now()
+	f.aliveOffBy(pre, 20*time.Second, true)
+	f.clock.advance(10 * time.Second)
+	f.aliveOffBy(pre, -30*time.Second, true)
+	expect(t, len(f.snapshots(pre)), 0, "recoveries while the queue is not bound")
+	cp, _ := f.checkpoint(1, pre)
+	expectTime(t, cp, first.Add(-30*time.Second), "the session's start")
+	for range 6 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, -30*time.Second, true)
+	}
+	got, _ := f.resume(pre)
+	expectTime(t, got, first.Add(-30*time.Second), "the resume point a minute on")
+}
+
 // RecoveryMachineTest: theWindowIsCountedBackByTheProducersClockWhicheverWayItIsOff
 func TestMachine_WindowIsCountedBackByTheProducersClockWhicheverWayItIsOff(t *testing.T) {
 	for _, offset := range []time.Duration{10 * time.Minute, -10 * time.Minute} {
