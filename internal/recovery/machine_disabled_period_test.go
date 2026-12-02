@@ -1395,3 +1395,57 @@ func TestDisabledPeriod_AnAliveLeftAtTheCloseCountsTheSilenceFromTheEnable(t *te
 		t.Fatalf("an alive left at the close after a silence since the enable gives %s (%v), want the checkpoint at the last take %s", fmtTime(at), ok, fmtTime(cp))
 	}
 }
+
+// A session whose reading of the live producer's state failed as it registered may have missed
+// a disable: the producer, recovered before, reads enabled at its open, and the lane gets a gap
+// from where it opened, and one short recovery. With no good reading of the producer at all yet,
+// the producer has not recovered, and the lane's seed gap covers what it may have dropped.
+func TestDisabledPeriod_ASessionWhoseRegistrationCouldNotReadTheProducerMayHaveMissedADisable(t *testing.T) {
+	t.Run("recovered before", func(t *testing.T) {
+		f := upWith(t, all)
+		f.runWithAlives(30 * time.Second)
+		asked := len(f.snapshots(live))
+		f.cat.unreadable = map[int]bool{live: true}
+		at, registered := f.stamp(), f.cat.registration()
+		delete(f.cat.unreadable, live)
+		if registered[live].epoch != unknownEpoch {
+			t.Fatal("the registration read the live producer")
+		}
+		f.clock.advance(time.Second)
+		f.openRegistered(2, all, at, registered)
+		g := f.m.session(sid(2)).lane(live).gap
+		if g == nil {
+			t.Fatal("the session whose registration could not read the live producer has no gap of it")
+		}
+		expectTime(t, g.from, at.wall, "the start of its gap: where it opened")
+		f.alive(live)
+		expectCalls(t, f, live, asked+1, "once the session opened")
+		expectTime(t, f.lastSnapshot(live).after, at.wall, "where the recovery starts: where the session opened")
+		f.complete(f.lastSnapshot(live), 1, 2)
+		expectDown(t, f, live, false, "the live producer once the recovery completed")
+		f.runWithAlives(time.Minute)
+		expectCalls(t, f, live, asked+1, "a minute later")
+	})
+	t.Run("no good reading yet", func(t *testing.T) {
+		f := newFeed(t)
+		seed := f.now().Add(-time.Hour)
+		f.cat.from[live] = seed
+		f.cat.unreadable = map[int]bool{live: true}
+		f.open(1, types.PrematchOnlyMessageInterest)
+		f.startFeed()
+		f.alive(pre)
+		f.complete(f.lastSnapshot(pre), 1)
+		f.runWithAlives(30 * time.Second)
+		at, registered := f.stamp(), f.cat.registration()
+		f.clock.advance(time.Second)
+		f.openRegistered(2, all, at, registered)
+		if f.m.byID[live].epochKnown {
+			t.Fatal("the machine has a good reading of the live producer")
+		}
+		delete(f.cat.unreadable, live)
+		f.advance(time.Second)
+		f.alive(live)
+		expectCalls(t, f, live, 1, "once the state reads")
+		expectTime(t, f.lastSnapshot(live).after, seed, "where the first recovery starts: the seed")
+	})
+}
