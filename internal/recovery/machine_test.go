@@ -353,6 +353,22 @@ func TestMachine_LaterAliveBeforeTheFirstRecoveryTakesTheStartBackToTheFirstAliv
 	expectTime(t, got, first.Add(-30*time.Second), "the resume point a minute on")
 }
 
+// A session opened before the producer's first alive, no start set, an initial snapshot
+// interval: its start counts the interval back from the SDK's clock, the producer's being
+// unknown, and the first alive, showing the producer an hour behind, counts it back from the
+// producer's clock, so the first recovery keeps the interval.
+func TestMachine_FirstAliveCountsTheInitialIntervalBackFromTheProducersClock(t *testing.T) {
+	f := withSettings(t, func(s *recoverySettings) { s.initialSnapshot = 30 * time.Second })
+	f.startFeed()
+	f.open(1, all)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -time.Hour, true)
+	want := f.now().Add(-time.Hour - 30*time.Second)
+	cp, _ := f.checkpoint(1, pre)
+	expectTime(t, cp, want, "the session's start")
+	expectTime(t, f.lastSnapshot(pre).after, want, "the first recovery")
+}
+
 // RecoveryMachineTest: theWindowIsCountedBackByTheProducersClockWhicheverWayItIsOff
 func TestMachine_WindowIsCountedBackByTheProducersClockWhicheverWayItIsOff(t *testing.T) {
 	for _, offset := range []time.Duration{10 * time.Minute, -10 * time.Minute} {

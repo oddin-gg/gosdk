@@ -935,14 +935,14 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	case first:
 		// the producer's clock is known from now on: a client's start the lanes took
 		// before it, at the SDK's clock, goes back to it should the producer's be behind
-		m.holdLanesAt(t, point)
+		m.holdLanesAt(t, m.unrecoveredStart(t, point))
 	case !t.everRecovered && t.active == nil:
 		// nothing asked for yet: a later alive that shows the producer's clock behind
 		// what the first showed takes that start back to the producer's clock at the
 		// first, as the offsets known now place it, as the two joined in one slot would
 		if at := t.pointNow(t.firstClock); at.Before(t.firstPoint) {
 			t.firstPoint = at
-			m.holdLanesAt(t, at)
+			m.holdLanesAt(t, m.unrecoveredStart(t, at))
 		}
 	}
 	markAt = earlierOf(markAt, point)
@@ -1003,8 +1003,19 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 		// of the slot that alive handles: a client's start the lanes took before it goes back
 		// to the producer's now at this receipt, as alive would take it back had this one
 		// been handled on its own
-		m.holdLanesAt(t, received.wall.Add(-offset.notAhead(received)))
+		m.holdLanesAt(t, m.unrecoveredStart(t, received.wall.Add(-offset.notAhead(received))))
 	}
+}
+
+// unrecoveredStart is what a lane of a producer that has not recovered may hold at most once
+// the producer's clock shows its now at point: point, or, with no start set by the client and
+// an initial snapshot interval, the interval counted back from point, as a lane opened before
+// the producer's clock was known counted it back from the SDK's.
+func (m *machine) unrecoveredStart(t *track, point time.Time) time.Time {
+	if m.clientStart(t).IsZero() && m.settings.initialSnapshot > 0 {
+		return point.Add(-m.settings.initialSnapshot)
+	}
+	return point
 }
 
 // processed says a session has finished a message of the producer. A live one
