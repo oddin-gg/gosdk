@@ -664,7 +664,9 @@ func (m *machine) rewind(producerID int, to time.Time, at Stamp) {
 // included: the lanes start no later than that, and so do their disabled starts, and the
 // enable asks for it. What it sent before at and the value covers, the client set the
 // value past: a session that drops it then misses nothing the client asked for, as for a
-// disable read after the lanes moved.
+// disable read after the lanes moved. Before the producer's first alive the cap is the SDK's
+// clock at at, and the lanes keep the reading: the producer's clock, once known, takes them
+// back to its now at at should it run behind the SDK's (placedUnclocked).
 func (m *machine) reseed(t *track, to time.Time, at Stamp) {
 	if m.clientStart(t).Equal(to) {
 		return
@@ -682,6 +684,7 @@ func (m *machine) reseed(t *track, to time.Time, at Stamp) {
 			// left out is missing whatever the start
 			from = earlierOf(seed, l.lossFrom)
 		}
+		m.placedUnclocked(t, l, at, from)
 		if l.checkpoint.Equal(l.gap.from) {
 			// no message moved it past the seed
 			l.checkpoint = from
@@ -1039,6 +1042,10 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 			t.firstPoint = at
 			m.holdLanesAt(t, m.unrecoveredStart(t, at))
 		}
+		// a point a lane took at the SDK's clock before the producer's clock was known goes
+		// back to the producer's clock at the reading it was placed at, as this alive and
+		// those before it place it
+		m.clockLanes(t)
 	}
 	markAt = earlierOf(markAt, point)
 	t.lastAliveMark = markAt
@@ -1743,6 +1750,71 @@ func (m *machine) holdLanesAt(t *track, point time.Time) {
 		}
 		if l.lateSet {
 			lower(&l.lateFrom)
+		}
+	}
+}
+
+// placedUnclocked records on the lane that it was placed at point, by the SDK's clock at the
+// reading at, the producer's clock not known yet (pointNow reads the SDK's clock before the
+// first alive): where the session registered, for a producer the machine learned after that
+// (learnedLate), the client's start capped at the producer's now as the client set it (reseed),
+// and the start of a lane the machine gave a session as it learned the producer (addTrack).
+// A producer whose clock runs behind the SDK's sent what it sent after that reading at its
+// own earlier time: a lane left at the SDK's would skip it, should the session have dropped
+// it while the producer was disabled. Once the producer's clock is known, clockLanes takes
+// the lane back to the producer's now at that reading. One with an alive already is placed
+// at the producer's clock: nothing to record.
+func (m *machine) placedUnclocked(t *track, l *lane, at Stamp, point time.Time) {
+	if t.hasAlive {
+		return
+	}
+	if !l.unclocked {
+		l.unclocked, l.unclockedAt, l.unclockedTo = true, at, point
+		return
+	}
+	if at.mono < l.unclockedAt.mono {
+		l.unclockedAt = at
+	}
+	l.unclockedTo = laterOf(l.unclockedTo, point)
+}
+
+// clockLanes takes what each lane of the producer placed at the SDK's clock before the
+// producer's clock was known (placedUnclocked) back to the producer's now at the earliest such
+// reading, never raising anything. pointNow places that reading by every offset measured since
+// (each measured after it), with a producer's clock ahead of the SDK's taken as the SDK's: the
+// earliest of the producer's clock and the SDK's then, so the start errs earlier, never later.
+// A point the lane holds after the latest point placed so was not placed so: a message's own
+// time, say, which it keeps. The machine does so at each alive it handles until the first
+// recovery is asked for, the first one included, as an alive that shows the producer's clock
+// further behind places the reading earlier; no recovery is asked for before an alive is
+// handled.
+func (m *machine) clockLanes(t *track) {
+	for _, s := range m.sessions {
+		l := s.lane(t.id)
+		if l == nil || !l.unclocked {
+			continue
+		}
+		point, upTo := t.pointNow(l.unclockedAt), l.unclockedTo
+		lower := func(at *time.Time) {
+			if at.After(point) && !at.After(upTo) {
+				*at = point
+			}
+		}
+		lower(&l.checkpoint)
+		if l.gap != nil {
+			lower(&l.gap.from)
+			if l.gap.fromLate {
+				lower(&l.gap.lateFrom)
+			}
+		}
+		if l.hasLoss {
+			lower(&l.lossFrom)
+		}
+		if l.lateSet {
+			lower(&l.lateFrom)
+		}
+		if l.disabledSet {
+			lower(&l.disabledFrom)
 		}
 	}
 }
@@ -3534,7 +3606,9 @@ func (m *machine) known(producerID int) *track {
 // After the start, the lanes go by one reading of the producer's enabled state and epoch,
 // taken after the reading of the clock they start at: the first reading, where the count
 // starts, which acts on no lane yet. Each lane is then judged against the reading its
-// session took as it registered (learnedLate).
+// session took as it registered (learnedLate). With no alive of the producer yet, the lane
+// is placed at the SDK's clock (pointNow), which the producer's first alive takes back to
+// its own (placedUnclocked).
 func (m *machine) addTrack(producer types.Producer) *track {
 	t := &track{
 		id:            producer.ID(),
@@ -3556,6 +3630,9 @@ func (m *machine) addTrack(producer types.Producer) *track {
 	for _, s := range m.sessions {
 		if hasLane(s.interest) && s.interest.IsProducerInScope(producer) {
 			l := m.addLane(s, t, at)
+			if m.started {
+				m.placedUnclocked(t, l, at, l.start())
+			}
 			m.learnedLate(t, s, l, enabled)
 		}
 	}
@@ -3578,7 +3655,9 @@ func (m *machine) addTrack(producer types.Producer) *track {
 // reads disabled, or whose reading failed, gives the lane its start as its disabled start, as
 // rememberMissingDisabledStarts and rememberDisabledStarts would, and the enable asks from it.
 // The start is a loss (lose): a start the client sets before the first recovery does not
-// move it.
+// move it. Before the producer's first alive the machine places the registration at the SDK's
+// clock, and keeps the reading: the producer's clock, once known, takes the lane back to its
+// now at the registration should it run behind the SDK's (placedUnclocked).
 //
 // Before the start, nothing: the start gives every lane its seed, and the first reading after
 // it the disabled start of a producer disabled, as for the lanes of every producer.
@@ -3592,6 +3671,7 @@ func (m *machine) learnedLate(t *track, s *session, l *lane, enabled bool) {
 	if !throughout && l.gap != nil {
 		// the lane has the gap of a producer that has not recovered (addLane), from its seed
 		from := earlierOf(l.start(), t.pointNow(s.openedAt))
+		m.placedUnclocked(t, l, s.openedAt, from)
 		l.checkpoint = earlierOf(l.checkpoint, from)
 		l.gap.from = earlierOf(l.gap.from, from)
 		l.lose(from)
@@ -4033,6 +4113,13 @@ type lane struct {
 	// the gap past it.
 	hasLoss  bool
 	lossFrom time.Time
+	// unclocked says a point of the lane was placed at the SDK's clock at a reading taken before
+	// the producer's clock was known (placedUnclocked): unclockedAt is the earliest such reading,
+	// unclockedTo the latest point placed so. The producer's alives take what the lane holds
+	// in between back to the producer's now at unclockedAt (clockLanes).
+	unclocked   bool
+	unclockedAt Stamp
+	unclockedTo time.Time
 	// age is the last sample's age, when hasAge.
 	age    time.Duration
 	hasAge bool
