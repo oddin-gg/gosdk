@@ -509,6 +509,10 @@ func validateConfig(cfg *Config) error {
 	if cfg.accessToken == "" {
 		return fmt.Errorf("%w: access token is required", ErrInvalidConfig)
 	}
+	if !api.ValidAccessToken(cfg.accessToken) {
+		// Fixed text: the token itself must never appear in an error.
+		return fmt.Errorf("%w: access token must consist of visible ASCII characters only (no spaces, control or non-ASCII characters)", ErrInvalidConfig)
+	}
 	if err := validateRegion(cfg.selectedRegion); err != nil {
 		return err
 	}

@@ -110,6 +110,25 @@ type Client struct {
 	closeOnce sync.Once
 	closed    chan struct{}
 	wg        sync.WaitGroup
+
+	// dialAMQP opens the AMQP connection; nil means amqp.DialConfig. Tests
+	// replace it with a stub that plays a broker.
+	dialAMQP func(url string, cfg amqp.Config) (*amqp.Connection, error)
+	// openChannel opens a channel on conn; nil means conn.Channel. notifyClose
+	// registers for conn's close notification; nil means conn.NotifyClose.
+	// Tests replace them to play a broker.
+	openChannel func(conn *amqp.Connection) (brokerChannel, error)
+	notifyClose func(conn *amqp.Connection, ch chan *amqp.Error) chan *amqp.Error
+}
+
+// brokerChannel is the channel surface CreateChannel uses to set up a
+// consumer. *amqp.Channel satisfies it.
+type brokerChannel interface {
+	amqpChannel
+	Qos(prefetchCount, prefetchSize int, global bool) error
+	QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error)
+	QueueBind(name, key, exchange string, noWait bool, args amqp.Table) error
+	Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error)
 }
 
 // openResult is one Open attempt's outcome record — see openAttempt.
@@ -345,19 +364,29 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 	// channel so nothing leaks. The worker itself unwinds at heartbeat
 	// teardown worst-case — invisible to the caller.
 	type chanResult struct {
-		ch  *amqp.Channel
+		ch  brokerChannel
 		err error
 	}
 	chanCh := make(chan chanResult, 1)
+	openChannel := c.openChannel
+	if openChannel == nil {
+		openChannel = func(conn *amqp.Connection) (brokerChannel, error) {
+			ch, err := conn.Channel()
+			if err != nil {
+				return nil, err
+			}
+			return ch, nil
+		}
+	}
 	go func() {
-		ch, chErr := conn.Channel()
+		ch, chErr := openChannel(conn)
 		chanCh <- chanResult{ch: ch, err: chErr}
 	}()
-	var channel *amqp.Channel
+	var channel brokerChannel
 	select {
 	case r := <-chanCh:
 		if r.err != nil {
-			return nil, nil, fmt.Errorf("feed: open channel: %w", r.err)
+			return nil, nil, fmt.Errorf("feed: open channel: %w", c.safeError(r.err))
 		}
 		channel = r.ch
 	case <-ctx.Done():
@@ -394,7 +423,7 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 	go func() {
 		fail := func(step string, err error) {
 			_ = channel.Close() // best-effort; may itself park until conn teardown
-			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, err)}
+			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, c.safeError(err))}
 		}
 		if prefetch > 0 {
 			if err := channel.Qos(prefetch, 0, false); err != nil {
@@ -511,7 +540,11 @@ func (c *Client) reconnectLoop(ctx context.Context, initial *amqp.Connection) {
 
 	conn := initial
 	for {
-		notify := conn.NotifyClose(make(chan *amqp.Error, 1))
+		notifyClose := c.notifyClose
+		if notifyClose == nil {
+			notifyClose = (*amqp.Connection).NotifyClose
+		}
+		notify := notifyClose(conn, make(chan *amqp.Error, 1))
 
 		var amqpErr *amqp.Error
 		select {
@@ -551,11 +584,11 @@ func (c *Client) reconnectLoop(ctx context.Context, initial *amqp.Connection) {
 				}
 				c.logger.Warn("feed: connection closed before close-notification was registered; reconnecting")
 			} else {
-				c.logger.WithField("error", amqpErr.Error()).Warn("feed: connection lost; reconnecting")
+				c.logger.WithField("error", c.safeError(amqpErr).Error()).Warn("feed: connection lost; reconnecting")
 			}
 		}
 
-		c.emit(EventDisconnected, amqpErr)
+		c.emit(EventDisconnected, c.safeError(amqpErr))
 		c.emit(EventReconnecting, nil)
 
 		// Dial with exponential backoff until ctx cancels or we succeed.
@@ -648,13 +681,24 @@ func (c *Client) dial(ctx context.Context) (*amqp.Connection, error) {
 	// logs the REST layer carefully redacts everywhere else.
 	vhost := details.VirtualHost()
 	target := fmt.Sprintf("%s vhost=%s", u.Host, sanitizeVHostForError(vhost, tok))
-	return orchestrateCtxBoundedDial(ctx, target, func(capture func(net.Conn)) (*amqp.Connection, error) {
-		return amqp.DialConfig(u.String(), amqp.Config{
+	dialAMQP := c.dialAMQP
+	if dialAMQP == nil {
+		dialAMQP = amqp.DialConfig
+	}
+	conn, err := orchestrateCtxBoundedDial(ctx, target, func(capture func(net.Conn)) (*amqp.Connection, error) {
+		return dialAMQP(u.String(), amqp.Config{
 			Vhost:      vhost,
 			Properties: amqpClientProperties(),
 			Dial:       newCtxBoundDialerWithCapture(ctx, capture),
 		})
 	})
+	if err != nil {
+		// The access token is the AMQP user name, and a broker may quote
+		// the user in its refusal text: the error that leaves the dial path
+		// is rebuilt from safe parts and never carries it.
+		return nil, c.safeError(err)
+	}
+	return conn, nil
 }
 
 // vhostErrorMaxLen caps how much of the server-supplied virtual host a

@@ -1749,6 +1749,23 @@ func (c *Client) toAPIError(method, path string, status int, body []byte) error 
 	return e
 }
 
+// errInvalidAccessToken is returned, with a fixed text, for an access token
+// that is not a valid header value.
+var errInvalidAccessToken = errors.New("api: the access token contains characters that cannot be sent in an HTTP header")
+
+// ValidAccessToken reports whether token is non-empty and made only of the
+// visible ASCII characters (0x21..0x7E): the form in which it can be sent as
+// an HTTP header value and as AMQP credentials. Spaces, control characters and
+// non-ASCII characters are refused; nothing is trimmed.
+func ValidAccessToken(token string) bool {
+	for i := 0; i < len(token); i++ {
+		if token[i] < 0x21 || token[i] > 0x7e {
+			return false
+		}
+	}
+	return token != ""
+}
+
 // makeRequest builds an absolute request URL from the configured API host and
 // attaches the access token using canonicalized headers.
 func (c *Client) makeRequest(ctx context.Context, method, path string) (*http.Request, error) {
@@ -1771,6 +1788,12 @@ func (c *Client) makeRequest(ctx context.Context, method, path string) (*http.Re
 	req.Header.Set("User-Agent", version.UserAgent())
 	req.Header.Set("X-Oddin-SDK-Version", version.Version())
 	if tok := c.cfg.AccessToken(); tok != nil {
+		// A value net/http would refuse can never be sent, so no attempt can
+		// succeed: fail before sending, with a text that has no token in it.
+		// do() treats a request-construction failure as permanent.
+		if !ValidAccessToken(*tok) {
+			return nil, errInvalidAccessToken
+		}
 		req.Header.Set("X-Access-Token", *tok)
 	}
 	return req, nil

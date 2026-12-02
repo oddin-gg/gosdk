@@ -25,6 +25,21 @@ import (
 // (Method, Path, Status, Code, Message) is public v1.0.0 contract.
 type APIError = api.Error
 
+// BrokerError is surfaced (wrapped) when the message broker refuses or closes
+// a connection or channel: Connect, Subscribe and the connection events carry
+// it. Branch on the AMQP reply code with errors.As:
+//
+//	var be *gosdk.BrokerError
+//	if errors.As(err, &be) && be.Code == 403 { /* access refused */ }
+//
+// The broker's reply as the AMQP library returned it is deliberately not part
+// of the chain: its text can quote the access token, which is the AMQP user
+// name. The library's own fixed-text errors (amqp.ErrCredentials,
+// amqp.ErrVhost, amqp.ErrSASL, amqp.ErrChannelMax and the like) are kept and
+// match with errors.Is. Reason is the broker's text with the token removed
+// (empty if it could not be made safe).
+type BrokerError = sdkerr.BrokerError
+
 // Exported sentinel errors (NEXT.md §10). Match with errors.Is.
 var (
 	// ErrAlreadyClosed is returned when an operation is attempted on a
