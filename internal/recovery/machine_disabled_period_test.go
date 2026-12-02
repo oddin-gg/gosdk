@@ -1114,3 +1114,46 @@ func TestDisabledPeriod_TheFirstAliveAfterAnEnableTellsTheProducerDownOnce(t *te
 	f.recoverTheDisabledPeriod(live, asked, 1)
 	expectDown(t, f, live, false, "the live producer once its gap is recovered")
 }
+
+// The prematch producer's stale samples have the net about to ask for the recoveries of a
+// late session's reset, and the client disables the live producer, which the session receives
+// too, and enables it again just before the sample that triggers it, with no reading in between.
+// The net reads the enable of every producer it would ask for before it decides: the gap of the
+// disabled period is open, so the live producer's own recovery goes first, as for any open gap,
+// and the net asks nothing and does not back off for it. Its reset comes once that recovery
+// completed and the session is still late.
+func TestDisabledPeriod_AnEnableUnreadAtTheNetsTriggerHoldsTheNetBack(t *testing.T) {
+	probe := upNet(t, all)
+	second := probe.stale(1, oldAge, 5*time.Minute, probe.untilAsked(probe.calls()))
+	if second < 0 {
+		t.Fatal("the net did not ask for the recoveries of its reset")
+	}
+	f := upNet(t, all)
+	f.stale(1, oldAge, time.Duration(second-1)*time.Second, func() bool { return false })
+	preAsked, liveAsked := len(f.snapshots(pre)), len(f.snapshots(live))
+	// the second the net triggers at, by hand: the toggle lands after the alives and before the
+	// stale sample
+	f.clock.advance(time.Second)
+	if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+		f.aliveBoth()
+	}
+	f.cat.setDisabled(live, true)
+	f.cat.setDisabled(live, false)
+	at := f.now().Add(-oldAge)
+	f.m.processed(sid(1), f.gen(1), pre, at, at, f.stamp(), 0)
+	if f.m.session(sid(1)).pending != nil {
+		t.Fatal("the net staged its reset with the gap of the live producer's disabled period open")
+	}
+	expectCalls(t, f.feed, pre, preAsked, "at the sample after the unread enable")
+	expectDown(t, f.feed, live, true, "the live producer enabled again")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.m.tick()
+	f.recoverTheDisabledPeriod(live, liveAsked, 1)
+	before := f.calls()
+	if f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before)) < 0 {
+		t.Fatal("the net did not ask for the recoveries of its reset once the disabled period was recovered")
+	}
+	f.accept(f.lastSnapshot(pre))
+	f.accept(f.lastSnapshot(live))
+	expect(t, len(f.out.resets), 1, "resets asked for once the net's recoveries were accepted")
+}
