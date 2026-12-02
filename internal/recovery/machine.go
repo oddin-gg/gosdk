@@ -2973,6 +2973,12 @@ func (m *machine) producerDisabled(t *track) {
 // starts at a change are where they were when the client made it, or earlier: whatever moved
 // them since the last reading was taken before the change.
 //
+// A reading that fails after the start says nothing of a change, and may come after one: each
+// lane remembers its start then as at a disable, before whatever read it moves the lane, and
+// the next reading that does not fail decides. A change since the last good reading keeps the
+// earlier start for the gap of the enable; no change forgets the starts remembered for the
+// failure, unless the producer was disabled at that reading (forgetUnreadStarts).
+//
 // A change to disabled remembers each lane's disabled start (rememberDisabledStarts); a
 // change to enabled remembers them as well (a disable and an enable between two readings)
 // and gives each lane its gap (enabledAgain). The first reading is where the count starts,
@@ -2983,11 +2989,24 @@ func (m *machine) producerDisabled(t *track) {
 // gap from the start it has then.
 func (m *machine) seeEnabling(t *track) {
 	enabled, epoch := m.catalog.enableState(t.id)
-	if epoch == unknownEpoch || (t.epochKnown && epoch == t.epochSeen) {
+	if epoch == unknownEpoch {
+		if m.started && t.epochKnown {
+			// a disable may have come since the last reading, and what read this moves the lanes
+			m.rememberDisabledStarts(t)
+			t.epochUnread = true
+		}
+		return
+	}
+	unread := t.epochUnread
+	t.epochUnread = false
+	if t.epochKnown && epoch == t.epochSeen {
+		if unread {
+			m.forgetUnreadStarts(t)
+		}
 		return
 	}
 	first := !t.epochKnown
-	t.epochKnown, t.epochSeen = true, epoch
+	t.epochKnown, t.epochSeen, t.enabledSeen = true, epoch, enabled
 	if !m.started || first {
 		return
 	}
@@ -3005,6 +3024,21 @@ func (m *machine) rememberDisabledStarts(t *track) {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
 			l.disabledSet, l.disabledFrom = true, l.disabledStart()
+		}
+	}
+}
+
+// forgetUnreadStarts forgets the starts the lanes remembered for readings that failed, the
+// next good one showing no change since the last: the producer was enabled all along. One
+// disabled all along keeps them: no later than where the lanes were at its disable, they are
+// where its enable asks from.
+func (m *machine) forgetUnreadStarts(t *track) {
+	if !t.enabledSeen {
+		return
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			l.disabledSet, l.disabledFrom = false, time.Time{}
 		}
 	}
 }
@@ -3753,12 +3787,15 @@ type track struct {
 	subscribed      bool
 	subscribedEpoch uint64
 	// epochSeen is the producer's enable epoch as the machine last read it (seeEnabling),
-	// when epochKnown; enabledAt is when, on the monotonic clock, it last read the producer
-	// enabled again after a disable: its silence counts from then at the earliest, since a
-	// disabled producer's alives are dropped.
-	epochSeen  uint64
-	epochKnown bool
-	enabledAt  time.Duration
+	// when epochKnown, and enabledSeen the state that reading found; epochUnread says a
+	// reading has failed since. enabledAt is when, on the monotonic clock, it last read the
+	// producer enabled again after a disable: its silence counts from then at the earliest,
+	// since a disabled producer's alives are dropped.
+	epochSeen   uint64
+	epochKnown  bool
+	enabledSeen bool
+	epochUnread bool
+	enabledAt   time.Duration
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset
 	// recentOffsets are the offsets measured on the alives of the last offsetWindow,
@@ -4060,7 +4097,9 @@ type lane struct {
 	// machine first read the producer disabled (the checkpoint, or the earlier point it was
 	// late from), the earliest when it read a disable again before an enable. The session
 	// drops the producer's messages meanwhile, so it misses them from there: at the enable
-	// the lane gets a gap from it, and until then it holds the resume point back.
+	// the lane gets a gap from it, and until then it holds the resume point back. A reading
+	// of the producer's state that failed sets it too, as a disable may have come before it,
+	// until a reading shows whether one did (seeEnabling).
 	disabledSet  bool
 	disabledFrom time.Time
 	// hasLoss says a loss opened the lane's gap, and lossFrom is where the earliest began: a

@@ -2995,23 +2995,20 @@ func TestActor_MarkerOfAnotherClientsRequestEndsTheTimeOfTheReplayedMessageBefor
 	expect(t, l.lateSet && l.genuine, true, "0.1 s of replay excuses no 20.5 s wait")
 }
 
-// The catalog reads a producer's enable epoch as the producer manager has it, and an epoch it
-// cannot read as unknownEpoch, which no alive carries: read as 0, the first epoch, a subscribed
-// alive of a producer never disabled would match it and could bring the producer up.
-func TestActorCatalog_EnableEpochThatCannotBeReadIsUnknown(t *testing.T) {
+// The catalog reads a producer's state and enable epoch in one reading as the producer manager
+// has them, and a reading that fails as unknownEpoch: read as 0, the first epoch, it would be a
+// change for the machine to act on, or none, where it can tell nothing.
+func TestActorCatalog_EnableStateThatCannotBeReadIsUnknown(t *testing.T) {
 	r := newActorRig(t)
-	_, want, err := r.pm.ProducerEnableEpoch(t.Context(), liveID)
+	wantEnabled, want, err := r.pm.ProducerEnableEpoch(t.Context(), liveID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := r.a.catalog.enableEpoch(liveID); got != want {
-		t.Fatalf("the enable epoch of a producer the manager has = %d, want %d", got, want)
+	if enabled, got := r.a.catalog.enableState(liveID); enabled != wantEnabled || got != want {
+		t.Fatalf("the state of a producer the manager has = %v, %d, want %v, %d", enabled, got, wantEnabled, want)
 	}
 	const missing = 999
-	if _, _, err := r.pm.ProducerEnableEpoch(t.Context(), missing); err == nil {
-		t.Fatalf("the producer manager has producer %d", missing)
-	}
-	if got := r.a.catalog.enableEpoch(missing); got != unknownEpoch {
+	if _, got := r.a.catalog.enableState(missing); got != unknownEpoch {
 		t.Fatalf("the enable epoch of a producer the manager cannot read = %d, want unknownEpoch", got)
 	}
 }

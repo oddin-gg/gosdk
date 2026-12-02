@@ -525,16 +525,51 @@ func TestDisabledPeriod_ProducerNoSessionReceivesIsNotPutDownAtTheEnable(t *test
 	expectCalls(t, f, live, 0, "recoveries of the live producer")
 }
 
-// A reading of the producer's state that fails says nothing of it: no change, and nothing is
-// asked for once it can be read again.
-func TestDisabledPeriod_AnUnreadableStateIsNoChange(t *testing.T) {
-	f, _ := disabledPeriodFeed(t)
+// A reading of the producer's state that fails may come after a disable: while it fails, the
+// resume point stays no later than where the session was at it. The next good reading that
+// shows no change since the last asks for nothing, and the point moves on.
+func TestDisabledPeriod_AnUnreadableStateIsNoChangeOnceReadAgain(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
 	f.cat.unreadable = map[int]bool{live: true}
+	f.clock.advance(time.Second)
+	f.live(1, live, 0)
 	f.advance(time.Second)
+	if point, ok := f.resume(live); !ok || point.After(cp) {
+		t.Fatalf("the resume point while the state cannot be read is %s, after the checkpoint at the failed reading %s",
+			fmtTime(point), fmtTime(cp))
+	}
 	delete(f.cat.unreadable, live)
 	f.advance(time.Second)
 	expectCalls(t, f, live, 1, "after a reading that failed")
 	expectDown(t, f, live, false, "the live producer")
+	f.runWithAlives(time.Minute)
+	if point, ok := f.resume(live); !ok || !point.After(cp) {
+		t.Fatalf("the resume point a minute after the state was read again is %s, not past %s", fmtTime(point), fmtTime(cp))
+	}
+}
+
+// A reading that fails at the first message after a disable and an enable no reading saw: the
+// message moves the checkpoint past what the session dropped, so the lane remembers where it
+// was before, and the next good reading asks for the disabled period from there.
+func TestDisabledPeriod_AFailedReadingAtTheFirstMessageAfterAnUnseenToggleKeepsTheDisabledStart(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.clock.advance(time.Second)
+	missing := f.now() // sent while disabled, dropped by the session
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.cat.unreadable = map[int]bool{live: true}
+	f.live(1, live, 0)
+	if moved, _ := f.checkpoint(1, live); !moved.After(missing) {
+		t.Fatal("the message did not move the checkpoint past the dropped one")
+	}
+	delete(f.cat.unreadable, live)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "once the state was read again")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the recovery completed")
 }
 
 // A start the client sets after a disable and an enable that no reading has seen yet: the
@@ -556,4 +591,23 @@ func TestDisabledPeriod_AStartTheClientSetsBeforeTheDisableAndTheEnableAreReadKe
 	if after := f.lastSnapshot(live).after; !after.Before(missing) {
 		t.Fatalf("the recovery starts at %s, after the message dropped at %s", fmtTime(after), fmtTime(missing))
 	}
+}
+
+// A reading that fails while the producer is disabled, and a good one after it that shows no
+// change: the producer was disabled all along, and the start remembered at the disable stays,
+// though a message the session took before the disable has moved the checkpoint past it since.
+func TestDisabledPeriod_AFailedReadingWhileDisabledKeepsTheStartOfTheDisable(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.clock.advance(time.Second)
+	takenBefore := f.now()
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.unreadable = map[int]bool{live: true}
+	f.processed(1, live, takenBefore, 0)
+	delete(f.cat.unreadable, live)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "once enabled")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts: the start at the disable")
 }
