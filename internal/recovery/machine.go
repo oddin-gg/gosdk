@@ -1719,11 +1719,12 @@ func (m *machine) earlierThanCheckpoints(t *track, a *active) map[uuid.UUID]stri
 		if lateGap || (l.lateSet && !l.lateFrom.After(a.netAfter)) {
 			why = whyFirstFoundLate
 		}
-		// a rewind is named when it lies no later than where the recovery actually starts
-		// (after), not netAfter: one inside windowEdgeMargin of a start clamped for an older
-		// gap, the session's late start say, accounts for the start as much, and the check
-		// at the last acceptance looks at it as at any rewind
-		if t.rewind != nil && !t.rewind.from.After(a.after) {
+		// a client's rewind earlier than the checkpoint is named wherever it lies against
+		// the recovery's start: the recovery replays it before the checkpoint, from its start
+		// or from a start clamped for an older gap (the session's late start, say) to the
+		// window's start plus windowEdgeMargin, before or after the rewind, and the check at
+		// the last acceptance looks at it as at any rewind
+		if t.rewind != nil && t.rewind.from.Before(l.checkpoint) {
 			why = "a client's rewind"
 		}
 		if earlier == nil {
@@ -2039,9 +2040,9 @@ func (m *machine) lastAcceptance(s *session, p *pendingReset, mono time.Duration
 // it that the old queue would still deliver for certain (the replay goes behind a backlog
 // at the limit), and the follow-up starts at the late start, clamped to the window then;
 // without the reset, the session lags, and the late start is asked for only once the lane
-// is on time again, from a window that has moved on. A client's rewind no later than where
-// the recovery actually started (a.after) is named rather than the late start
-// (earlierThanCheckpoints), and looked at.
+// is on time again, from a window that has moved on. A client's rewind earlier than the
+// session's checkpoint is named rather than the late start (earlierThanCheckpoints),
+// before or after where the recovery started, and looked at.
 func (m *machine) askedFromTheWindowEdge(s *session, p *pendingReset, enabled func(int) bool) (int, string, bool) {
 	for _, l := range s.lanes {
 		a := p.asked[l.producer]

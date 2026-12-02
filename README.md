@@ -571,7 +571,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   the start of one of them lies within those eleven minutes of the window's start,
   since what it replays before the checkpoint would be lost with the queue. That
   holds only for a recovery that started before the subscription's checkpoint when it
-  was asked for, for the timestamp or another gap of the producer:
+  was asked for, for the timestamp or another gap of the producer (a timestamp
+  before the checkpoint counts wherever it lies against the recovery's start):
   one from the checkpoint covers what came after it, and what the subscription
   consumed while the API answered costs duplicates at most; one that started where
   the subscription was first found late is reset all the same, since what the queue's

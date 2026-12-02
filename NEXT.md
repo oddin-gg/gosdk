@@ -1112,9 +1112,10 @@ The net judges a recovery's start without the margin (`active.netAfter`, read by
 `earlierThanCheckpoints` and `askedFromTheWindowEdge`), so the margin makes none of its
 checks less cautious; and both window checks (`producerOutsideWindow`,
 `askedFromTheWindowEdge`) reserve the margin past their own (`resetReserve`), as the
-recovery after a reset starts there. A client's rewind no later than the start as it went out
-(`active.after`) is named over the session's own late start, so the late start's
-exemption at the last acceptance never covers a rewind the recovery replays. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+recovery after a reset starts there. A client's rewind earlier than the session's
+checkpoint at the request is named over the session's own late start, before or after
+the start as it went out (`active.after`), so the late start's exemption at the last
+acceptance never covers a rewind the recovery replays. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
 recovery of the producer is asked for, an alive that places the producer's clock at the
@@ -1311,7 +1312,7 @@ is achieved structurally instead:
   start (`a.netAfter`) lies within the reserve (`resetReserve`) of the window's edge at the last acceptance
   cancels the reset, but only one that started before the session's checkpoint when it
   was asked for (`a.earlier`, recorded per awaiting session by `earlierThanCheckpoints`:
-  a client's rewind, or an earlier gap of the producer). One from the checkpoint covers
+  a client's rewind earlier than the checkpoint, or an earlier gap of the producer). One from the checkpoint covers
   what came after it; one from where the session was first found late is reset all the
   same, as the window check at the start leaves the late start out. The recoveries that
   then finish clear the client's timestamp once they complete; a recovery that fails or is given up keeps it.
