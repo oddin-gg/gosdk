@@ -483,9 +483,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   the start of one of them lies within ten minutes of the window's start (at most
   half the window), since what it replays before the checkpoint would be lost with
   the queue. That holds only for a recovery that started before the subscription's
-  checkpoint when it was asked for (the timestamp, or where the subscription was
-  first found late): one from the checkpoint covers what came after it, and what
-  the subscription consumed while the API answered costs duplicates at most. The
+  checkpoint when it was asked for, for the timestamp or another gap of the producer:
+  one from the checkpoint covers what came after it, and what the subscription
+  consumed while the API answered costs duplicates at most; one that started where
+  the subscription was first found late is reset all the same, since what the queue's
+  limit may have dropped from there is lost or delivered whether the queue is reset or
+  not, and the recovery after the reset starts there, clamped to the window. The
   recoveries then finish on the queue as it is, and once they complete the
   timestamp is cleared; a recovery that fails or is given up keeps it, and the next
   try follows the retry path of a failed recovery. The next episode of the
@@ -570,7 +573,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   keeps the producer down, is covered by the net's recovery if that completes, and is the
   subscription's late start again if the reset is not made and nothing covers it, asked for
   once it is on time. The net resets a subscription only if a recovery after the reset can
-  repeat what its lost queue starts at. Another client's snapshot_complete, which this
+  repeat what the reset itself drops, from where the subscription had got to; a late start
+  before that does not stop it. Another client's snapshot_complete, which this
   feed drops, still ends the time of the replayed message before it. Lateness is judged by the message's own
   timestamp against the producer's clock, which the feed is trusted to set, as
   everywhere else here: a message stamped long before it is published looks late and
