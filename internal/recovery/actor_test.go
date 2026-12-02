@@ -1498,6 +1498,67 @@ func TestActor_ChannelLossLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapW
 	}
 }
 
+// Session 1 takes its last message, a recovery of session 2's lost queue completes and moves
+// session 1's checkpoint past that take, and the actor then handles nothing for longer than
+// the maximum inactivity: the last alive it handled is stale, and a fresh one waits in its
+// queue as the close comes. Handled, the fresh alive makes session 1's lane quiet, and the
+// close keeps the checkpoint the lane had at its last take as where it was late from; left
+// unhandled, it takes the point back there all the same.
+func TestActor_FreshAliveQueuedAtTheCloseKeepsWhereALaneTurnedQuietWasLateFrom(t *testing.T) {
+	run := func(finishWait time.Duration, closes bool) (point, want time.Time) {
+		r := newActorRig(t)
+		blockRecoveryPosts(r)
+		r.startWith(types.AllMessageInterest, 1, 2)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		first := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.clock.advance(5 * time.Second)
+		taken := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.drainAll()
+		want = taken.Wall()
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		r.a.handle(factChannelLost{session: sid(2), gen: 1})
+		r.a.handle(factChannelReopened{session: sid(2), gen: 2})
+		r.a.drain()
+		second := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		if cp := r.a.machine.session(sid(1)).lane(liveID).checkpoint; !cp.After(want) {
+			t.Fatalf("the completion left session 1's checkpoint at %v, want past its last take %v", cp, want)
+		}
+		// nothing handled for 25 s; a fresh alive is queued as the close comes
+		r.clock.advance(25 * time.Second)
+		r.postAlive(liveID, true)
+		if closes {
+			r.a.postEssential(factClosed{session: sid(1)})
+		}
+		r.a.finishWait = finishWait
+		r.closeBeforeRunning()
+		return r.timestampForRecovery(liveID), want
+	}
+	t.Run("handled", func(t *testing.T) {
+		if point, want := run(2*time.Second, false); point.After(want) {
+			t.Fatalf("the point = %v, want no later than the lane's last take %v", point, want)
+		}
+	})
+	t.Run("handled, the session's closure queued after it", func(t *testing.T) {
+		if point, want := run(2*time.Second, true); point.After(want) {
+			t.Fatalf("the point = %v, want no later than the lane's last take %v", point, want)
+		}
+	})
+	t.Run("left unhandled", func(t *testing.T) {
+		if point, want := run(0, false); point.After(want) {
+			t.Fatalf("the point = %v, want no later than the lane's last take %v", point, want)
+		}
+	})
+}
+
 // The close's own deadline bounds what the actor spends on the facts it holds: with it
 // past, nothing is handled and the points are taken back.
 func TestActor_CloseDeadlineBoundsWhatTheActorHandlesAsItCloses(t *testing.T) {

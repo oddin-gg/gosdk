@@ -861,10 +861,17 @@ func (a *recoveryActor) publishResumePoints(f fact) {
 // resume points they move published (a session's close among them moves none
 // forward; one of them can open a gap that takes a point back, and the client
 // reads the point at shutdown to resume from), within finishWait and the
-// close's deadline. What is left takes the points back to where it could have
-// taken them at the furthest: a start the client set, an alive's mark, and where a
-// queue's loss would open its lanes' gaps. The requests nobody has answered yet are refused,
-// the machine is closed, and nothing posted after is taken.
+// close's deadline. The lanes that have turned quiet are looked at as the close begins and
+// again after each fact handled (machine.quietLanesAtClose). What is left takes the points
+// back to where it could have taken them at the furthest: a start the client set, an
+// alive's mark and where a lane it makes quiet was late from, and where a queue's loss would
+// open its lanes' gaps. The requests nobody has answered yet are refused, the machine is
+// closed, and nothing posted after is taken.
+//
+// Every way out of the close passes the looks: with all the facts handled, the last look
+// follows the last fact; with facts left, the ones handled were each followed by one, and an
+// alive left takes the point back as handling it and the look after it would have; with the
+// deadline past before the first, the look at the start is the one.
 func (a *recoveryActor) finish() {
 	a.essentialMu.Lock()
 	a.closed = true
@@ -895,6 +902,7 @@ func (a *recoveryActor) finish() {
 			case *factAlives:
 				for _, alive := range f.slot.inOrder() {
 					earliest(f.producer, aliveMark(alive.generatedAt, alive.received))
+					a.machine.quietStartsWithAlive(f.producer, alive.received.mono, earliest)
 				}
 			case factChannelLost:
 				a.lossStartsOf(f.session, earliest)
@@ -926,8 +934,9 @@ func (a *recoveryActor) lossStartsOf(session uuid.UUID, earliest func(int, time.
 	}
 }
 
-// finishEssential handles the queued essential facts until the deadline; it
-// returns the ones it did not get to.
+// finishEssential handles the queued essential facts until the deadline, each followed by a
+// look at the lanes that have turned quiet, whose points are published before the next fact
+// can close their session; it returns the ones it did not get to.
 func (a *recoveryActor) finishEssential(pending []fact) []fact {
 	deadline := time.Now().Add(a.finishWait)
 	if by := a.closeBy.Load(); by != nil && by.Before(deadline) {
@@ -939,6 +948,10 @@ func (a *recoveryActor) finishEssential(pending []fact) []fact {
 		}
 		a.handle(f)
 		pending[i] = nil
+		a.guard(func() {
+			a.machine.quietLanesAtClose()
+			a.machine.publishResumePoints()
+		})
 	}
 	return nil
 }

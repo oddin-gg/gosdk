@@ -422,7 +422,9 @@ func (m *machine) close() {
 // the shutdown is about to settle.
 //
 // A lane that has turned quiet since the last look at the clock keeps where it was late
-// from, as the next look would have kept it (quietAtClose).
+// from, as the next look would have kept it (quietAtClose); the actor looks again after
+// each essential fact it handles at the close (quietLanesAtClose), since an alive queued
+// can make a lane quiet that the stale alives handled before it did not.
 func (m *machine) beginClosing() {
 	m.closing = true
 	mono := m.mono()
@@ -448,6 +450,34 @@ func (m *machine) quietAtClose(s *session, mono time.Duration) {
 		}
 		genuine := mono-l.lastAt-s.replayed.until(l.lastAt, mono) > m.settings.maxInactivity
 		m.lateFound(t, l, l.checkpointAt(l.lastAt), mono, genuine)
+	}
+}
+
+// quietLanesAtClose is quietAtClose for every session, after an essential fact the close
+// handled: a fresh alive among them makes a lane quiet that the stale ones did not, and a
+// session's closure after it would take the lane, and where it was late from, away.
+func (m *machine) quietLanesAtClose() {
+	mono := m.mono()
+	for _, s := range m.sessions {
+		m.quietAtClose(s, mono)
+	}
+}
+
+// quietStartsWithAlive tells earliest where each lane of the producer would be late from were
+// an alive the producer sent, received at received on the monotonic clock, handled now: a lane
+// it makes quiet (quietAtClose) is late from the checkpoint it had at its last take. It is
+// for an alive left unhandled at the close.
+func (m *machine) quietStartsWithAlive(producerID int, received time.Duration, earliest func(int, time.Time)) {
+	t := m.byID[producerID]
+	mono := m.mono()
+	limit := m.settings.maxInactivity
+	if t == nil || !m.catalog.enabled(t.id) || mono-received > limit {
+		return
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(producerID); l != nil && m.bound(s) && l.taken && mono-l.lastAt > limit {
+			earliest(producerID, l.checkpointAt(l.lastAt))
+		}
 	}
 }
 
