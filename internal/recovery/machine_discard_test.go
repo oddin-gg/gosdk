@@ -314,7 +314,8 @@ func TestDiscard_ChannelLossAfterTheDropDoesNotEraseTheOlderGap(t *testing.T) {
 }
 
 // A session that took a recovery's snapshot while the producer was enabled and drops only a
-// duplicate of the marker, once disabled, has the recovery: nothing is discarded.
+// duplicate of the marker, once disabled, has the recovery: nothing is discarded, and the
+// enable asks for the disabled period alone.
 func TestDiscard_DuplicateMarkerAfterTheFirstDoesNotInvalidateTheSnapshot(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
@@ -330,9 +331,13 @@ func TestDiscard_DuplicateMarkerAfterTheFirstDoesNotInvalidateTheSnapshot(t *tes
 	f.snapshotComplete(1, live, r.requestID)
 	f.cat.disabled[live] = true
 	f.m.recoveryDiscarded(sid(1), live, r.requestID) // the duplicate
-	delete(f.cat.disabled, live)
 	f.snapshotComplete(2, live, r.requestID)
 	expect(t, f.laneGap(1, live), false, "session 1's gap, closed by the snapshot it received")
+	expect(t, f.inFlight(live), 0, "the recovery in flight")
+	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1, 2)
 	expectDown(t, f, live, false, "the live producer")
 }
 
@@ -603,7 +608,7 @@ func TestDiscard_ProducerUpDuringANetPreflightIsDownOnceItsSnapshotWasDropped(t 
 	f.snapshotComplete(1, live, r.requestID)
 	f.advance(time.Second)
 	expectDown(t, f.feed, live, true, "the live producer after its snapshot was dropped")
-	expect(t, f.lastStatus(live).cause, causeRecoveryDiscarded, "the cause")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "the cause: the disabled period, which the drop's gap joined")
 	f.runWithAlives(2 * time.Minute)
 	expectDown(t, f.feed, live, true, "the live producer while the second recovery is in flight")
 	if f.lastSnapshot(live).requestID == r.requestID {

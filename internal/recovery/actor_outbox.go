@@ -71,6 +71,14 @@ func (c *actorCatalog) enableEpoch(id int) uint64 {
 	return epoch
 }
 
+func (c *actorCatalog) enableState(id int) (bool, uint64) {
+	enabled, epoch, err := c.a.pm.ProducerEnableEpoch(c.a.ctx, id)
+	if err != nil {
+		return false, unknownEpoch
+	}
+	return enabled, epoch
+}
+
 func (c *actorCatalog) recoveryFrom(id int) time.Time {
 	if at, ok := c.seeds[id]; ok {
 		return at

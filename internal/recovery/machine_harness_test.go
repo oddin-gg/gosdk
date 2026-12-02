@@ -61,6 +61,8 @@ type fakeCatalog struct {
 	// when a read finds it, as a test that writes the map has the machine read it.
 	epochs map[int]uint64
 	seen   map[int]bool
+	// unreadable are the producers whose state and epoch cannot be read in one reading.
+	unreadable map[int]bool
 }
 
 // observe counts a change of the producer's state that a read finds.
@@ -75,6 +77,16 @@ func (c *fakeCatalog) observe(id int) {
 func (c *fakeCatalog) enableEpoch(id int) uint64 {
 	c.observe(id)
 	return c.epochs[id]
+}
+
+// enableState reads the state and the epoch at once; it leaves a toggle armed by
+// flipAfterNextRead to the next read of enabled.
+func (c *fakeCatalog) enableState(id int) (bool, uint64) {
+	c.observe(id)
+	if c.unreadable[id] {
+		return false, unknownEpoch
+	}
+	return !c.disabled[id], c.epochs[id]
 }
 
 // flipAfterNextRead arms the toggle of the producer's enabled state after the next read

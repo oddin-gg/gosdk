@@ -1,0 +1,538 @@
+package recovery
+
+import (
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/oddin-gg/gosdk/types"
+)
+
+// What a producer sent while the client had it disabled is recovered once the client enables
+// it again. At the disable, every session of the producer remembers where it had got to, its
+// disabled start: its start (the checkpoint, or the earlier point it was late from), and an
+// open gap keeps its own earlier start. At the enable, every session gets a gap from it, the
+// producer is down for being enabled again, and a recovery is asked for from the earliest
+// through the ordinary request path; the producer is up when that recovery completes. The
+// same rule holds whatever the length of the disable, and for a disable and an enable within
+// one tick, which the enable epoch shows.
+
+// withAlivesOf moves the clock second by second, ticking each time, with an alive of the
+// given producers every ten seconds of the clock, on the alive channel and in every session's
+// queue: the alives of a disabled producer are dropped by the sessions and never reach the
+// machine, so a test leaves it out.
+func (f *feed) withAlivesOf(total time.Duration, producers ...int) {
+	for range int(total / time.Second) {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			for _, p := range producers {
+				f.alive(p)
+				for _, s := range f.opened {
+					f.sessionAlive(s, p)
+				}
+			}
+		}
+		f.m.tick()
+	}
+}
+
+// disabledPeriodFeed is one session receiving both producers, up, the live producer's last
+// alive ten seconds back and the session's checkpoint of it past that alive: the point the
+// session had got to when the client disables it.
+func disabledPeriodFeed(t *testing.T) (*feed, time.Time) {
+	t.Helper()
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.clock.advance(2 * time.Second)
+	f.live(1, live, 0)
+	cp, _ := f.checkpoint(1, live)
+	if !cp.After(f.m.byID[live].safePoint) {
+		t.Fatal("the checkpoint is not past the last subscribed alive")
+	}
+	return f, cp
+}
+
+// recoverTheDisabledPeriod completes, seen by these sessions, the one recovery of the producer
+// asked for since it had asked recoveries, the one of its disabled period, after an alive if
+// none has gone out yet.
+func (f *feed) recoverTheDisabledPeriod(p, asked int, sessions ...int) {
+	f.t.Helper()
+	if len(f.snapshots(p)) == asked {
+		f.alive(p)
+	}
+	expectCalls(f.t, f, p, asked+1, "the recovery of the disabled period")
+	f.complete(f.lastSnapshot(p), sessions...)
+}
+
+// causesSince are the causes of the producer's status changes from the n-th on.
+func (f *feed) causesSince(p, n int) []statusCause {
+	return causes(f.statusesOf(p)[n:])
+}
+
+func TestDisabledPeriod_ShortDisableIsRecoveredFromTheCheckpointAtTheDisable(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	// the producer's messages are dropped by the session meanwhile: nothing reaches the machine
+	f.advance(5 * time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "once enabled after a short disable")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts")
+	expectDown(t, f, live, true, "the live producer enabled again with its recovery in flight")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.live(1, live, 0)
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the recovery of the disabled period completed")
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 2, "a minute later")
+	expectDown(t, f, live, false, "the live producer a minute later")
+}
+
+// A disable longer than the maximum inactivity is recovered the same way: from the checkpoint at
+// the disable, not from the last alive before it, and the producer is down for being enabled
+// again, not for "no alive for too long". The request waits for an alive since the enable.
+func TestDisabledPeriod_LongDisableIsRecoveredFromTheCheckpointAtTheDisableNotFromTheLastAlive(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(2*time.Minute, pre)
+	f.cat.setDisabled(live, false)
+	told := len(f.statusesOf(live))
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer enabled again after a long disable")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	expectCalls(t, f, live, 1, "before an alive since the enable")
+	f.alive(live)
+	expectCalls(t, f, live, 2, "at the first alive since the enable")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts")
+	if slices.Contains(f.causesSince(live, told), causeAliveIntervalViolation) {
+		t.Fatalf("down for no alive after the enable: %v", f.causesSince(live, told))
+	}
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the recovery completed")
+}
+
+// A disable longer than the producer's stateful recovery window ends as any gap that old: the
+// recovery is clamped to the window's start.
+func TestDisabledPeriod_DisableLongerThanTheWindowIsClampedToTheWindow(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, live, 0)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(90*time.Minute, pre)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.alive(live)
+	expectCalls(t, f, live, 2, "once enabled after a disable longer than the window")
+	expectTime(t, f.lastSnapshot(live).after, f.now().Add(-60*time.Minute), "where the recovery starts: the window's start")
+	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(f.lastSnapshot(live).requestID)+" of producer 2: the gap began at "+
+		f.m.sessions[0].lane(live).gap.from.UTC().Format(time.RFC3339Nano)+", before the producer's stateful recovery window of 60 minutes;"+
+		" asking from "+f.now().Add(-60*time.Minute).UTC().Format(time.RFC3339Nano)+", so "+
+		f.now().Add(-60*time.Minute).Sub(f.m.sessions[0].lane(live).gap.from).String()+" of what the producer sent cannot be recovered")
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the recovery completed")
+}
+
+// A disable and an enable within one tick are seen by the enable epoch: one gap and one
+// recovery, from the checkpoint before the first message handled after the enable, whatever the
+// number of toggles.
+func TestDisabledPeriod_DisableAndEnableWithinOneTickAskOnceFromTheCheckpointAtTheDisable(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.clock.advance(300 * time.Millisecond)
+	for range 3 {
+		f.cat.setDisabled(live, true)
+		f.cat.setDisabled(live, false)
+	}
+	f.clock.advance(300 * time.Millisecond)
+	// a message the session took after the enable, handled before the next tick
+	f.live(1, live, 0)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "after a disable and an enable within one tick")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.advance(time.Second)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "two ticks later")
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the recovery completed")
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 2, "a minute later")
+}
+
+// With no message at all between the disable and the enable, the machine cannot tell that
+// nothing was dropped: one recovery all the same.
+func TestDisabledPeriod_DisableAndEnableWithNoMessageBetweenAskOnce(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "after a disable and an enable with nothing between")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts")
+	f.complete(f.lastSnapshot(live), 1)
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 2, "a minute later")
+	expectDown(t, f, live, false, "the live producer")
+}
+
+// inFlightAcrossADisable is the live producer with a recovery of a lost channel in flight and
+// accepted, and a live message the session took after it was asked for: the checkpoint the
+// session has when the client disables the producer.
+func inFlightAcrossADisable(t *testing.T) (*feed, snapshotRequest, time.Time) {
+	t.Helper()
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.lost(1)
+	f.reopened(1)
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.accept(r)
+	f.clock.advance(time.Second)
+	f.live(1, live, 0)
+	cp, _ := f.checkpoint(1, live)
+	if !cp.After(r.after) {
+		t.Fatal("the checkpoint is not past the start of the recovery in flight")
+	}
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	return f, r, cp
+}
+
+// A recovery in flight across a disable whose messages reached the session is as of its
+// request: what the producer sent while it was disabled lies after it. It completes, and the
+// producer stays down: the gap of the disabled period, which joined the lane's gap the
+// recovery was asked for and so keeps its earlier start, asks for one more recovery, and the
+// producer is up when that completes.
+func TestDisabledPeriod_EnableWithARecoveryInFlightThatWasNotDroppedAsksOnceMoreAfterIt(t *testing.T) {
+	f, r, _ := inFlightAcrossADisable(t)
+	f.advance(3 * time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "once enabled, the recovery in flight")
+	expectDown(t, f, live, true, "the live producer enabled again")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.snapshotComplete(1, live, r.requestID)
+	expect(t, f.inFlight(live) != r.requestID, true, "the first recovery completed")
+	expectDown(t, f, live, true, "the live producer once the recovery asked before the disable completed")
+	expectCalls(t, f, live, 3, "once the recovery asked before the disable completed")
+	expectTime(t, f.lastSnapshot(live).after, r.after, "where the recovery of the disabled period starts: the joined gap's")
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the recovery of the disabled period completed")
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 3, "a minute later")
+}
+
+// A recovery in flight whose messages the session dropped while the producer was disabled
+// left a gap from where it started, by the drop report; at the enable the gap of the disabled
+// period joins it, and one recovery from the earlier start covers both.
+func TestDisabledPeriod_EnableWithARecoveryInFlightThatWasDroppedAsksOnceFromItsStart(t *testing.T) {
+	f, r, _ := inFlightAcrossADisable(t)
+	// the session drops the recovery's messages and its snapshot_complete, and reports it
+	f.m.recoveryDiscarded(sid(1), live, r.requestID)
+	f.snapshotComplete(1, live, r.requestID)
+	f.advance(3 * time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 3, "once enabled")
+	expectTime(t, f.lastSnapshot(live).after, r.after, "where the recovery starts: the dropped one's start")
+	expectDown(t, f, live, true, "the live producer enabled again")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the recovery completed")
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 3, "a minute later")
+}
+
+// Each session gets a gap from its own disabled start, and the request goes from the earliest.
+func TestDisabledPeriod_EachSessionGetsItsOwnStartAndTheRequestGoesFromTheEarliest(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	f.clock.advance(500 * time.Millisecond)
+	f.live(2, live, 0)
+	cp2, _ := f.checkpoint(2, live)
+	f.clock.advance(500 * time.Millisecond)
+	f.live(1, live, 0)
+	cp1, _ := f.checkpoint(1, live)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.advance(3 * time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	for n, want := range map[int]time.Time{1: cp1, 2: cp2} {
+		g := f.m.session(sid(n)).lane(live).gap
+		if g == nil {
+			t.Fatalf("session %d has no gap of the disabled period", n)
+		}
+		expectTime(t, g.from, want, "the start of the gap of session "+strconv.Itoa(n))
+	}
+	expectCalls(t, f, live, 2, "once enabled")
+	expectTime(t, f.lastSnapshot(live).after, cp2, "where the recovery starts: the earliest")
+	f.complete(f.lastSnapshot(live), 1, 2)
+	expectDown(t, f, live, false, "the live producer once both sessions completed the recovery")
+}
+
+// Closing the feed while the producer is disabled: the resume point is no later than the start
+// remembered at the disable, also once a message the session took before the disabling and
+// handled after it has moved the checkpoint past it.
+func TestDisabledPeriod_FeedClosedWhileDisabledResumesNoLaterThanTheDisabledStart(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.clock.advance(time.Second)
+	takenBefore := f.now()
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.processed(1, live, takenBefore, 0)
+	f.advance(3 * time.Second)
+	// the actor publishes the points after every fact, the close's among them
+	f.m.publishResumePoints()
+	f.m.beginClosing()
+	f.m.publishResumePoints()
+	f.close(1)
+	point, ok := f.resume(live)
+	if !ok {
+		t.Fatal("no resume point of the live producer")
+	}
+	if point.After(cp) {
+		t.Fatalf("the resume point %s is after the start remembered at the disable %s", fmtTime(point), fmtTime(cp))
+	}
+}
+
+// A gap already open at the disable keeps its earlier start: the gap of the disabled period
+// joins it, and the recovery asked for once the producer is enabled starts there.
+func TestDisabledPeriod_AnEarlierGapOpenAtTheDisableKeepsItsStart(t *testing.T) {
+	f, cp0 := disabledPeriodFeed(t)
+	f.lost(1)
+	// what the lost queue still had handed over is handled after the loss: the checkpoint moves
+	// past the gap's start
+	f.clock.advance(time.Second)
+	f.processed(1, live, f.now(), 0)
+	if cp, _ := f.checkpoint(1, live); !cp.After(cp0) {
+		t.Fatal("the checkpoint did not move past the gap's start")
+	}
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+	f.reopened(1)
+	f.alive(live)
+	expectCalls(t, f, live, 2, "once the channel is back")
+	expectTime(t, f.lastSnapshot(live).after, cp0, "where the recovery starts: the earlier gap's start")
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the recovery completed")
+}
+
+// A session that is late at the disable keeps where it was late from, earlier than its
+// checkpoint: the gap of the disabled period starts there.
+func TestDisabledPeriod_ALateStartAtTheDisableIsKept(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.clock.advance(28 * time.Second)
+	f.alive(live)
+	// generated after the checkpoint, and taken 25 s later: late
+	f.live(1, live, 25*time.Second)
+	l := f.m.session(sid(1)).lane(live)
+	if !l.lateSet || !l.lateFrom.Equal(cp) || !l.checkpoint.After(cp) {
+		t.Fatalf("the lane is not late from the checkpoint before the late message (late %v from %s, checkpoint %s)",
+			l.lateSet, fmtTime(l.lateFrom), fmtTime(l.checkpoint))
+	}
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "once enabled, the session still late")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts: where the session was late from")
+}
+
+// Two disables before an enable keep the first one's start, and a second enable asks for
+// nothing more.
+func TestDisabledPeriod_DisableTwiceKeepsTheFirstStartAndEnableTwiceAsksNothingMore(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.clock.advance(time.Second)
+	takenBefore := f.now()
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	// handled after the disable, and a second disable after an enable no tick saw
+	f.processed(1, live, takenBefore, 0)
+	f.cat.setDisabled(live, false)
+	f.cat.setDisabled(live, true)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "once enabled")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts: the first disable's start")
+	f.complete(f.lastSnapshot(live), 1)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 2, "after a second enable")
+	expectDown(t, f, live, false, "the live producer")
+}
+
+// A subscribed alive the session took after the enable, handled before the next tick, moves the
+// checkpoint as a message does: the disable it reads first starts no later than where the
+// session was.
+func TestDisabledPeriod_DisableAndEnableWithinOneTickBeforeASessionAliveAskFromTheCheckpointAtTheDisable(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(300 * time.Millisecond)
+	f.sessionAlive(1, live)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 2, "after a disable and an enable within one tick")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts")
+}
+
+// A disable and an enable no reading saw, then the completion of a recovery asked before them:
+// the completion reads them first, so the producer is not told up, and the gap of the disabled
+// period, which joined the lane's gap, asks for one more recovery at once.
+func TestDisabledPeriod_DisableAndEnableUnseenBeforeACompletionKeepTheProducerDown(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.lost(1)
+	f.reopened(1)
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.accept(r)
+	f.clock.advance(time.Second)
+	f.live(1, live, 0)
+	told := len(f.statusesOf(live))
+	f.cat.setDisabled(live, true)
+	f.cat.setDisabled(live, false)
+	f.snapshotComplete(1, live, r.requestID)
+	for _, c := range f.statusesOf(live)[told:] {
+		if !c.down {
+			t.Fatalf("told up (%s) by a completion of a recovery asked before the disable", c.cause)
+		}
+	}
+	expectCalls(t, f, live, 3, "once the recovery asked before the disable completed")
+	expectTime(t, f.lastSnapshot(live).after, r.after, "where the next recovery starts: the joined gap's")
+	f.complete(f.lastSnapshot(live), 1)
+	expectDown(t, f, live, false, "the live producer once the disabled period is recovered")
+}
+
+// A disable and an enable no reading saw, then a request for another gap: the request reads them
+// first, and one recovery covers both.
+func TestDisabledPeriod_DisableAndEnableUnseenBeforeARequestAreCoveredByIt(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.lost(1)
+	f.cat.setDisabled(live, true)
+	f.cat.setDisabled(live, false)
+	f.reopened(1)
+	expectCalls(t, f, live, 2, "once the channel is back")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts")
+	f.complete(f.lastSnapshot(live), 1)
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, 2, "a minute later: one recovery covered the lost queue and the disabled period")
+	expectDown(t, f, live, false, "the live producer")
+}
+
+// A session opened while the producer is disabled has no disabled start: it misses what the
+// producer sent from when it opened, and gets a gap from there at the enable.
+func TestDisabledPeriod_SessionOpenedWhileDisabledGetsAGapFromWhereItOpened(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.clock.advance(5 * time.Second)
+	f.open(2, all)
+	opened, _ := f.checkpoint(2, live)
+	f.advance(5 * time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	g := f.m.session(sid(2)).lane(live).gap
+	if g == nil {
+		t.Fatal("the session opened while the producer was disabled has no gap")
+	}
+	expectTime(t, g.from, opened, "the start of its gap: where it opened")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts: the earliest")
+	f.complete(f.lastSnapshot(live), 1, 2)
+	expectDown(t, f, live, false, "the live producer")
+}
+
+// Before the producer's first recovery completes, a start the client sets replaces the seed,
+// but never moves a lane's gap past where the session was when the producer was disabled: what
+// the session dropped is missing whatever the start, as for a lost queue.
+func TestDisabledPeriod_AStartTheClientSetsLaterKeepsTheDisabledPeriod(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(live)
+	first := f.lastSnapshot(live)
+	f.clock.advance(time.Second)
+	f.live(1, live, 0)
+	cp, _ := f.checkpoint(1, live)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.m.rewind(live, f.now())
+	f.complete(first, 1)
+	expectCalls(t, f, live, 2, "once the first recovery completed")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts, the client's start later")
+}
+
+// The readings of a producer before the feed starts remember nothing: the lanes have nothing
+// yet, and the start gives them the client's seed, from which the producer disabled before the
+// start is asked for once it is enabled.
+func TestDisabledPeriod_ProducerDisabledBeforeTheStartAsksFromTheSeedOnceEnabled(t *testing.T) {
+	f := newFeed(t)
+	seed := f.now().Add(-time.Hour)
+	f.cat.from[live] = seed
+	f.open(1, all)
+	f.m.tick()
+	f.cat.setDisabled(live, true)
+	f.m.tick()
+	f.startFeed()
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.runWithAlives(30 * time.Second)
+	expectCalls(t, f, live, 0, "while the live producer is disabled")
+	if point, ok := f.resume(live); !ok || !point.Equal(seed) {
+		t.Fatalf("the resume point while disabled is %s, want the seed %s", fmtTime(point), fmtTime(seed))
+	}
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.alive(live)
+	expectCalls(t, f, live, 1, "once enabled, at its first alive")
+	expectTime(t, f.lastSnapshot(live).after, seed, "where it starts: the seed")
+}
+
+// A producer no session receives has nothing dropped that a session misses: the enable puts it
+// down for nothing.
+func TestDisabledPeriod_ProducerNoSessionReceivesIsNotPutDownAtTheEnable(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, types.PrematchOnlyMessageInterest)
+	f.startFeed()
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.alive(live)
+	expectDown(t, f, live, false, "the live producer no session receives")
+	told := len(f.statusesOf(live))
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expect(t, len(f.statusesOf(live)), told, "status changes of the live producer")
+	expectCalls(t, f, live, 0, "recoveries of the live producer")
+}
+
+// A reading of the producer's state that fails says nothing of it: no change, and nothing is
+// asked for once it can be read again.
+func TestDisabledPeriod_AnUnreadableStateIsNoChange(t *testing.T) {
+	f, _ := disabledPeriodFeed(t)
+	f.cat.unreadable = map[int]bool{live: true}
+	f.advance(time.Second)
+	delete(f.cat.unreadable, live)
+	f.advance(time.Second)
+	expectCalls(t, f, live, 1, "after a reading that failed")
+	expectDown(t, f, live, false, "the live producer")
+}

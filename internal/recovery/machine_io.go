@@ -89,6 +89,9 @@ type producerCatalog interface {
 	// enableEpoch is the producer's enable epoch: how many times its enabled state
 	// has changed, unknownEpoch when that cannot be read.
 	enableEpoch(id int) uint64
+	// enableState is whether the producer is enabled and its enable epoch, in one reading;
+	// the epoch is unknownEpoch when they cannot be read.
+	enableState(id int) (enabled bool, epoch uint64)
 	// recoveryFrom is the recovery start the client set, the zero time for none.
 	recoveryFrom(id int) time.Time
 }
@@ -209,6 +212,9 @@ const (
 	// causeRecoveryDiscarded: a recovery's messages were dropped because the client had
 	// the producer disabled, so a session still misses what it sent.
 	causeRecoveryDiscarded
+	// causeEnabledAgain: the client disabled the producer and enabled it again, and every
+	// session misses what it sent meanwhile, which the sessions dropped.
+	causeEnabledAgain
 )
 
 var causeDescriptions = map[statusCause]string{
@@ -225,6 +231,7 @@ var causeDescriptions = map[statusCause]string{
 	causeRecoveryFailed:         "recovery failed too often in a row",
 	causeSafetyNetReset:         "a session too far behind was reset",
 	causeRecoveryDiscarded:      "a recovery was dropped while the producer was disabled",
+	causeEnabledAgain:           "disabled and enabled again",
 }
 
 // String is the cause in a few words, for the log.
@@ -243,7 +250,7 @@ func (c statusCause) reason() types.ProducerStatusReason {
 		return types.ProcessingQueueDelayViolationProducerStatusReason
 	case causeConnectionLost, causeChannelLost:
 		return types.ConnectionDownProducerStatusReason
-	case causeStarting, causeUnsubscribed, causeSessionOpened, causeRecoveryFailed:
+	case causeStarting, causeUnsubscribed, causeSessionOpened, causeRecoveryFailed, causeEnabledAgain:
 		return types.OtherProducerStatusReason
 	default:
 		return types.OtherProducerStatusReason

@@ -49,6 +49,8 @@ func (m *machine) tick() {
 	mono := m.mono()
 	m.cancelResetsWaitingForDisabledProducers(mono)
 	for _, t := range m.tracks {
+		// a disable or an enable since the last reading: the gaps of a disabled period
+		m.seeEnabling(t)
 		if !m.catalog.enabled(t.id) {
 			// its messages reach no sample: what the net had of its stale window goes
 			m.clearStaleWindows(t)
@@ -91,6 +93,9 @@ func (m *machine) tick() {
 			if !t.hasAlive {
 				last = max(t.createdAt, m.startedAt)
 			}
+			// the alives of a disabled producer are dropped: its silence counts from when it
+			// was enabled again at the earliest, and the disabled period is asked for as such
+			last = max(last, t.enabledAt)
 			if !t.inactive && mono-last > m.settings.maxInactivity {
 				t.inactive = true
 				m.openProducerGap(t, t.lastAliveMark, causeAliveIntervalViolation)
