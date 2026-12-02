@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -80,10 +81,18 @@ func (c *actorCatalog) enableState(id int) (bool, uint64) {
 }
 
 // enableReadings reads the enabled state of every producer of the interest, as a session of
-// it registers: off the actor's goroutine, from the producer manager only.
+// it registers: off the actor's goroutine, from the producer manager only. Every producer of
+// the catalog, not only those active when the feed opened: the machine tracks one it learns
+// later all the same (known). A catalog that cannot be listed leaves the readings of the
+// producers active at the open, and the machine judges a producer it has no reading of by its
+// own reading alone (missedToggle).
 func (c *actorCatalog) enableReadings(interest types.MessageInterest) map[int]enableReading {
-	readings := make(map[int]enableReading, len(c.list))
-	for _, p := range c.list {
+	list := c.list
+	if all, err := c.a.pm.AvailableProducersCached(); err == nil {
+		list = slices.Collect(maps.Values(all))
+	}
+	readings := make(map[int]enableReading, len(list))
+	for _, p := range list {
 		if interest.IsProducerInScope(p) {
 			enabled, epoch := c.enableState(p.ID())
 			readings[p.ID()] = enableReading{enabled: enabled, epoch: epoch}
