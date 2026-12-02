@@ -292,7 +292,7 @@ func (f *fakeManagerOps) completeHandle(id int, status types.RecoveryRequestStat
 	}
 	f.mu.Unlock()
 	if found != nil {
-		found.complete(status, err, time.Now())
+		found.complete(status, err, SystemClock().Now())
 	}
 	return found
 }
@@ -335,7 +335,7 @@ func (f *fakeManagerOps) processingSince() map[uuid.UUID]time.Duration {
 	return out
 }
 
-func (f *fakeManagerOps) gcHandles(time.Time) {
+func (f *fakeManagerOps) gcHandles(Stamp) {
 	f.mu.Lock()
 	f.gcs++
 	f.mu.Unlock()

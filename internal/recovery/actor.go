@@ -222,7 +222,7 @@ type actorManagerOps interface {
 	// now, and since when, on the monotonic clock.
 	processingSince() map[uuid.UUID]time.Duration
 	// gcHandles forgets the handles that ended long enough ago.
-	gcHandles(now time.Time)
+	gcHandles(now Stamp)
 	// resetterOf is the handle a session registered to reset its channel
 	// through, nil for none.
 	resetterOf(session uuid.UUID) Resetter
@@ -799,7 +799,7 @@ func (a *recoveryActor) handle(f fact) {
 	case factTick:
 		m.processing(a.mgr.processingSince())
 		m.tick()
-		a.mgr.gcHandles(a.clock.Now().wall)
+		a.mgr.gcHandles(a.clock.Now())
 	}
 }
 

@@ -59,7 +59,10 @@ import (
 // with a producer's own timestamps (the clock offset, the cap at the
 // producer's now) is wall time. A step of the wall clock after an offset was
 // measured would read as an age, so the offset is moved by the step where it is
-// read: see clockOffset.at.
+// read: see clockOffset.at. Every time.Time the machine compares is wall time only:
+// the stamps are made so (stampOf), the client's start is taken so, and a producer's
+// stamps are parsed from the feed; Go's monotonic reading in a time.Time from
+// time.Now would compare two of them by itself, against the wall clock after a step.
 //
 // Event recoveries. The client may ask for one event's messages again, odds
 // only or stateful; any number run beside a producer's recovery, and each is

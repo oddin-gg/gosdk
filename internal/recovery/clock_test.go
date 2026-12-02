@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -91,10 +92,14 @@ func TestSystemClock_MonotonicSideCountsFromProcessStartAndNeverGoesBack(t *test
 	if b.Wall().Before(a.Wall()) {
 		t.Fatalf("wall went back without a step: %v then %v", a.Wall(), b.Wall())
 	}
-	// Both readings come from one call, so the wall reading is the
-	// process start plus the monotonic one.
-	if d := b.Wall().Sub(processStart) - b.Mono(); d != 0 {
+	// Both readings come from one call, so the wall reading is the process start plus
+	// the monotonic one, but for the slew of the wall clock against the monotonic one; and
+	// the wall side carries no monotonic reading of Go's (stampOf).
+	if d := b.Wall().Sub(processStart.Round(0)) - b.Mono(); d > time.Millisecond || d < -time.Millisecond {
 		t.Fatalf("readings are not of one moment: wall-processStart-mono = %v", d)
+	}
+	if strings.Contains(b.Wall().String(), "m=") {
+		t.Fatalf("the wall side carries a monotonic reading: %v", b.Wall())
 	}
 }
 
