@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"testing"
@@ -1317,6 +1318,115 @@ func TestDisabledPeriod_AStartTheClientSetsAheadIsCappedAtTheProducersNowAsItWas
 			if after := f.lastSnapshot(live).after; after.After(dropped) {
 				t.Fatalf("the recovery starts at %s, after the message sent at %s and dropped", fmtTime(after), fmtTime(dropped))
 			}
+		})
+	}
+}
+
+// aliveBehind is a subscribed alive of a producer whose clock runs lag behind the SDK's,
+// generated now by that clock, as the alive channel sees it.
+func (f *feed) aliveBehind(p int, lag time.Duration) {
+	at := f.now().Add(-lag)
+	f.m.alive(p, at, at, f.stamp(), true)
+}
+
+// The clock of the live producer runs one or two minutes behind the SDK's. A session registers
+// with it disabled while the machine has no track of it, and drops what it sends from then on,
+// stamped by its clock. The machine learns it with no alive of it yet, at its first alive ten
+// minutes later or from a message the session took while the client had it enabled for a moment,
+// and places the registration at the SDK's clock; the initial snapshot interval is five minutes.
+// The producer's first alive gives its clock, and the first recovery starts no later than the
+// producer's time at the registration, so what the session dropped in the first minutes after it
+// is asked for. The checkpoint a message the session took moved keeps the message's time.
+func TestDisabledPeriod_AProducerLearnedLateWithItsClockBehindStartsNoLaterThanItsTimeAtTheRegistration(t *testing.T) {
+	for _, lag := range []time.Duration{time.Minute, 2 * time.Minute} {
+		for _, c := range []struct {
+			name string
+			// learn has the machine learn the producer, disabled since the registration, and
+			// enables it; the alive that follows is its first. It returns the time of a message
+			// the session took, by the producer's clock, the zero time for none
+			learn func(f *feed, lag time.Duration) time.Time
+		}{
+			{"at its first alive", func(f *feed, _ time.Duration) time.Time {
+				f.withAlivesOf(10*time.Minute, pre)
+				f.cat.setDisabled(live, false)
+				f.clock.advance(time.Second)
+				return time.Time{}
+			}},
+			{"from a message while disabled", func(f *feed, lag time.Duration) time.Time {
+				f.withAlivesOf(4*time.Minute, pre)
+				f.cat.setDisabled(live, false)
+				f.clock.advance(time.Second)
+				taken := f.now().Add(-lag)
+				f.cat.setDisabled(live, true)
+				f.processed(1, live, taken, 0)
+				if f.m.byID[live] == nil {
+					t.Fatal("the machine did not learn the live producer from the message")
+				}
+				f.withAlivesOf(6*time.Minute, pre)
+				f.cat.setDisabled(live, false)
+				f.clock.advance(time.Second)
+				return taken
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s behind, learned %s", lag, c.name), func(t *testing.T) {
+				f := lateFeed(t)
+				f.cat.setDisabled(live, true)
+				at, registered := f.stamp(), f.cat.registration()
+				f.openRegistered(1, all, at, registered)
+				f.startFeed()
+				f.alive(pre)
+				f.complete(f.lastSnapshot(pre), 1)
+				taken := c.learn(f, lag)
+				f.aliveBehind(live, lag)
+				expectCalls(t, f, live, 1, "at the live producer's first alive")
+				// sent just after the registration by the producer's clock, and dropped
+				dropped := at.wall.Add(-lag + time.Second)
+				if after := f.lastSnapshot(live).after; after.After(dropped) {
+					t.Fatalf("the recovery starts at %s, after the message sent at %s by the producer's clock and dropped",
+						fmtTime(after), fmtTime(dropped))
+				}
+				expectTime(t, f.lastSnapshot(live).after, at.wall.Add(-lag), "where the recovery starts: the producer's time at the registration")
+				if !taken.IsZero() {
+					// the message's own time, after every point placed at the SDK's clock
+					checkpoint, _ := f.checkpoint(1, live)
+					expectTime(t, checkpoint, taken, "the checkpoint the message the session took moved")
+				}
+			})
+		}
+	}
+}
+
+// As above, the live producer's clock one or two minutes behind and the initial snapshot interval
+// five minutes, but the machine tracks it from the start. Before any alive of it, the client sets
+// a start a little ahead, which the lanes take capped at the SDK's clock as the client set it,
+// and then disables the producer, whose messages the session drops. The producer's first alive,
+// ten minutes later at the enable, gives its clock, and the recovery starts no later than the
+// producer's time as the client set the start: what it sent after that the client cannot have had.
+func TestDisabledPeriod_AStartTheClientSetsBeforeTheProducersClockIsKnownIsCappedAtItsTimeAsItWasSet(t *testing.T) {
+	for _, lag := range []time.Duration{time.Minute, 2 * time.Minute} {
+		t.Run(fmt.Sprintf("%s behind", lag), func(t *testing.T) {
+			f := withSettings(t, func(s *recoverySettings) { s.initialSnapshot = 5 * time.Minute })
+			f.open(1, all)
+			f.startFeed()
+			f.alive(pre)
+			f.complete(f.lastSnapshot(pre), 1)
+			f.clock.advance(time.Second)
+			set := f.stamp()
+			f.m.rewind(live, set.wall.Add(50*time.Second), set)
+			f.cat.setDisabled(live, true)
+			f.advance(time.Second)
+			// sent after the start was set by the producer's clock, and dropped
+			dropped := set.wall.Add(-lag + 2*time.Second)
+			f.withAlivesOf(10*time.Minute, pre)
+			f.cat.setDisabled(live, false)
+			f.clock.advance(time.Second)
+			f.aliveBehind(live, lag)
+			expectCalls(t, f, live, 1, "at the live producer's first alive")
+			if after := f.lastSnapshot(live).after; after.After(dropped) {
+				t.Fatalf("the recovery starts at %s, after the message sent at %s by the producer's clock and dropped",
+					fmtTime(after), fmtTime(dropped))
+			}
+			expectTime(t, f.lastSnapshot(live).after, set.wall.Add(-lag), "where the recovery starts: the producer's time as the client set the start")
 		})
 	}
 }
