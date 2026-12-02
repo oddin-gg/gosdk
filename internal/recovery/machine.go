@@ -2768,10 +2768,13 @@ func (m *machine) producerDisabled(t *track) {
 // change to enabled remembers them as well (a disable and an enable between two readings)
 // and gives each lane its gap (enabledAgain). The first reading is where the count starts,
 // and so is every reading before the start: the lanes have nothing yet, and the start gives
-// them their seed. A first reading that finds the producer disabled remembers nothing: a
-// lane's start moves meanwhile only by what the session took before the disable (its
-// messages are dropped since, and nothing is asked for it), so the enable gives each lane a
-// gap from the start it has then.
+// them their seed. After the start, every reading that finds the producer disabled gives each
+// lane that has no disabled start yet its start as one (rememberMissingDisabledStarts): the
+// first reading after the start of a producer disabled before it, and the first after a lane
+// opened while it is disabled. That reading comes before whatever can move the lane (a start
+// the client sets reads first, and moves the seed, which is the lane's start until a first
+// recovery completes): what the session drops meanwhile is missing from where it was, whatever
+// start the client sets later.
 //
 // It returns whether the producer is enabled as that reading found it, false for a reading
 // that fails: a caller decides on the same reading that reconciled the epoch, not on another
@@ -2779,7 +2782,7 @@ func (m *machine) producerDisabled(t *track) {
 func (m *machine) seeEnabling(t *track) bool {
 	enabled, epoch := m.catalog.enableState(t.id)
 	if epoch == unknownEpoch {
-		if m.started && t.epochKnown {
+		if m.started {
 			// a disable may have come since the last reading, and what read this moves the lanes
 			m.rememberDisabledStarts(t)
 			t.epochUnread = true
@@ -2788,20 +2791,23 @@ func (m *machine) seeEnabling(t *track) bool {
 	}
 	unread := t.epochUnread
 	t.epochUnread = false
-	if t.epochKnown && epoch == t.epochSeen {
-		if unread {
-			m.forgetUnreadStarts(t)
-		}
-		return enabled
-	}
-	first := !t.epochKnown
+	changed := t.epochKnown && epoch != t.epochSeen
 	t.epochKnown, t.epochSeen, t.enabledSeen = true, epoch, enabled
-	if !m.started || first {
+	if !m.started {
 		return enabled
 	}
-	m.rememberDisabledStarts(t)
-	if enabled {
-		m.enabledAgain(t)
+	switch {
+	case changed:
+		m.rememberDisabledStarts(t)
+		if enabled {
+			m.enabledAgain(t)
+		}
+	case !enabled:
+		// disabled since the last reading, or before the start: a lane with no disabled start
+		// yet gets one before anything can move it
+		m.rememberMissingDisabledStarts(t)
+	case unread:
+		m.forgetUnreadStarts(t)
 	}
 	return enabled
 }
@@ -2818,14 +2824,22 @@ func (m *machine) rememberDisabledStarts(t *track) {
 	}
 }
 
-// forgetUnreadStarts forgets the starts the lanes remembered for readings that failed, the
-// next good one showing no change since the last: the producer was enabled all along. One
-// disabled all along keeps them: no later than where the lanes were at its disable, they are
-// where its enable asks from.
-func (m *machine) forgetUnreadStarts(t *track) {
-	if !t.enabledSeen {
-		return
+// rememberMissingDisabledStarts gives each lane of the producer that has no disabled start its
+// start as one, and leaves the others as they are: the producer is disabled, and the session
+// misses what it drops from there.
+func (m *machine) rememberMissingDisabledStarts(t *track) {
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && !l.disabledSet {
+			l.disabledSet, l.disabledFrom = true, l.start()
+		}
 	}
+}
+
+// forgetUnreadStarts forgets the starts the lanes remembered for readings that failed, the
+// next good one showing the producer enabled with no change since the last: it was enabled
+// all along. One disabled all along keeps them (seeEnabling): no later than where the lanes
+// were at its disable, they are where its enable asks from.
+func (m *machine) forgetUnreadStarts(t *track) {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
 			l.disabledSet, l.disabledFrom = false, time.Time{}
@@ -2842,8 +2856,9 @@ func (l *lane) disabledStart() time.Time {
 }
 
 // enabledAgain says the client enabled the producer again after a disable: every session
-// dropped what it sent meanwhile, and misses it from its disabled start, or from its start now
-// for a session opened while the producer was disabled. Each lane gets a gap from there,
+// dropped what it sent meanwhile, and misses it from its disabled start, which for a session
+// opened while the producer was disabled is where it opened, or from its start now when that
+// is earlier. Each lane gets a gap from there,
 // joined with the one it has open, which keeps the earlier start, and with a new number, so a
 // recovery in flight, asked before the disable and as of its request, does not cover it. A
 // start the client sets later never moves the gap past it, as for a lost queue. The producer

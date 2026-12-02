@@ -633,6 +633,85 @@ func TestDisabledPeriod_TheResumePointMovesOnOnceTheDisabledPeriodIsRecovered(t 
 	}
 }
 
+// A session opened while the producer is disabled, before its first recovery, gets a disabled
+// start where it opens, the seed: what it drops meanwhile is missing whatever start the client
+// sets later, so the enable asks from there, not from that later start.
+func TestDisabledPeriod_SessionOpenedWhileDisabledBeforeTheFirstRecoveryKeepsItsSeedAgainstALaterStart(t *testing.T) {
+	f := newFeed(t)
+	seed := f.now().Add(-time.Hour)
+	f.cat.from[live] = seed
+	f.open(1, types.PrematchOnlyMessageInterest)
+	f.startFeed()
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.open(2, all)
+	f.clock.advance(time.Second)
+	dropped := f.now() // a live message session 2 dropped
+	f.advance(time.Second)
+	f.m.rewind(live, f.now())
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.alive(live)
+	expectCalls(t, f, live, 1, "once enabled, at its first alive")
+	if after := f.lastSnapshot(live).after; after.After(dropped) {
+		t.Fatalf("the recovery starts at %s, after the message dropped at %s", fmtTime(after), fmtTime(dropped))
+	}
+	expectTime(t, f.lastSnapshot(live).after, seed, "where it starts: the seed session 2 opened with")
+}
+
+// A producer disabled before the start is read disabled after it: the lanes get their disabled
+// starts, the seed, before a start the client sets while it is disabled can move them.
+func TestDisabledPeriod_ProducerDisabledBeforeTheStartKeepsTheSeedAgainstALaterStart(t *testing.T) {
+	f := newFeed(t)
+	seed := f.now().Add(-time.Hour)
+	f.cat.from[live] = seed
+	f.open(1, all)
+	f.m.tick()
+	f.cat.setDisabled(live, true)
+	f.m.tick()
+	f.startFeed()
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.runWithAlives(15 * time.Second)
+	dropped := f.now() // a live message the session dropped
+	f.runWithAlives(15 * time.Second)
+	f.m.rewind(live, f.now())
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.alive(live)
+	expectCalls(t, f, live, 1, "once enabled, at its first alive")
+	if after := f.lastSnapshot(live).after; after.After(dropped) {
+		t.Fatalf("the recovery starts at %s, after the message dropped at %s", fmtTime(after), fmtTime(dropped))
+	}
+	expectTime(t, f.lastSnapshot(live).after, seed, "where it starts: the seed")
+}
+
+// A start the client sets while the producer is disabled has no effect on a lane that took
+// nothing before the disable: it keeps the seed it had then as its disabled start, and the
+// enable asks from that seed, not from the later start. More is repeated than needed; nothing
+// is lost.
+func TestDisabledPeriod_AStartTheClientSetsWhileDisabledHasNoEffectOnALaneThatTookNothing(t *testing.T) {
+	f := newFeed(t)
+	seed := f.now().Add(-time.Hour)
+	f.cat.from[live] = seed
+	f.open(1, all)
+	f.startFeed()
+	f.alive(live)
+	first := f.lastSnapshot(live)
+	expectTime(t, first.after, seed, "where the first recovery starts")
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.advance(time.Second)
+	f.m.rewind(live, f.now())
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.complete(first, 1)
+	expectCalls(t, f, live, 2, "once the first recovery completed")
+	expectTime(t, f.lastSnapshot(live).after, seed, "where the recovery of the disabled period starts: the seed, not the later start")
+}
+
 // Enabled again with one session's gap of a reset still open, the producer is down for the
 // reset, whichever session comes first: the reset's gap stands until a recovery has reached the
 // session.
@@ -714,6 +793,35 @@ func TestDisabledPeriod_AnEnableRightAfterACompletionsReadingIsNotToldUp(t *test
 	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery of the disabled period starts")
 	f.complete(f.lastSnapshot(live), 1)
 	expectDown(t, f, live, false, "the live producer once the disabled period is recovered")
+}
+
+// A producer disabled before the start, whose state cannot be read at the first readings after
+// it: a start the client sets meanwhile moves no lane past the seed, as the failed reading of
+// that start remembers where each lane is, and the enable asks from the seed.
+func TestDisabledPeriod_AFailedFirstReadingAfterTheStartKeepsTheSeedAgainstALaterStart(t *testing.T) {
+	f := newFeed(t)
+	seed := f.now().Add(-time.Hour)
+	f.cat.from[live] = seed
+	f.open(1, all)
+	f.cat.setDisabled(live, true)
+	f.cat.unreadable = map[int]bool{live: true}
+	f.startFeed()
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.clock.advance(15 * time.Second)
+	dropped := f.now() // a live message the session dropped
+	f.clock.advance(15 * time.Second)
+	f.m.rewind(live, f.now())
+	delete(f.cat.unreadable, live)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.alive(live)
+	expectCalls(t, f, live, 1, "once enabled, at its first alive")
+	if after := f.lastSnapshot(live).after; after.After(dropped) {
+		t.Fatalf("the recovery starts at %s, after the message dropped at %s", fmtTime(after), fmtTime(dropped))
+	}
+	expectTime(t, f.lastSnapshot(live).after, seed, "where it starts: the seed")
 }
 
 // The client enables the producer right after a request's reading of it found it disabled: no
