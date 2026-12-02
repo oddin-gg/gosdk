@@ -1600,3 +1600,26 @@ func TestRecentOffsets_KeepsTheNewestUpToTheCap(t *testing.T) {
 	expect(t, list[len(list)-1].offset.offset, time.Duration(maxRecentOffsets+5)*time.Millisecond, "the newest kept")
 	expect(t, list[0].offset.offset, 6*time.Millisecond, "the oldest kept")
 }
+
+// A producer's clock steadily ahead of the SDK's by more than its stateful window: capped at
+// the SDK's clock, a recovery's start would lie before the window, which the API refuses; it
+// asks from the window's start, all there is to ask for.
+func TestMachineTime_ProducerAheadByMoreThanItsWindowIsAskedFromTheWindowsStart(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.aliveOffBy(pre, 90*time.Minute, true)
+	f.complete(f.lastSnapshot(pre), 1)
+	for range 3 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, 90*time.Minute, true)
+		// a live message, stamped by the producer's clock, marked as the actor marks it
+		gen := f.now().Add(90 * time.Minute)
+		f.m.processed(sid(1), f.gen(1), pre, gen, f.m.markOf(pre, gen, f.stamp()), f.stamp(), 0)
+	}
+	f.lost(1)
+	f.reopened(1)
+	f.aliveOffBy(pre, 90*time.Minute, true)
+	windowStart := f.now().Add(90*time.Minute - 60*time.Minute)
+	expectTime(t, f.lastSnapshot(pre).after, windowStart, "the recovery's start")
+}

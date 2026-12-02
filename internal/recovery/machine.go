@@ -1752,14 +1752,23 @@ func (m *machine) oldestGap(t *track) time.Time {
 }
 
 // after is where a recovery starts: the oldest open gap, clamped to the
-// producer's stateful recovery window and capped at the producer's now; the zero
-// time asks for a full snapshot.
+// producer's stateful recovery window and capped at the producer's now, but never
+// before the window's start, which a producer ahead of the SDK by more than its
+// window would put it; the zero time asks for a full snapshot.
 func (m *machine) after(t *track, oldestGap time.Time) time.Time {
 	after := oldestGap
-	if start, ok := m.windowStart(t); ok && !after.IsZero() {
+	start, ok := m.windowStart(t)
+	if ok && !after.IsZero() {
 		after = laterOf(after, start)
 	}
-	return m.capped(t, after)
+	after = m.capped(t, after)
+	if ok && !after.IsZero() && after.Before(start) {
+		// a producer's clock ahead of the SDK's by more than its window: the cap at the
+		// SDK's clock would ask from before the window, which the API refuses; the window's
+		// start is all there is to ask for, as for any gap older than the window
+		after = start
+	}
+	return after
 }
 
 // windowStart is the earliest start a recovery of the producer may have now: the
