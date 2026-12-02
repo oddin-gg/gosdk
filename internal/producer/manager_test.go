@@ -1233,6 +1233,39 @@ func TestManager_AvailableProducersCached(t *testing.T) {
 	}
 }
 
+// The cached listing leaves out an entry whose scope the SDK does not know, inactive say,
+// and lists every other producer: one such entry does not fail the listing.
+func TestManager_AvailableProducersCachedLeavesOutAnEntryWithAnUnknownScope(t *testing.T) {
+	const body = `<?xml version="1.0"?>
+<producers response_code="OK">
+  <producer id="1" name="live" description="Live" active="true" api_url="https://live" scope="live" stateful_recovery_window_in_minutes="60"/>
+  <producer id="2" name="live" description="Retired" active="false" api_url="https://x" scope="some_future_scope" stateful_recovery_window_in_minutes="60"/>
+  <producer id="3" name="late" description="Late" active="false" api_url="https://late" scope="live" stateful_recovery_window_in_minutes="60"/>
+</producers>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(&minimalCfg{}, newAPIClient(t, srv), log.New(nil))
+	if err := mgr.Open(t.Context()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	cached, err := mgr.AvailableProducersCached()
+	if err != nil {
+		t.Fatalf("the cached listing failed on an entry with an unknown scope: %v", err)
+	}
+	if _, ok := cached[2]; ok {
+		t.Error("the entry with an unknown scope is listed")
+	}
+	for _, id := range []int{1, 3} {
+		if p, ok := cached[id]; !ok || p.ID() != id {
+			t.Errorf("producer %d is missing from the cached listing", id)
+		}
+	}
+}
+
 // The enable epoch counts the changes of a producer's enabled state, read with the state in
 // one reading; a setter that changes nothing does not count, and a reopen keeps the count.
 func TestManager_EnableEpochCountsTheChangesOfTheEnabledState(t *testing.T) {

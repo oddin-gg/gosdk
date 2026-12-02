@@ -83,9 +83,11 @@ func (c *actorCatalog) enableState(id int) (bool, uint64) {
 // enableReadings reads the enabled state of every producer of the interest, as a session of
 // it registers: off the actor's goroutine, from the producer manager only. Every producer of
 // the catalog, not only those active when the feed opened: the machine tracks one it learns
-// later all the same (known). A catalog that cannot be listed leaves the readings of the
-// producers active at the open, and the machine judges a producer it has no reading of by its
-// own reading alone (missedToggle).
+// later all the same (known). An entry whose scope the SDK does not know is left out of the
+// listing, and the others are read: the machine can track no such producer. A catalog not
+// opened yet leaves the readings of the producers active at the open; the machine judges a
+// producer it has no reading of by its own reading alone at the open (missedToggle), and from
+// where the session registered when it learns the producer later (learnedLate).
 func (c *actorCatalog) enableReadings(interest types.MessageInterest) map[int]enableReading {
 	list := c.list
 	if all, err := c.a.pm.AvailableProducersCached(); err == nil {
