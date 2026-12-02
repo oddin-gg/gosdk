@@ -1840,15 +1840,16 @@ func (m *machine) oldestGap(t *track) time.Time {
 
 // after is where a recovery starts: the oldest open gap, clamped to the
 // producer's stateful recovery window and capped at the producer's now, but never
-// before the window's start when every alive of the last minute places that after
-// the SDK's clock, a producer ahead of the SDK by more than its window; the zero
+// before the window's start plus windowEdgeMargin when every alive of the last minute
+// places that after the SDK's clock, a producer ahead of the SDK by about its window or
+// more; the zero
 // time asks for a full snapshot. The window's start is read on the earliest clock
 // the alives of the last minute show (earliestNow), the reading the raise takes
 // too: one alive stamped ahead, the last, say, moves neither the clamp nor the
 // raise forward by itself, so a gap inside the window is asked for from where it
 // began, and the cap holds, as it holds the points. A start before the window's start
-// plus windowEdgeMargin is clamped to that; one raised to the window's start goes
-// windowEdgeMargin after it.
+// plus windowEdgeMargin is clamped to that, and a raise goes there too, which the cap does
+// not take back.
 //
 // judged is the start without that margin, the gap's start clamped to the window's start:
 // what the safety net judges the recovery's start by (netAfter), so the margin makes none
@@ -1868,11 +1869,12 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		// delayed in transit puts before the window's true start: from the margin after it
 		after, judged = m.capped(t, edge), m.capped(t, laterOf(oldestGap, low))
 	}
-	if low.After(now.wall) && judged.Before(low) {
-		// a producer's clock ahead of the SDK's by more than its window: the cap at the
+	if edge.After(now.wall) && after.Before(edge) {
+		// a producer's clock ahead of the SDK's by about its window or more: the cap at the
 		// SDK's clock would ask from before the window, which the API refuses; the window's
 		// start, as the alives of the minute agree on it, is all there is to ask for, as
-		// for any gap older than the window
+		// for any gap older than the window, and the margin after it, which the cap does
+		// not take back
 		after, judged = edge, low
 	}
 	return after, judged

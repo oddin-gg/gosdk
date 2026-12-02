@@ -420,8 +420,7 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   forward either: a gap inside the window is asked for from where it began. An alive
   delayed on its way makes that clock read early by its delay, and the API refuses a start
   before its window: a start before one minute after the window's start is asked for from
-  there, and a start raised to the window's start for a producer ahead of the SDK by more than its
-  window is asked for one minute after it. A
+  there, and so is the start of a producer ahead of the SDK by about its window or more. A
   gap older than that loses up to that minute more at its edge. A producer
   whose clock is steadily ahead of the SDK's gets its recoveries from the SDK's clock:
   they repeat up to that lead more than needed. An alive stamped more

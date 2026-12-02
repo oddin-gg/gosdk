@@ -1893,3 +1893,32 @@ func TestMachineTime_ProducerAheadByMoreThanItsWindowIsAskedFromTheWindowsStart(
 	windowStart := f.now().Add(90*time.Minute - 60*time.Minute)
 	expectTime(t, f.lastSnapshot(pre).after, windowStart.Add(windowEdgeMargin), "the recovery's start")
 }
+
+// A producer's clock steadily 60 minutes 10 seconds ahead of the SDK's, a window of an hour,
+// a client's start 90 minutes back, and an alive delayed in transit by 30 seconds before one
+// on time: the earliest reading places the window's start 20 seconds before the SDK's clock,
+// and windowEdgeMargin after it 40 seconds after the SDK's clock. The recovery asks from
+// there, not from the SDK's clock, which lies 10 seconds before the window's true start and
+// which the API refuses; the start the net judges is the window's start without the margin.
+func TestMachineTime_ProducerAheadByAboutItsWindowWithADelayedAliveIsAskedFromTheEdgeMargin(t *testing.T) {
+	const ahead, delay = 60*time.Minute + 10*time.Second, 30 * time.Second
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.cat.from[pre] = f.now().Add(-90 * time.Minute)
+	f.open(1, all)
+	f.startFeed()
+	f.lost(1)
+	f.aliveOffBy(pre, ahead-delay, true)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, ahead, true)
+	f.reopened(1)
+	expect(t, len(f.snapshots(pre)), 1, "recoveries once the queue is bound")
+	trueStart := f.now().Add(ahead - time.Hour)
+	low := f.now().Add(ahead - delay - time.Hour)
+	expect(t, low.Before(f.now()), true, "the earliest reading's window start lies before the SDK's clock")
+	got := f.lastSnapshot(pre).after
+	if got.Before(trueStart) {
+		t.Fatalf("the recovery starts at %s, before the window's start %s", got, trueStart)
+	}
+	expectTime(t, got, low.Add(windowEdgeMargin), "the recovery's start")
+	expectTime(t, f.m.byID[pre].active.netAfter, low, "the start the net judges, without the margin")
+}

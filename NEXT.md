@@ -1088,7 +1088,8 @@ inside the window is asked for from where it began, not from the cap. That earli
 reads early by the transit of an alive that was delayed, and the API refuses a start
 before its window, so retries would keep failing while delayed alives keep arriving: a
 start before the window's start plus `windowEdgeMargin` (one minute) is clamped to that,
-and a start raised to the window's start goes the margin after it. A gap that began inside the window past the margin
+and a raise for a producer ahead by about its window or more goes there too, which the cap
+at the SDK's clock does not take back. A gap that began inside the window past the margin
 is not clamped and keeps its start; one older than that loses up to the margin at its
 edge. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
