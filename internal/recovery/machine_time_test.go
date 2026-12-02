@@ -1726,7 +1726,7 @@ func TestMachineTime_AliveStampedAheadMakesTheNetsWindowCheckRefuseAResetTheEarl
 	expect(t, f.m.session(sid(1)).pending != nil, true, "a reset pending")
 	s := f.m.session(sid(1))
 	tr := f.m.byID[pre]
-	margin := windowMargin(tr)
+	margin := resetReserve(tr)
 	drop := f.m.dropStart(s, s.lane(pre))
 
 	// the earliest reading's window edge lies before the backlog's start; an alive stamped
