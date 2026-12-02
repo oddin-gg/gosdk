@@ -370,7 +370,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   later than the producer's clock as every alive of the last minute shows it, a clock
   ahead of the SDK's counting as the SDK's. One alive stamped ahead moves none of them
   forward. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
-  the SDK's clock: they repeat up to that lead more than needed. A producer's clock is
+  the SDK's clock: they repeat up to that lead more than needed. An alive stamped more
+  than a day behind the SDK's clock, or with no positive timestamp, shows no clock: the
+  SDK ignores it and logs a WARN (the first, then one in a thousand). A producer's clock is
   trusted to run steadily, ahead of the SDK's or behind it: one that steps back or jumps
   forward is not handled, as the feed is trusted to stamp its messages. A subscription's
   lateness and the safety net still read the producer's clock as its last alive shows it.

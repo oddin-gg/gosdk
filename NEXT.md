@@ -1069,12 +1069,16 @@ Every point (a checkpoint, a message's or an alive's mark, the time a completed
 recovery moves a checkpoint to, a recovery's start, the resume point) is placed no
 later than `track.pointNow`: the earliest of the producer's clock as each alive of the
 last minute (`offsetWindow`) shows it, each with a clock ahead of the SDK's taken as the
-SDK's (`clockOffset.notAhead`), leaving out an earlier one whose clock lies further behind
-the last alive's than the producer's stateful recovery window, a bad stamp no recovery
-could start from; the alives the actor joins in one slot keep the clock
+SDK's (`clockOffset.notAhead`); the alives the actor joins in one slot keep the clock
 each of them shows (`aliveSlot.clocks`, `machine.clockSeen`), each counted once. One
 alive stamped ahead moves no point forward; the cost is a recovery that repeats up to
-the lead of a producer whose clock is steadily ahead. Ages, lateness, the safety net and
+the lead of a producer whose clock is steadily ahead, and one whose clock is ahead by
+more than its stateful recovery window is asked for from the window's start, which then
+lies after the SDK's clock. An alive with no positive timestamp, or stamped more than a
+day behind the SDK's clock (`farBehind`), is no clock (`clockSample`): the actor refuses
+it where it comes in, counts it and logs a warning (the first, then one in a thousand),
+so it enters no offset, joins no slot and moves nothing; a producer whose every alive is
+refused so is silent to the SDK. Ages, lateness, the safety net and
 the order of messages against a request read `producerNow`, the last alive's offset, as
 before. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
