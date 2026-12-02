@@ -4,7 +4,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1181,6 +1183,21 @@ func (factGate) isFact() {}
 func TestManager_ASessionWhoseOpenIsQueuedBehindAnEnableGetsTheDisabledPeriod(t *testing.T) {
 	r := newRig(t)
 	r.open()
+	r.openQueuedBehindAnEnable(liveID, "live")
+}
+
+// openQueuedBehindAnEnable has a session, the only one, recover the producer and close; then a
+// second session registers while the actor is held inside a fact posted before it, with an alive
+// of the producer queued ahead of its open, and the client disables the producer and enables it
+// again before the actor is let go. The alive reads the enable with no session to give a gap to,
+// and the second session's open is judged by the reading its registration took: the recovery of
+// what it dropped is asked for, from no later than where it registered.
+//
+// The actor is held for no longer than the test: its release is registered as a cleanup that
+// runs before the manager's close, and the wait to enter it is bounded.
+func (r *rig) openQueuedBehindAnEnable(producerID int, name string) {
+	t := r.t
+	t.Helper()
 	a := r.mgr.actor()
 	a.setBeforeHandle(func(f fact) {
 		switch f := f.(type) {
@@ -1191,37 +1208,62 @@ func TestManager_ASessionWhoseOpenIsQueuedBehindAnEnableGetsTheDisabledPeriod(t 
 			<-f.release
 		}
 	})
+	asked := func() []recordedRequest {
+		var of []recordedRequest
+		for _, s := range r.hits.snapshots() {
+			if s.producer == name {
+				of = append(of, s)
+			}
+		}
+		return of
+	}
+	waitAsked := func(n int) []recordedRequest {
+		t.Helper()
+		eventually(t, strconv.Itoa(n)+" snapshot recoveries of "+name, func() bool { return len(asked()) >= n })
+		return asked()
+	}
+	up := func(what string) {
+		t.Helper()
+		eventually(t, what, func() bool { s, ok := r.status(producerID); return ok && !s.IsDown() })
+	}
 	s1, s2 := uuid.New(), uuid.New()
 	r.openSession(s1, types.AllMessageInterest)
-	r.alive(liveID)
-	first := r.waitSnapshots(1)[0]
-	r.snapshotComplete(s1, liveID, first.requestID)
-	eventually(t, "the live producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+	r.alive(producerID)
+	first := waitAsked(1)[0]
+	r.snapshotComplete(s1, producerID, first.requestID)
+	up("the producer up")
 	r.mgr.OnFeedSessionGone(s1)
 	r.sync()
 	r.clock.advance(time.Second)
 	gate := factGate{entered: make(chan struct{}), release: make(chan struct{})}
-	a.postEssential(gate)
-	<-gate.entered
-	r.alive(liveID) // queued ahead of the session's open
+	if !a.postEssential(gate) {
+		t.Fatal("the actor took no gate")
+	}
+	release := sync.OnceFunc(func() { close(gate.release) })
+	t.Cleanup(release)
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the actor did not enter the gate")
+	}
+	r.alive(producerID) // queued ahead of the session's open
 	opened := r.clock.Now().Wall()
 	r.openSession(s2, types.AllMessageInterest)
 	for _, enabled := range []bool{false, true} {
-		if err := r.pm.SetProducerState(t.Context(), liveID, enabled); err != nil {
+		if err := r.pm.SetProducerState(t.Context(), producerID, enabled); err != nil {
 			t.Fatal(err)
 		}
 	}
-	close(gate.release)
+	release()
 	r.sync()
 	r.clock.advance(time.Second)
-	r.alive(liveID)
-	second := r.waitSnapshots(2)[1]
-	if second.producer != "live" || second.afterMillis > opened.UnixMilli() {
-		t.Fatalf("the recovery of what the session dropped: producer %q after %d, want live after no later than %d",
-			second.producer, second.afterMillis, opened.UnixMilli())
+	r.alive(producerID)
+	second := waitAsked(2)[1]
+	if second.afterMillis > opened.UnixMilli() {
+		t.Fatalf("the recovery of what the session dropped: after %d, want no later than %d", second.afterMillis, opened.UnixMilli())
 	}
-	r.snapshotComplete(s2, liveID, second.requestID)
-	eventually(t, "the live producer up again", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+	r.snapshotComplete(s2, producerID, second.requestID)
+	up("the producer up again")
 }
 
 // lateID is a producer of the catalog that is not active when the feed opens: the recovery
@@ -1241,6 +1283,41 @@ func newRigWithLateProducer(t *testing.T) *rig {
 		_, _ = io.WriteString(w, body)
 		return true
 	})
+}
+
+// newRigWithLateProducerAndAnUnknownScope is newRigWithLateProducer with one more entry the
+// catalog has not activated, whose scope the SDK does not know: the feed opens with it, as
+// it opens with any inactive entry.
+func newRigWithLateProducerAndAnUnknownScope(t *testing.T) *rig {
+	t.Helper()
+	body := strings.Replace(producersBody, "</producers>",
+		`  <producer id="4" name="late" description="Late" active="false" api_url="https://x" scope="live" stateful_recovery_window_in_minutes="60"/>
+  <producer id="5" name="retired" description="Retired" active="false" api_url="https://x" scope="some_future_scope" stateful_recovery_window_in_minutes="60"/>
+</producers>`, 1)
+	return newRigWith(t, func(w http.ResponseWriter, req *http.Request) bool {
+		if !strings.HasSuffix(req.URL.Path, "/descriptions/producers") {
+			return false
+		}
+		_, _ = io.WriteString(w, body)
+		return true
+	})
+}
+
+// As for a session whose open is queued behind an enable, with a producer the recovery learned
+// after the start, and a catalog that also has an inactive entry whose scope the SDK does not
+// know: the registration reads every producer it can, the late one included, and leaves that
+// entry out. So the session's open is judged by the late producer's reading at the registration,
+// and what the session dropped of it is asked for.
+func TestManager_ARegistrationReadsALateProducerBesideAnEntryWithAnUnknownScope(t *testing.T) {
+	r := newRigWithLateProducerAndAnUnknownScope(t)
+	r.open()
+	if err := r.pm.SetProducerState(t.Context(), lateID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.mgr.actor().catalog.enableReadings(types.AllMessageInterest)[lateID]; !ok {
+		t.Fatal("the registration has no reading of the late producer")
+	}
+	r.openQueuedBehindAnEnable(lateID, "late")
 }
 
 // A session registers with a reading of the enabled state of every producer of the catalog in
