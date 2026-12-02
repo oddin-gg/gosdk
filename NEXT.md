@@ -1072,9 +1072,10 @@ last minute (`offsetWindow`) shows it, each with a clock ahead of the SDK's take
 SDK's (`clockOffset.notAhead`); the alives the actor joins in one slot keep the clock
 each of them shows (`aliveSlot.clocks`, `machine.clockSeen`), each counted once. One
 alive stamped ahead moves no point forward; the cost is a recovery that repeats up to
-the lead of a producer whose clock is steadily ahead, and one whose clock is ahead by
-more than its stateful recovery window is asked for from the window's start, which then
-lies after the SDK's clock. An alive with no positive timestamp, or stamped more than a
+the lead of a producer whose clock is steadily ahead, and one whose clock every alive of
+the last minute shows ahead by more than its stateful recovery window is asked for from
+the window's start as the earliest of them places it (`track.earliestNow`), which then
+lies after the SDK's clock; one alive stamped ahead places no such start by itself. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`), is no clock (`clockSample`): the actor refuses
 it where it comes in, counts it and logs a warning (the first, then one in a thousand),
 so it enters no offset, joins no slot and moves nothing; a producer whose every alive is
