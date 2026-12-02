@@ -487,23 +487,26 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   again, every subscription that receives it gets a gap from its disabled start (one
   opened while the producer was disabled, from where it opened), the producer is down
   for it (the status reason `OtherProducerStatusReason`, or the reason of a safety-net
-  reset or of the producer's own silence or unsubscribed alive, when one of those is
-  open), and a recovery is asked for from the earliest start, as for any gap: at once
+  reset of any subscription or of the producer's own silence or unsubscribed alive, when
+  one of those is open), and a recovery is asked for from the earliest start, as for any gap: at once
   when an alive came within `WithMaxInactivity`, else at the next alive, with the
   usual limits, backoff, deadline and window clamp, so a disable longer than the
   producer's stateful recovery window is asked for from the window's start. The
   producer is up when that recovery completes. The same holds for a disable of any
   length, and for a disable and an enable between two looks of the SDK (it counts
-  every change of the enabled state, and reads that count before it handles each
-  message, alive and completion of the producer, before each request and at least
-  once a second): the SDK cannot tell that nothing was dropped, so it asks once. A
+  every change of the enabled state, and reads that count with the state before it
+  handles each message, alive and completion of the producer, before each request,
+  before it tells the producer up and at least once a second, and each of those goes by
+  that one reading): the SDK cannot tell that nothing was dropped, so it asks once. A
   recovery in flight when the producer is enabled again is as of its request, before
   the disable: once it completes, one more is asked for the disabled period. Toggling
   a producer often costs one recovery per enable, under the usual limits. Its silence
   counts from the enable: the alives it sent while disabled were dropped. A start the
   client sets before the producer's first recovery completed, also one set before the SDK
   has seen a disable and an enable, never moves a subscription's gap past its disabled
-  start. So a subscription that had taken nothing of the producer when it was disabled
+  start. A subscription opened while the producer is disabled has its disabled start
+  where it opened, and with a producer disabled before the feed opened every
+  subscription has the seed as its disabled start. So a subscription that had taken nothing of the producer when it was disabled
   is recovered from the seed it had then (a full snapshot, when that was the seed), and a
   later start set meanwhile has no effect on it: more is repeated than needed, nothing is
   lost. A reading of the enabled state that fails is taken as a possible disable: each
