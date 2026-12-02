@@ -34,6 +34,12 @@ import (
 // sessions' checkpoints is the producer's resume point: where a client that
 // restarts resumes from, published through publishResumePoints.
 //
+// A producer the client disables and enables again leaves every session a gap from where
+// it had got to at the disable: its sessions dropped what it sent meanwhile. The machine sees
+// no event of either; it reads the producer's enable epoch, which counts every change, before
+// what can move a checkpoint and at each tick (seeEnabling), so a disable and an enable between
+// two readings show as well.
+//
 // Recoveries. A producer has at most one recovery in flight; whatever happens
 // meanwhile joins it. A recovery covers the gaps open when it was asked for. It
 // completes once every session that receives the producer has seen its
@@ -1041,6 +1047,8 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 	if l == nil {
 		return
 	}
+	// before the checkpoint moves: a disable since the last reading starts no later than here
+	m.seeEnabling(t)
 	current := m.current(s, gen)
 	if current {
 		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
@@ -1091,6 +1099,7 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 	if l == nil {
 		return
 	}
+	m.seeEnabling(t)
 	if !held {
 		m.settle(s, taken.mono)
 	}
@@ -1491,6 +1500,8 @@ func (m *machine) answeredAt(requestID int, err error, arrived time.Duration) {
 // maybeRequest asks for a recovery when the producer misses something and
 // nothing holds the request back.
 func (m *machine) maybeRequest(t *track, mono time.Duration) {
+	// no request goes out without the gap of a disabled period it would have to cover
+	m.seeEnabling(t)
 	if m.hasGaps(t) && m.canRequest(t, mono) && !m.delayHeld(t, mono) {
 		m.request(t, mono)
 	}
@@ -1997,6 +2008,9 @@ func (m *machine) publishInfo(t *track, a *active, successful bool) {
 // Either way the gap the reset opened has a number later than the recovery covers, and
 // stays until the recovery asked for after it.
 func (m *machine) complete(t *track, a *active, mono time.Duration) {
+	// before the checkpoints move and the producer can come up: a disable since the last
+	// reading is a gap this recovery, asked before it, does not cover
+	m.seeEnabling(t)
 	t.active = nil
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
@@ -2550,6 +2564,9 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 			if l.gap != nil {
 				consider(l.gap.from)
 			}
+			if l.disabledSet {
+				consider(l.disabledFrom)
+			}
 		}
 	}
 	return point, received
@@ -2715,6 +2732,96 @@ func (m *machine) producerDisabled(t *track) {
 			m.log.Infof("Session %s caught up", s.id)
 		}
 	}
+}
+
+// seeEnabling reads the producer's enabled state and its enable epoch in one reading and
+// acts on a change since the last one: the machine sees no event when the client disables or
+// enables a producer, but the epoch counts every change, so a disable and an enable between
+// two readings show as well. It is read first by every fact that moves a lane's checkpoint (a
+// message or an alive a session finished, and a completion, which also brings the producer
+// up), by every request, so that none goes out without the gap it has to cover, and by the
+// tick, at least once a second. So the lanes' starts at a change are where they were when the
+// client made it, or earlier: whatever moved them since the last reading was taken before the
+// change.
+//
+// A change to disabled remembers each lane's disabled start (rememberDisabledStarts); a
+// change to enabled remembers them as well (a disable and an enable between two readings)
+// and gives each lane its gap (enabledAgain). The first reading is where the count starts,
+// and so is every reading before the start: the lanes have nothing yet, and the start gives
+// them their seed. A first reading that finds the producer disabled remembers nothing: a
+// lane's start moves meanwhile only by what the session took before the disable (its
+// messages are dropped since, and nothing is asked for it), so the enable gives each lane a
+// gap from the start it has then.
+func (m *machine) seeEnabling(t *track) {
+	enabled, epoch := m.catalog.enableState(t.id)
+	if epoch == unknownEpoch || (t.epochKnown && epoch == t.epochSeen) {
+		return
+	}
+	first := !t.epochKnown
+	t.epochKnown, t.epochSeen = true, epoch
+	if !m.started || first {
+		return
+	}
+	m.rememberDisabledStarts(t)
+	if enabled {
+		m.enabledAgain(t)
+	}
+}
+
+// rememberDisabledStarts remembers, for each lane of the producer, where the session had got
+// to as the client disabled it: the lane's start, the checkpoint or the earlier point it was
+// late from, and, after a disable already remembered, the earlier of the two. A gap the lane
+// has open keeps its own earlier start: the gap of the disabled period joins it at the enable.
+func (m *machine) rememberDisabledStarts(t *track) {
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			l.disabledSet, l.disabledFrom = true, l.disabledStart()
+		}
+	}
+}
+
+// disabledStart is the lane's start, or the disabled start it remembers when that is earlier.
+func (l *lane) disabledStart() time.Time {
+	if l.disabledSet {
+		return earlierOf(l.start(), l.disabledFrom)
+	}
+	return l.start()
+}
+
+// enabledAgain says the client enabled the producer again after a disable: every session
+// dropped what it sent meanwhile, and misses it from its disabled start, or from its start now
+// for a session opened while the producer was disabled. Each lane gets a gap from there,
+// joined with the one it has open, which keeps the earlier start, and with a new number, so a
+// recovery in flight, asked before the disable and as of its request, does not cover it. A
+// start the client sets later never moves the gap past it, as for a lost queue. The producer
+// is down for it, and its recovery is asked for through the ordinary request
+// path, so the limits, the backoff and the window's clamp apply; it is up when that recovery
+// completes. Its silence counts from now: its alives were dropped while it was disabled, and
+// it is no more silent for that.
+func (m *machine) enabledAgain(t *track) {
+	t.enabledAt = m.mono()
+	lanes := 0
+	for _, s := range m.sessions {
+		l := s.lane(t.id)
+		if l == nil {
+			continue
+		}
+		from := l.disabledStart()
+		l.disabledSet, l.disabledFrom = false, time.Time{}
+		l.gap = m.openGap(l.gap, from, false, causeEnabledAgain)
+		l.lose(from)
+		lanes++
+	}
+	if lanes == 0 {
+		// no session receives it: nothing was dropped that a session misses
+		return
+	}
+	m.log.Infof("Producer %d enabled again: what it sent while it was disabled is asked for", t.id)
+	// down for the gaps as any gap puts it down (gapCause): for being enabled again, the cause
+	// of the joined gaps, but for a reset of a session's queue, which stands until a recovery
+	// has reached the session, or for the producer's own gap (silent or unsubscribed before
+	// the disable)
+	m.markDown(t, m.gapCause(t))
 }
 
 // trigger says the session has been too far behind the producer for the window: a
@@ -3399,6 +3506,13 @@ type track struct {
 	// subscribedEpoch is the producer's enable epoch when that alive was received.
 	subscribed      bool
 	subscribedEpoch uint64
+	// epochSeen is the producer's enable epoch as the machine last read it (seeEnabling),
+	// when epochKnown; enabledAt is when, on the monotonic clock, it last read the producer
+	// enabled again after a disable: its silence counts from then at the earliest, since a
+	// disabled producer's alives are dropped.
+	epochSeen  uint64
+	epochKnown bool
+	enabledAt  time.Duration
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset
 	// recentOffsets are the offsets measured on the alives of the last offsetWindow,
@@ -3671,6 +3785,14 @@ type lane struct {
 	// checkpoint is the running maximum of what it finished, zero for nothing.
 	checkpoint time.Time
 	gap        *gap
+	// disabledSet says the client has disabled the producer and the machine has not read it
+	// enabled again since, and disabledFrom is the lane's disabled start: its start when the
+	// machine first read the producer disabled (the checkpoint, or the earlier point it was
+	// late from), the earliest when it read a disable again before an enable. The session
+	// drops the producer's messages meanwhile, so it misses them from there: at the enable
+	// the lane gets a gap from it, and until then it holds the resume point back.
+	disabledSet  bool
+	disabledFrom time.Time
 	// hasLoss says a loss opened the lane's gap, and lossFrom is where the earliest began: a
 	// loss of the session's queue, at the checkpoint it had then, or the producer's own gap,
 	// which a recovery the session dropped had covered. A start the client sets never moves

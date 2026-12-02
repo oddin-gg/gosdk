@@ -14,7 +14,8 @@ import (
 // The producer is up while the net asks for its recovery; its snapshot is dropped while it is
 // disabled, and it is enabled again before anything asks the replacement. The replacement does
 // not go out while the producer still says it is up, whichever of the acceptance and an alive
-// asks it.
+// asks it: the producer is down for being enabled again, the cause of the gap the drop's
+// joined.
 func TestDiscardOrder_ReplacementGoesOutOnlyWithTheProducerDown(t *testing.T) {
 	for _, acceptedFirst := range []bool{true, false} {
 		name := "dropped before the acceptance"
@@ -50,17 +51,17 @@ func TestDiscardOrder_ReplacementGoesOutOnlyWithTheProducerDown(t *testing.T) {
 			expectDown(t, f.feed, live, false, "the live producer once the replacement completed")
 			down := false
 			for _, c := range f.statusesOf(live) {
-				down = down || (c.down && c.cause == causeRecoveryDiscarded)
+				down = down || (c.down && c.cause == causeEnabledAgain)
 			}
-			expect(t, down, true, "the live producer told down for the dropped recovery")
+			expect(t, down, true, "the live producer told down for being enabled again")
 		})
 	}
 }
 
 // The same producer's alive comes first after it is enabled, while the dropped recovery, which
-// awaits nobody, waits for the API's answer, so nothing can be asked yet: the alive puts the
-// producer down, not the next tick.
-func TestDiscardOrder_AliveAfterTheEnablingPutsTheProducerDownForTheDroppedRecovery(t *testing.T) {
+// awaits nobody, waits for the API's answer, so nothing can be asked yet: the alive, which sees
+// the enable, puts the producer down, not the next tick.
+func TestDiscardOrder_AliveAfterTheEnablingPutsTheProducerDown(t *testing.T) {
 	f := netWithResetPending(t)
 	r := f.lastSnapshot(live)
 	f.cat.disabled[live] = true
@@ -70,7 +71,7 @@ func TestDiscardOrder_AliveAfterTheEnablingPutsTheProducerDownForTheDroppedRecov
 	f.alive(live)
 	expect(t, f.inFlight(live), r.requestID, "the recovery in flight, unanswered")
 	expectDown(t, f.feed, live, true, "the live producer at its alive")
-	expect(t, f.lastStatus(live).cause, causeRecoveryDiscarded, "the cause")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "the cause")
 }
 
 // A producer that has not recovered yet falls silent: its recovery covers that outage and the
@@ -349,8 +350,9 @@ func TestDiscardOrder_DropWhileTheSessionsResetIsUnderWayKeepsTheRecoverysStart(
 // A recovery times out without reaching the session; its replacement reaches the session and
 // completes. A message of the first recovery the session drops only after that, while the client
 // has the producer disabled, says nothing against what the session has: the replacement gave it
-// the same state, later. The session is left no gap, the producer stays up once it is enabled,
-// and nothing is asked again.
+// the same state, later. The session is left no gap of the drop: once the producer is enabled
+// it asks for the disabled period alone, from the checkpoint at the disable, not from where the
+// dropped recovery began.
 func TestDiscardOrder_DropOfAnEndedRecoveryAfterItsReplacementReachedTheSessionCountsNothing(t *testing.T) {
 	f, r := liveRecoveryInFlight(t)
 	f.accept(r)
@@ -366,13 +368,21 @@ func TestDiscardOrder_DropOfAnEndedRecoveryAfterItsReplacementReachedTheSessionC
 	expectDown(t, f, live, false, "the live producer once the replacement completed")
 	asked := len(f.snapshots(live))
 
-	f.cat.disabled[live] = true
+	cp, _ := f.checkpoint(1, live)
+	if !cp.After(r.after) {
+		t.Fatal("the checkpoint is not past where the dropped recovery began")
+	}
+	f.cat.setDisabled(live, true)
 	f.m.recoveryDiscarded(sid(1), live, r.requestID)
 	expect(t, f.laneGap(1, live), false, "session 1's gap after the late drop of the ended recovery")
-	delete(f.cat.disabled, live)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expect(t, len(f.snapshots(live)), asked+1, "recoveries of the live producer asked for: its disabled period")
+	expectTime(t, f.lastSnapshot(live).after, cp, "where it starts: the checkpoint at the disable")
+	f.complete(f.lastSnapshot(live), 1)
 	f.runWithAlives(time.Minute)
-	expectDown(t, f, live, false, "the live producer once enabled again")
-	expect(t, len(f.snapshots(live)), asked, "recoveries of the live producer asked for")
+	expectDown(t, f, live, false, "the live producer once its disabled period is recovered")
+	expect(t, len(f.snapshots(live)), asked+1, "recoveries of the live producer asked for")
 }
 
 // Two sessions await the recovery and it times out reaching neither. Its replacement reaches

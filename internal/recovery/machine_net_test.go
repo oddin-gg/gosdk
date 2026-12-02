@@ -864,10 +864,14 @@ func TestNet_ProducerDisabledWhileTheResetWaitsForItsAcceptanceCancelsTheResetOn
 	f.accept(liveReq)
 	expect(t, len(f.out.resets), 0, "resets: the late answer finds no reset to make")
 
-	// enabled again, the net works on the session as before
+	// enabled again, and its disabled period recovered, the net works on the session as before
 	delete(f.cat.disabled, live)
 	f.complete(preReq, 1)
 	f.complete(liveReq, 1)
+	if f.inFlight(live) == 0 || f.inFlight(live) == liveReq.requestID {
+		t.Fatal("no recovery of the live producer's disabled period in flight")
+	}
+	f.complete(f.lastSnapshot(live), 1)
 	after := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(after))
 	expect(t, f.calls(), after+2, "requests: a recovery for each producer again")

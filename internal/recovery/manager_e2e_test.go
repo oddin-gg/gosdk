@@ -1134,3 +1134,35 @@ func TestManager_AliveCarriesTheEnableEpochItWasReceivedIn(t *testing.T) {
 		t.Fatalf("the alive's enable epoch = %d, want 2 (disabled once, enabled once)", got)
 	}
 }
+
+// A client that disables a producer and enables it again between two looks at the clock, as
+// the producer manager counts it: the recovery machine reads the change in the enable epoch
+// before the next message moves the checkpoint, and asks for the disabled period from where the
+// session was.
+func TestManager_DisableAndEnableBetweenTwoTicksAskForTheDisabledPeriod(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	s1 := uuid.New()
+	r.openSession(s1, types.AllMessageInterest)
+	r.alive(liveID)
+	first := r.waitSnapshots(1)[0]
+	r.snapshotComplete(s1, liveID, first.requestID)
+	eventually(t, "the live producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+	r.clock.advance(time.Second)
+	at := r.processed(s1, liveID)
+	r.sync()
+	for _, enabled := range []bool{false, true} {
+		if err := r.pm.SetProducerState(t.Context(), liveID, enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.clock.advance(time.Second)
+	r.processed(s1, liveID)
+	r.tick()
+	second := r.waitSnapshots(2)[1]
+	if second.producer != "live" || second.afterMillis != at.UnixMilli() {
+		t.Fatalf("the recovery of the disabled period: producer %q after %d, want live after %d", second.producer, second.afterMillis, at.UnixMilli())
+	}
+	r.snapshotComplete(s1, liveID, second.requestID)
+	eventually(t, "the live producer up again", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+}
