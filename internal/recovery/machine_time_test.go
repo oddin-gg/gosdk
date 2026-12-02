@@ -1671,6 +1671,40 @@ func TestMachineTime_AliveStampedAheadByMoreThanTheWindowMovesNoRecoveryPastTheP
 	}
 }
 
+// A producer on time with a recovery window of an hour, a client's start set, the queue not
+// bound, an alive on time and then one stamped two hours ahead before the first recovery is
+// asked: the window's start is placed by the earliest clock the alives of the last minute
+// show, not by the last alive's. A start inside the window is asked for as it is, not from
+// the producer's now; one before the window is asked for from the window's start an hour
+// back, not from the producer's now either.
+func TestMachineTime_AliveStampedAheadMovesNoRecoveryStartPastTheWindowAsTheEarliestAliveShowsIt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		startBack time.Duration
+	}{
+		{"start inside the window", 30 * time.Minute},
+		{"start before the window", 90 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFeedWith(t, defaultSettings(), 60)
+			start := f.now().Add(-tc.startBack)
+			f.cat.from[pre] = start
+			f.open(1, all)
+			f.startFeed()
+			f.lost(1)
+			f.alive(pre)
+			f.clock.advance(time.Second)
+			f.aliveOffBy(pre, 2*time.Hour, true)
+			expect(t, len(f.snapshots(pre)), 0, "recoveries while the queue is not bound")
+			f.reopened(1)
+			expect(t, len(f.snapshots(pre)), 1, "recoveries once the queue is bound")
+			// the client's start, or the window's start an hour before the producer's clock
+			want := laterOf(start, f.now().Add(-time.Hour))
+			expectTime(t, f.lastSnapshot(pre).after, want, "the first recovery's start")
+		})
+	}
+}
+
 // One alive stamped more than a day behind the SDK's clock between alives on time is no
 // clock: it enters no offset, and the producer's now for the points and the resume point
 // stay at the producer's clock after each alive, the bad one included.

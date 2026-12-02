@@ -1841,32 +1841,36 @@ func (m *machine) oldestGap(t *track) time.Time {
 // producer's stateful recovery window and capped at the producer's now, but never
 // before the window's start when every alive of the last minute places that after
 // the SDK's clock, a producer ahead of the SDK by more than its window; the zero
-// time asks for a full snapshot. One alive stamped ahead, the last say, places no
-// such start by itself: the cap holds, as it holds the points.
+// time asks for a full snapshot. The window's start is read on the earliest clock
+// the alives of the last minute show (earliestNow), the reading the raise takes
+// too: one alive stamped ahead, the last, say, moves neither the clamp nor the
+// raise forward by itself, so a gap inside the window is asked for from where it
+// began, and the cap holds, as it holds the points.
 func (m *machine) after(t *track, oldestGap time.Time) time.Time {
-	after := oldestGap
-	start, ok := m.windowStart(t)
-	if ok && !after.IsZero() {
-		after = laterOf(after, start)
+	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
+	if window <= 0 || oldestGap.IsZero() {
+		return m.capped(t, oldestGap)
 	}
-	after = m.capped(t, after)
-	if ok && !after.IsZero() {
-		now := m.clock.Now()
-		window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
-		if low := t.earliestNow(now).Add(-window); low.After(now.wall) && after.Before(low) {
-			// a producer's clock ahead of the SDK's by more than its window: the cap at the
-			// SDK's clock would ask from before the window, which the API refuses; the window's
-			// start, as the alives of the minute agree on it, is all there is to ask for, as
-			// for any gap older than the window
-			after = low
-		}
+	now := m.clock.Now()
+	low := t.earliestNow(now).Add(-window)
+	after := m.capped(t, laterOf(oldestGap, low))
+	if low.After(now.wall) && after.Before(low) {
+		// a producer's clock ahead of the SDK's by more than its window: the cap at the
+		// SDK's clock would ask from before the window, which the API refuses; the window's
+		// start, as the alives of the minute agree on it, is all there is to ask for, as
+		// for any gap older than the window
+		after = low
 	}
 	return after
 }
 
 // windowStart is the earliest start a recovery of the producer may have now: the
 // producer's now less its stateful recovery window, by the producer's clock, as the
-// gaps' starts are. Not ok when the producer has no window.
+// gaps' starts are. Not ok when the producer has no window. It reads the last alive's
+// clock (producerNow), the latest the SDK has: the safety net's window checks take it
+// so, as it places the window's start no earlier than the earliest reading
+// (earliestNow) that a recovery's start is clamped with (after), and a reset is
+// refused, never made, when the two disagree.
 func (m *machine) windowStart(t *track) (time.Time, bool) {
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 {

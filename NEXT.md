@@ -1081,7 +1081,10 @@ alive stamped ahead moves no point forward; the cost is a recovery that repeats 
 the lead of a producer whose clock is steadily ahead, and one whose clock every alive of
 the last minute shows ahead by more than its stateful recovery window is asked for from
 the window's start as the earliest of them places it (`track.earliestNow`), which then
-lies after the SDK's clock; one alive stamped ahead places no such start by itself. An alive with no positive timestamp, or stamped more than a
+lies after the SDK's clock; one alive stamped ahead places no such start by itself. The
+clamp to the window reads that same earliest clock (`machine.after`), so the last alive
+stamped ahead moves the window's start no further forward than the raise does: a gap
+inside the window is asked for from where it began, not from the cap. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
 alive taken showed it, moved by any step of the SDK's clock since, is no clock
 (`farClocks.clock`): the actor refuses it where it comes in, counts it and logs a warning
@@ -1096,7 +1099,8 @@ alive is refused is silent to the SDK. The machine takes the alives the actor ha
 clocks; `machine.alive`, the entry the tests drive without the actor, judges them by a gate of
 its own. Ages, lateness, the safety net and
 the order of messages against a request read `producerNow`, the last alive's offset, as
-before. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+before; the net's window checks (`windowStart`) so place the window's start no earlier
+than the clamp does, and where the two readings disagree a reset is refused, never made. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
 recovery of the producer is asked for, an alive that places the producer's clock at the
