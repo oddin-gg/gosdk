@@ -1892,6 +1892,7 @@ func TestMachineTime_ProducerAheadByMoreThanItsWindowIsAskedFromTheWindowsStart(
 	f.aliveOffBy(pre, 90*time.Minute, true)
 	windowStart := f.now().Add(90*time.Minute - 60*time.Minute)
 	expectTime(t, f.lastSnapshot(pre).after, windowStart.Add(windowEdgeMargin), "the recovery's start")
+	expectTime(t, f.m.byID[pre].active.netAfter, windowStart, "the start the net judges, without the margin")
 }
 
 // A producer's clock steadily 60 minutes 10 seconds ahead of the SDK's, a window of an hour,

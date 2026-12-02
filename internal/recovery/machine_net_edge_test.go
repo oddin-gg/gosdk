@@ -241,3 +241,35 @@ func TestNet_RewindInsideTheEdgeMarginOfALateStartsRecoveryIsCheckedAtTheWindowE
 	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
 	expect(t, f.logCount("(a client's rewind) that a recovery after the reset"), 1, "warnings naming the rewind")
 }
+
+// The check at the last acceptance reads the window's start on the last alive's clock
+// (windowStart), not on the earliest clock the alives of the last minute show
+// (earliestNow): a rewind 12 minutes inside the window's edge, and an alive on time and
+// then one stamped five minutes ahead before the last acceptance. By the earliest reading
+// the rewind lies past the ten minutes of the margin, and the reset would be made; by the
+// last alive's, it lies seven minutes inside the edge, and the reset is not made.
+func TestNet_WindowEdgeCheckReadsTheLastAlivesClockNotTheEarliest(t *testing.T) {
+	f := upNetNeverLate(t, 60)
+	f.runFor(70 * time.Minute)
+	f.freshLive()
+	f.processed(1, pre, f.now().Add(-30*time.Minute), 0) // a checkpoint later than the rewind
+	pn := f.m.byID[pre].producerNow(f.clock.Now())
+	rewind := pn.Add(60*time.Second - 60*time.Minute + 12*time.Minute) // 12 minutes inside at the request
+	f.m.rewind(pre, rewind)
+	before := f.calls()
+	expect(t, f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before)), 60, "seconds to the request")
+	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
+	expectTime(t, preReq.after, rewind, "the recovery starts at the rewind")
+	f.accept(preReq)
+	f.clock.advance(time.Second)
+	f.aliveBoth()
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, 5*time.Minute, true)
+	tr := f.m.byID[pre]
+	margin := windowMargin(tr)
+	expect(t, rewind.Before(tr.earliestNow(f.clock.Now()).Add(-time.Hour+margin)), false, "the rewind lies past the margin by the earliest reading")
+	expect(t, rewind.Before(tr.producerNow(f.clock.Now()).Add(-time.Hour+margin)), true, "the rewind lies inside the margin by the last alive's")
+	f.accept(liveReq)
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
+}
