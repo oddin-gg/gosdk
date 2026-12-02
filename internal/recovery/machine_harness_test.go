@@ -63,6 +63,9 @@ type fakeCatalog struct {
 	seen   map[int]bool
 	// unreadable are the producers whose state and epoch cannot be read in one reading.
 	unreadable map[int]bool
+	// flipAfterStateRead toggles a producer after the next reading of its state and epoch,
+	// which still gets the old answer: armed by flipAfterNextStateRead.
+	flipAfterStateRead map[int]bool
 }
 
 // observe counts a change of the producer's state that a read finds.
@@ -86,7 +89,31 @@ func (c *fakeCatalog) enableState(id int) (bool, uint64) {
 	if c.unreadable[id] {
 		return false, unknownEpoch
 	}
-	return !c.disabled[id], c.epochs[id]
+	enabled, epoch := !c.disabled[id], c.epochs[id]
+	if c.flipAfterStateRead[id] {
+		// a client toggles the producer right after the machine's reading of it
+		delete(c.flipAfterStateRead, id)
+		c.flip(id)
+	}
+	return enabled, epoch
+}
+
+// flipAfterNextStateRead arms the toggle of the producer's enabled state after the next
+// reading of its state and epoch: that reading gets the old answer, every later one the new.
+func (c *fakeCatalog) flipAfterNextStateRead(id int) {
+	if c.flipAfterStateRead == nil {
+		c.flipAfterStateRead = map[int]bool{}
+	}
+	c.flipAfterStateRead[id] = true
+}
+
+// flip toggles the producer's enabled state; the change counts in its epoch when a read finds it.
+func (c *fakeCatalog) flip(id int) {
+	if c.disabled[id] {
+		delete(c.disabled, id)
+	} else {
+		c.disabled[id] = true
+	}
 }
 
 // flipAfterNextRead arms the toggle of the producer's enabled state after the next read
@@ -128,11 +155,7 @@ func (c *fakeCatalog) enabled(id int) bool {
 	if c.flipAfterRead[id] {
 		// a client toggles the producer right after the machine's first look at it
 		delete(c.flipAfterRead, id)
-		if answer {
-			c.disabled[id] = true
-		} else {
-			delete(c.disabled, id)
-		}
+		c.flip(id)
 	}
 	return answer
 }

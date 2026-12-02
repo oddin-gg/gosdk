@@ -49,9 +49,10 @@ func (m *machine) tick() {
 	mono := m.mono()
 	m.cancelResetsWaitingForDisabledProducers(mono)
 	for _, t := range m.tracks {
-		// a disable or an enable since the last reading: the gaps of a disabled period
-		m.seeEnabling(t)
-		if !m.catalog.enabled(t.id) {
+		// a disable or an enable since the last reading: the gaps of a disabled period. The
+		// tick goes by this one reading: a second one could find the producer enabled with
+		// that enable not acted on, and judge its silence on the alives before the disable
+		if !m.seeEnabling(t) {
 			// its messages reach no sample: what the net had of its stale window goes
 			m.clearStaleWindows(t)
 			if !t.disabledSeen {
