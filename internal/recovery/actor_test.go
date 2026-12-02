@@ -469,6 +469,34 @@ func TestActor_FirstAlivesJoinedInASlotHoldTheStartWhereTheFirstShowsTheClock(t 
 	}
 }
 
+// A client's start ahead, and the first two alives of a producer joined in one slot while the
+// actor was busy: the first stamped ahead of the SDK's clock, the second, ten seconds later,
+// showing the producer half a minute behind it. The slot asks for the first recovery at once,
+// and it starts, as the session's checkpoint does, at the producer's clock at the first alive's
+// receipt as the second places it, not at the SDK's clock the first alive alone placed it at.
+func TestActor_FirstAlivesJoinedInASlotTakeTheStartBackToTheFirstAsTheLowestPlacesIt(t *testing.T) {
+	r := newActorRigAs(t, func(pm *producer.Manager, clock *fakeClock) {
+		if err := pm.SetProducerRecoveryFromTimestamp(t.Context(), liveID, clock.Now().Wall().Add(59*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	r.startWith(types.AllMessageInterest, 1)
+	r.a.drain()
+	first := r.stamp()
+	r.a.onAlive(liveID, first.Wall().Add(20*time.Second), first, true, 0)
+	r.clock.advance(10 * time.Second)
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-30*time.Second), now, true, 0)
+	r.a.drain()
+	want := first.Wall().Add(-30 * time.Second)
+	a := r.a.machine.byID[liveID].active
+	if a == nil {
+		t.Fatal("the slot asked for no recovery")
+	}
+	expectTime(t, a.after, want, "the first recovery")
+	expectTime(t, r.a.machine.session(sid(1)).lane(liveID).checkpoint, want, "the session's checkpoint")
+}
+
 // An alive is never dropped for want of room: the sample queue full changes
 // nothing for it.
 func TestActor_AliveIsNeverDroppedForWantOfRoom(t *testing.T) {

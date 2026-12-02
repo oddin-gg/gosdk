@@ -931,15 +931,17 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	if t.firstClock.wall.IsZero() {
 		t.firstClock, t.firstPoint = received, point
 	}
-	switch {
-	case first:
+	if first {
 		// the producer's clock is known from now on: a client's start the lanes took
 		// before it, at the SDK's clock, goes back to it should the producer's be behind
 		m.holdLanesAt(t, m.unrecoveredStart(t, point))
-	case !t.everRecovered && t.active == nil:
-		// nothing asked for yet: a later alive that shows the producer's clock behind
-		// what the first showed takes that start back to the producer's clock at the
-		// first, as the offsets known now place it, as the two joined in one slot would
+	}
+	if !t.everRecovered && t.active == nil {
+		// nothing asked for yet: an alive that shows the producer's clock behind what the
+		// first showed takes that start back to the producer's clock at the first, as the
+		// offsets known now place it. So does the first alive handled here when the slot it
+		// was joined in began with another (clockSeen): the lowest of the slot places it
+		// before the request this alive may ask for
 		if at := t.pointNow(t.firstClock); at.Before(t.firstPoint) {
 			t.firstPoint = at
 			m.holdLanesAt(t, m.unrecoveredStart(t, at))
