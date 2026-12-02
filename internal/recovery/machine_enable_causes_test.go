@@ -88,7 +88,9 @@ func TestUpAfterDisabled_UnsubscribedProducerIsUpAtTheTickAfterItsFirstSubscribe
 }
 
 // silentWithItsRecoveryInFlight is the live producer, up, that fell silent, then sent an
-// alive: down for the gap, with its recovery in flight.
+// alive: down for the gap, with its recovery in flight. The alive reaches the session's queue
+// as well as the alive channel, as it does on the feed: a session that took nothing of the
+// producer while its alives flow would be behind them, late, and owe a recovery of its own.
 func silentWithItsRecoveryInFlight(t *testing.T) (*feed, snapshotRequest) {
 	t.Helper()
 	f := upWith(t, all)
@@ -96,6 +98,7 @@ func silentWithItsRecoveryInFlight(t *testing.T) (*feed, snapshotRequest) {
 	f.advance(25 * time.Second)
 	expectDown(t, f, live, true, "the silent live producer")
 	f.alive(live)
+	f.sessionAlive(1, live)
 	if f.inFlight(live) == 0 {
 		t.Fatal("no recovery of the silent live producer in flight")
 	}
