@@ -1395,7 +1395,8 @@ func (w *world) checkOwed() {
 			case !l.start().After(o.gen):
 			case l.gap != nil && !l.gap.from.After(o.gen):
 			case tr.gap != nil && !tr.gap.from.After(o.gen):
-			case l.disabledSet && !l.disabledFrom.After(o.gen):
+			case w.disabled[o.producer] && l.disabledSet && !l.disabledFrom.After(o.gen):
+				// a disabled start covers only while the producer is disabled: its enable is a gap
 			default:
 				w.fail("1 owed or covered", "s%d lost L%d of %d (generated %s, due since step %d): no start of its lane is at or before it (start %s, late %v)",
 					s.n, o.seq, o.producer, fmtTime(o.gen), o.dueAt, fmtTime(l.start()), l.lateSet)
