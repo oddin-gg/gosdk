@@ -1862,3 +1862,40 @@ func TestDelay_WaitingDelayGapIsNotAskedForOnceItsLaneTurnedQuietBetweenTwoTicks
 }
 
 func maxInactivityOf(f *feed) time.Duration { return f.m.settings.maxInactivity }
+
+// A session's lane takes its last live message, a recovery that another session's loss asked
+// for completes and moves the lane's checkpoint past that take (its snapshot was empty), and
+// the lane takes nothing more while alives flow: it turns quiet, and the feed closes before
+// the next look at the clock would have kept where it was late from. The close looks itself:
+// the published resume point goes back to the checkpoint the lane had at its last take, as
+// the look at the clock would have taken it.
+func TestDelay_LaneTurnedQuietSinceTheLastTickTakesTheResumePointBackAtTheClose(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.clock.advance(5 * time.Second)
+	lastTake := f.now()
+	f.processed(1, pre, lastTake, 0)
+	f.processed(2, pre, lastTake, 0)
+	f.clock.advance(time.Second)
+	f.lost(2)
+	f.reopened(2)
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1, 2)
+	f.processed(2, pre, f.now(), 0)
+	cp, _ := f.checkpoint(1, pre)
+	expect(t, cp.After(lastTake), true, "the completion moved the lane's checkpoint past its last take")
+	// no tick: alives on the alive channel, session 1 quiet, session 2 taking
+	for range 3 {
+		f.clock.advance(8 * time.Second)
+		f.alive(pre)
+		f.processed(2, pre, f.now(), 0)
+	}
+	expect(t, f.m.quiet(f.m.byID[pre], f.m.session(sid(1)).lane(pre), f.m.mono()), true, "session 1's lane quiet")
+	f.m.beginClosing()
+	f.m.publishResumePoints()
+	got, _ := f.out.lastPoint(pre)
+	expect(t, got.After(lastTake), false, "the resume point at the close "+fmtTime(got)+" after the lane's last take "+fmtTime(lastTake))
+}

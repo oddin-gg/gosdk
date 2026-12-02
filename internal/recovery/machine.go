@@ -420,6 +420,9 @@ func (m *machine) close() {
 // The resets that wait for the API are cancelled: an acceptance still queued is
 // handled as the recovery's, and drops nothing, since a reset then would take what
 // the shutdown is about to settle.
+//
+// A lane that has turned quiet since the last look at the clock keeps where it was late
+// from, as the next look would have kept it (quietAtClose).
 func (m *machine) beginClosing() {
 	m.closing = true
 	mono := m.mono()
@@ -427,6 +430,24 @@ func (m *machine) beginClosing() {
 		if s.pending != nil {
 			m.cancelReset(s, mono)
 		}
+		m.quietAtClose(s, mono)
+	}
+}
+
+// quietAtClose keeps where each lane of the session that has turned quiet since the last
+// look at the clock was late from, as that look would (checkDelay): the close comes before
+// the next, and the published point goes back to it.
+func (m *machine) quietAtClose(s *session, mono time.Duration) {
+	if !m.bound(s) {
+		return
+	}
+	for _, l := range s.lanes {
+		t := m.byID[l.producer]
+		if t == nil || !m.catalog.enabled(t.id) || !m.quiet(t, l, mono) {
+			continue
+		}
+		genuine := mono-l.lastAt-s.replayed.until(l.lastAt, mono) > m.settings.maxInactivity
+		m.lateFound(t, l, l.checkpointAt(l.lastAt), mono, genuine)
 	}
 }
 
