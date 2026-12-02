@@ -1339,21 +1339,25 @@ func (m *machine) markDownForGaps(t *track) {
 }
 
 // gapCause is what opened the gaps that keep the producer down: the producer's own gap
-// first, then the lanes' in the order of the sessions. A gap a reset of a queue opened
-// stands for the reset until a recovery has reached the session, whatever joined it.
+// first, then a gap a reset of a queue opened in any session's lane, which stands for the
+// reset until a recovery has reached the session, whatever joined it, then the lanes' in the
+// order of the sessions.
 func (m *machine) gapCause(t *track) statusCause {
 	if t.gap != nil {
 		return t.gap.cause
 	}
+	cause, found := causeRecoveryDiscarded, false
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && l.gap != nil && !l.gap.pendingReset {
 			if l.gap.afterReset {
 				return causeSafetyNetReset
 			}
-			return l.gap.cause
+			if !found {
+				cause, found = l.gap.cause, true
+			}
 		}
 	}
-	return causeRecoveryDiscarded
+	return cause
 }
 
 // settle says the machine has handled every delivery the session took before taken, on the

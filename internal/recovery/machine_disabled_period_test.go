@@ -632,3 +632,34 @@ func TestDisabledPeriod_TheResumePointMovesOnOnceTheDisabledPeriodIsRecovered(t 
 			fmtTime(point), fmtTime(cp))
 	}
 }
+
+// Enabled again with one session's gap of a reset still open, the producer is down for the
+// reset, whichever session comes first: the reset's gap stands until a recovery has reached the
+// session.
+func TestDisabledPeriod_EnableKeepsTheCauseOfAnotherSessionsResetGap(t *testing.T) {
+	f := newNet(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	before := f.calls()
+	if f.stale(2, oldAge, 5*time.Minute, f.untilAsked(before)) < 0 {
+		t.Fatal("the net did not ask for the reset of session 2")
+	}
+	f.accept(f.lastSnapshot(pre))
+	f.resetDone()
+	f.complete(f.lastSnapshot(pre), 1, 2)
+	if g := f.m.session(sid(2)).lane(live).gap; g == nil || !g.afterReset {
+		t.Fatal("session 2 has no gap of the reset of the live producer")
+	}
+	if g := f.m.session(sid(1)).lane(live).gap; g != nil {
+		t.Fatal("session 1 has a gap of the live producer before the enable")
+	}
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectDown(t, f.feed, live, true, "the live producer enabled again")
+	expect(t, f.lastStatus(live).cause, causeSafetyNetReset, "why it is down")
+	expect(t, f.lastStatus(live).cause.reason(), types.ProcessingQueueDelayViolationProducerStatusReason, "the reason the client is told")
+}
