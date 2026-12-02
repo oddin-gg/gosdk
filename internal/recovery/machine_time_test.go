@@ -1578,6 +1578,38 @@ func TestMachineTime_OffsetHoldsThePointsBackForAMinuteOnly(t *testing.T) {
 	expectTime(t, tr.pointNow(f.stamp()), f.now(), "past the minute, no alive since")
 }
 
+// One alive stamped at the epoch's first millisecond between alives on time: an offset that
+// places the producer's now further behind than its recovery window, against the clock the
+// last alive shows, is no clock a recovery could use, so once the next alive on time has
+// come it holds no point back, and the resume point follows the session again at once, not
+// a minute later.
+func TestMachineTime_AliveStampedFarBehindHoldsNoPointPastTheNextAlive(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(5 * time.Second)
+	f.alive(pre)
+	f.live(1, pre, 0)
+	f.clock.advance(time.Second)
+	epoch := time.UnixMilli(1)
+	f.m.alive(pre, epoch, aliveMark(epoch, f.stamp()), f.stamp(), true)
+	f.clock.advance(time.Second)
+	f.alive(pre)
+	f.live(1, pre, 0)
+	expectTime(t, f.m.byID[pre].pointNow(f.stamp()), f.now(), "the producer's now for the points")
+	got, _ := f.resume(pre)
+	expectTime(t, got, f.now(), "the resume point")
+}
+
+// An offset within the producer's recovery window behind the last alive's still holds the
+// points back for its minute: an alive an hour behind, then one on time.
+func TestMachineTime_AliveFarBehindWithinTheWindowHoldsThePointsBack(t *testing.T) {
+	f := upWith(t, all)
+	f.clock.advance(5 * time.Second)
+	f.aliveOffBy(pre, -time.Hour, true)
+	f.clock.advance(time.Second)
+	f.alive(pre)
+	expectTime(t, f.m.byID[pre].pointNow(f.stamp()), f.now().Add(-time.Hour), "the producer's now for the points")
+}
+
 // The offsets kept are those of the last minute: older ones go at the next alive.
 func TestMachineTime_OffsetsOlderThanAMinuteAreNotKept(t *testing.T) {
 	f := upWith(t, all)

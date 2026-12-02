@@ -3499,6 +3499,10 @@ func (t *track) producerNow(at Stamp) time.Time {
 // (clockOffset.notAhead). So an alive stamped ahead moves no point forward by
 // itself, the alives before it hold it, and a producer's clock that runs ahead of
 // the SDK's places no point there: the SDK's clock is the one it trusts for that.
+// An earlier alive whose clock lies further behind the last alive's than the
+// producer's stateful recovery window holds nothing back: a stamp so far off, a
+// bad value, is no clock a recovery could start from, and would rest the points
+// there for the whole of offsetWindow. A producer with no window bounds nothing.
 // Ages and lateness are judged by producerNow, the producer's clock as
 // its last alive shows it, not by this: they compare two readings of that one
 // clock. Before the first alive it is the SDK's wall clock.
@@ -3506,10 +3510,13 @@ func (t *track) pointNow(at Stamp) time.Time {
 	if !t.hasAlive {
 		return at.wall
 	}
-	offset := t.offset.notAhead(at)
+	last := t.offset.notAhead(at)
+	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
+	offset := last
 	for _, o := range t.recentOffsets {
-		if at.mono-o.at <= offsetWindow {
-			offset = max(offset, o.offset.notAhead(at))
+		held := o.offset.notAhead(at)
+		if at.mono-o.at <= offsetWindow && (window <= 0 || held-last <= window) {
+			offset = max(offset, held)
 		}
 	}
 	return at.wall.Add(-offset)
