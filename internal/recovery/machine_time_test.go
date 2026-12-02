@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1599,15 +1600,88 @@ func TestMachineTime_AliveStampedFarBehindHoldsNoPointPastTheNextAlive(t *testin
 	expectTime(t, got, f.now(), "the resume point")
 }
 
-// An offset within the producer's recovery window behind the last alive's still holds the
-// points back for its minute: an alive an hour behind, then one on time.
-func TestMachineTime_AliveFarBehindWithinTheWindowHoldsThePointsBack(t *testing.T) {
-	f := upWith(t, all)
+// An alive an hour behind, then one on time: the offset still holds the points back for its
+// minute, however the producer's recovery window compares with it.
+func TestMachineTime_AliveAnHourBehindHoldsThePointsBack(t *testing.T) {
+	for _, window := range []int{30, statefulWindow} {
+		f := newFeedWith(t, defaultSettings(), window)
+		f.open(1, all)
+		f.startFeed()
+		f.bothUp(1)
+		f.clock.advance(5 * time.Second)
+		f.aliveOffBy(pre, -time.Hour, true)
+		f.clock.advance(time.Second)
+		f.alive(pre)
+		expectTime(t, f.m.byID[pre].pointNow(f.stamp()), f.now().Add(-time.Hour),
+			"the producer's now for the points, window "+strconv.Itoa(window)+" minutes")
+	}
+}
+
+// A producer steadily two hours behind with a recovery window of an hour, two alives on its
+// clock, then one stamped at the SDK's clock: that alive alone moves no point ahead of the
+// producer's clock. Neither the point, nor the checkpoint of a session opened then, nor the
+// recovery its lost queue asks for passes the producer's clock.
+func TestMachineTime_AliveOnTheSDKsClockAfterAlivesFarBehindMovesNoPointAhead(t *testing.T) {
+	const behind = 2 * time.Hour
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.aliveOffBy(pre, -behind, true)
+	f.complete(f.lastSnapshot(pre), 1)
 	f.clock.advance(5 * time.Second)
-	f.aliveOffBy(pre, -time.Hour, true)
-	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, -behind, true)
+	f.clock.advance(5 * time.Second)
+	f.m.alive(pre, f.now(), aliveMark(f.now(), f.stamp()), f.stamp(), true)
+	producerNow := f.now().Add(-behind)
+	expectTime(t, f.m.byID[pre].pointNow(f.stamp()), producerNow, "the producer's now for the points")
+	if got, _ := f.resume(pre); got.After(producerNow) {
+		t.Fatalf("resume point %s after the producer's clock %s", fmtTime(got), fmtTime(producerNow))
+	}
+	f.open(2, all)
+	if cp := laneOf(f, 2, pre).checkpoint; cp.After(producerNow) {
+		t.Fatalf("checkpoint of a session opened now %s after the producer's clock %s", fmtTime(cp), fmtTime(producerNow))
+	}
+	f.lost(2)
+	f.reopened(2)
+	for _, r := range f.snapshots(pre)[1:] {
+		if r.after.After(producerNow) {
+			t.Fatalf("recovery from %s after the producer's clock %s", fmtTime(r.after), fmtTime(producerNow))
+		}
+	}
+}
+
+// One alive stamped more than a day behind the SDK's clock between alives on time is no
+// clock: it enters no offset, and the producer's now for the points and the resume point
+// stay at the producer's clock after each alive, the bad one included.
+func TestMachineTime_AliveStampedMoreThanADayBehindIsNoClock(t *testing.T) {
+	f := upWith(t, all)
+	check := func(what string) {
+		t.Helper()
+		f.live(1, pre, 0)
+		expectTime(t, f.m.byID[pre].pointNow(f.stamp()), f.now(), what+": the producer's now for the points")
+		got, _ := f.resume(pre)
+		expectTime(t, got, f.now(), what+": the resume point")
+	}
+	f.clock.advance(5 * time.Second)
 	f.alive(pre)
-	expectTime(t, f.m.byID[pre].pointNow(f.stamp()), f.now().Add(-time.Hour), "the producer's now for the points")
+	check("on time")
+	kept := len(f.m.byID[pre].recentOffsets)
+	f.clock.advance(5 * time.Second)
+	f.aliveOffBy(pre, -(farBehind + time.Millisecond), true)
+	check("more than a day behind")
+	expect(t, len(f.m.byID[pre].recentOffsets), kept, "offsets kept after the alive more than a day behind")
+	f.clock.advance(5 * time.Second)
+	f.alive(pre)
+	check("on time again")
+}
+
+// A day behind the SDK's clock is still a clock; a millisecond more is not.
+func TestClockSample_ADayBehindIsTheBound(t *testing.T) {
+	now := Stamp{wall: time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)}
+	expect(t, clockSample(now.wall.Add(-farBehind), now), true, "a day behind")
+	expect(t, clockSample(now.wall.Add(-farBehind-time.Millisecond), now), false, "a day and a millisecond behind")
+	expect(t, clockSample(now.wall.Add(time.Hour), now), true, "an hour ahead")
+	expect(t, clockSample(time.UnixMilli(0), Stamp{wall: time.UnixMilli(1)}), false, "at the epoch")
 }
 
 // The offsets kept are those of the last minute: older ones go at the next alive.

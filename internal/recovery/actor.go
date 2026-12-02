@@ -160,6 +160,9 @@ type actorCounters struct {
 	strayCompletions  atomic.Uint64
 	unhandledAtClose  atomic.Uint64
 	factsHandledTotal atomic.Uint64
+	// alivesRefused counts the alives of the alive channel that show no producer's
+	// clock (clockSample).
+	alivesRefused atomic.Uint64
 }
 
 const (
@@ -385,7 +388,21 @@ func (a *recoveryActor) start() { a.postEssential(factStart{}) }
 // ever handled before such a fact posted before it. The alives of one producer keep
 // their order; the alives of different producers, which touch no common state, may
 // be handled in another order than they were posted.
+//
+// An alive that shows no producer's clock (clockSample) is refused here, counted and
+// logged: the machine would ignore it, and joined in a slot as its latest it would
+// take the place of an alive the machine needs.
 func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received Stamp, subscribed bool, epoch uint64) {
+	if !clockSample(generatedAt, received) {
+		n := a.counters.alivesRefused.Add(1)
+		// the first, then one in a thousand: a producer whose clock is off sends one every few seconds
+		if n == 1 || n%1000 == 0 {
+			a.logger.WithField("producer_id", producerID).Warnf(
+				"An alive stamped %s, received at %s, shows no producer's clock and is ignored; %d so far",
+				generatedAt.UTC().Format(time.RFC3339Nano), received.wall.UTC().Format(time.RFC3339Nano), n)
+		}
+		return
+	}
 	alive := aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed, epoch: epoch}
 	a.essentialMu.Lock()
 	if a.closed {

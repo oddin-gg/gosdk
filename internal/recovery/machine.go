@@ -879,9 +879,11 @@ func (m *machine) notSeen(s *session, mono time.Duration) {
 // alive is an alive from the SDK's own alive channel: the producer is there. It
 // measures the producer's clock offset and alive interval; subscribed, it is the
 // point everything before was sent; unsubscribed, the producer has stopped
-// sending since the last one that was. One without a positive timestamp is
-// ignored: as the producer's clock it would put the producer's now at or before
-// the epoch, and every recovery and resume point capped at it with it.
+// sending since the last one that was. One that shows no producer's clock
+// (clockSample), with no positive timestamp or stamped more than farBehind
+// behind the SDK's clock, is ignored: as the producer's clock it would put the
+// producer's now that far back, and every recovery and resume point capped at it
+// with it.
 //
 // markAt is what the safe point is taken from: generatedAt, or the producer's now
 // at receipt when the alive is stamped ahead of it, and no later than pointNow at
@@ -902,7 +904,7 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	if t == nil || !m.catalog.enabled(t.id) {
 		return
 	}
-	if !validStamp(generatedAt) {
+	if !clockSample(generatedAt, received) {
 		return
 	}
 	m.downForWhatIsMissing(t)
@@ -992,7 +994,7 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 		return
 	}
 	t := m.known(producerID)
-	if t == nil || !m.catalog.enabled(t.id) || !validStamp(generatedAt) {
+	if t == nil || !m.catalog.enabled(t.id) || !clockSample(generatedAt, received) {
 		return
 	}
 	offset := measureOffset(generatedAt, received)
@@ -1784,8 +1786,11 @@ func (m *machine) oldestGap(t *track) time.Time {
 
 // after is where a recovery starts: the oldest open gap, clamped to the
 // producer's stateful recovery window and capped at the producer's now, but never
-// before the window's start, which a producer ahead of the SDK by more than its
-// window would put it; the zero time asks for a full snapshot.
+// before the window's start when that lies after the SDK's clock, where a producer
+// ahead of the SDK by more than its window would put it; the zero time asks for a
+// full snapshot. A window's start before the SDK's clock that the cap still lies
+// before is the last alive's clock running ahead of the alives of the minute, an
+// alive stamped ahead say: the cap holds, as it holds the points.
 func (m *machine) after(t *track, oldestGap time.Time) time.Time {
 	after := oldestGap
 	start, ok := m.windowStart(t)
@@ -1793,7 +1798,7 @@ func (m *machine) after(t *track, oldestGap time.Time) time.Time {
 		after = laterOf(after, start)
 	}
 	after = m.capped(t, after)
-	if ok && !after.IsZero() && after.Before(start) {
+	if ok && !after.IsZero() && after.Before(start) && start.After(m.clock.Now().wall) {
 		// a producer's clock ahead of the SDK's by more than its window: the cap at the
 		// SDK's clock would ask from before the window, which the API refuses; the window's
 		// start is all there is to ask for, as for any gap older than the window
@@ -3301,6 +3306,19 @@ func (m *machine) mono() time.Duration { return m.clock.Now().mono }
 // stamped with none, or with a time before the epoch, moves nothing.
 func validStamp(at time.Time) bool { return at.UnixMilli() > 0 }
 
+// farBehind is how far behind the SDK's clock an alive may be stamped and still show
+// the producer's clock: a day. Beyond, the stamp is a bad value, as one at the epoch is.
+const farBehind = 24 * time.Hour
+
+// clockSample reports whether an alive generated at generatedAt and received at
+// received shows the producer's clock: its stamp is a time (validStamp), and no more
+// than farBehind behind the SDK's clock at its receipt. One that does not is no
+// clock sample: it enters no offset, so the points ignore it, and it moves nothing
+// else.
+func clockSample(generatedAt time.Time, received Stamp) bool {
+	return validStamp(generatedAt) && received.wall.Sub(generatedAt) <= farBehind
+}
+
 // futureSkew is how far ahead of the SDK's wall clock a timestamp may be and
 // still count as the producer's clock being a little fast.
 const futureSkew = time.Minute
@@ -3499,24 +3517,19 @@ func (t *track) producerNow(at Stamp) time.Time {
 // (clockOffset.notAhead). So an alive stamped ahead moves no point forward by
 // itself, the alives before it hold it, and a producer's clock that runs ahead of
 // the SDK's places no point there: the SDK's clock is the one it trusts for that.
-// An earlier alive whose clock lies further behind the last alive's than the
-// producer's stateful recovery window holds nothing back: a stamp so far off, a
-// bad value, is no clock a recovery could start from, and would rest the points
-// there for the whole of offsetWindow. A producer with no window bounds nothing.
-// Ages and lateness are judged by producerNow, the producer's clock as
+// An alive stamped more than farBehind behind the SDK's clock is no clock sample
+// (clockSample) and never among them: a bad value, it would rest the points there
+// for the whole of offsetWindow. Ages and lateness are judged by producerNow, the producer's clock as
 // its last alive shows it, not by this: they compare two readings of that one
 // clock. Before the first alive it is the SDK's wall clock.
 func (t *track) pointNow(at Stamp) time.Time {
 	if !t.hasAlive {
 		return at.wall
 	}
-	last := t.offset.notAhead(at)
-	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
-	offset := last
+	offset := t.offset.notAhead(at)
 	for _, o := range t.recentOffsets {
-		held := o.offset.notAhead(at)
-		if at.mono-o.at <= offsetWindow && (window <= 0 || held-last <= window) {
-			offset = max(offset, held)
+		if at.mono-o.at <= offsetWindow {
+			offset = max(offset, o.offset.notAhead(at))
 		}
 	}
 	return at.wall.Add(-offset)

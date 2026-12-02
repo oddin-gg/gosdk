@@ -442,6 +442,36 @@ func TestActor_AliveWithoutAPositiveStampJoinedInASlotStaysOutOfTheClocks(t *tes
 	expectTime(t, tr.pointNow(now), now.Wall(), "the producer's now for the points")
 }
 
+// An alive stamped more than a day behind the SDK's clock is refused where it comes in and
+// counted: on its own, it enters no offset; joined in a slot after an alive on time, it does
+// not take that alive's place, which the machine still handles.
+func TestActor_AliveStampedMoreThanADayBehindIsRefusedAndCounted(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	tr := r.a.machine.byID[liveID]
+	kept := len(tr.recentOffsets)
+	r.clock.advance(time.Second)
+	now := r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-farBehind-time.Millisecond), now, true, 0)
+	r.a.drain()
+	expect(t, len(tr.recentOffsets), kept, "offsets kept after the alive more than a day behind")
+	expectTime(t, tr.pointNow(r.stamp()), r.stamp().Wall(), "the producer's now for the points")
+	expect(t, r.a.counters.alivesRefused.Load(), uint64(1), "alives refused")
+
+	r.clock.advance(time.Second)
+	onTime := r.stamp()
+	r.postAlive(liveID, true)
+	r.clock.advance(time.Second)
+	now = r.stamp()
+	r.a.onAlive(liveID, now.Wall().Add(-farBehind-time.Millisecond), now, true, 0)
+	r.a.drain()
+	expect(t, tr.lastAliveAt, onTime.mono, "the last alive the machine handled")
+	expectTime(t, tr.pointNow(r.stamp()), r.stamp().Wall(), "the producer's now for the points, joined")
+	expect(t, r.a.counters.alivesRefused.Load(), uint64(2), "alives refused")
+}
+
 // A client's start ahead, and the first two alives of a producer half a minute behind the
 // SDK's clock joined in one slot while the actor was busy: the lanes take the producer's
 // clock as the first of them shows it, as they do when each alive is handled on its own,
