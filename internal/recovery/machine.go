@@ -457,9 +457,10 @@ func (m *machine) quietAtClose(s *session, mono time.Duration) {
 // further (backTo, by producer): the start the client set, and the mark of an alive,
 // whichever alive it is, since an unsubscribed alive opens its gap from the safe point
 // there is, a subscribed alive left before it moves that safe point, and with none the
-// gap starts from the alive's own mark. Nothing else left can take a point back: a
-// session opened among them starts from the point there is, and a lost queue from a
-// checkpoint. The rule gives the point the facts would, or an earlier one: it is never
+// gap starts from the alive's own mark; and where a lost or replaced queue would open
+// its lanes' gaps (lossStart), which a completion that moved a checkpoint past a delivery
+// not reported yet puts before both. Nothing else left can take a point back: a session
+// opened among them starts from the point there is. The rule gives the point the facts would, or an earlier one: it is never
 // later than handling them would have made it, and where it cannot tell it goes
 // earlier, as every point only goes back once the feed is closing. A producer with no
 // point published, because the feed never started or no session received it, keeps the

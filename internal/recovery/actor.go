@@ -862,7 +862,8 @@ func (a *recoveryActor) publishResumePoints(f fact) {
 // forward; one of them can open a gap that takes a point back, and the client
 // reads the point at shutdown to resume from), within finishWait and the
 // close's deadline. What is left takes the points back to where it could have
-// taken them at the furthest. The requests nobody has answered yet are refused,
+// taken them at the furthest: a start the client set, an alive's mark, and where a
+// queue's loss would open its lanes' gaps. The requests nobody has answered yet are refused,
 // the machine is closed, and nothing posted after is taken.
 func (a *recoveryActor) finish() {
 	a.essentialMu.Lock()
@@ -895,6 +896,12 @@ func (a *recoveryActor) finish() {
 				for _, alive := range f.slot.inOrder() {
 					earliest(f.producer, aliveMark(alive.generatedAt, alive.received))
 				}
+			case factChannelLost:
+				a.lossStartsOf(f.session, earliest)
+			case factResetDone:
+				if f.replaced {
+					a.lossStartsOf(f.session, earliest)
+				}
 			}
 		}
 		a.guard(func() {
@@ -903,6 +910,20 @@ func (a *recoveryActor) finish() {
 		})
 	}
 	a.closeMachine()
+}
+
+// lossStartsOf tells earliest where a loss of the session's queue would open each of its
+// lanes' gaps (machine.lossStart): a loss left unhandled at the close takes the point back
+// there, as handling it would, before the published point and the last subscribed alive
+// when a completion has moved the checkpoint past a delivery not reported yet.
+func (a *recoveryActor) lossStartsOf(session uuid.UUID, earliest func(int, time.Time)) {
+	s := a.machine.session(session)
+	if s == nil {
+		return
+	}
+	for _, l := range s.lanes {
+		earliest(l.producer, a.machine.lossStart(s, l))
+	}
 }
 
 // finishEssential handles the queued essential facts until the deadline; it

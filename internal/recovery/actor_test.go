@@ -1448,6 +1448,56 @@ func TestActor_StartTheClientSetAndLeftUnhandledAtTheCloseTakesThePointBackToIt(
 	}
 }
 
+// A completion moves session 1's checkpoint while a delivery it took is not reported yet,
+// and its channel's loss is left unhandled at the close: handled, the loss would open the
+// lane's gap at the checkpoint the lane had before the completion (lossStart), earlier than
+// the published point and the last subscribed alive; left, it takes the point back there as
+// well.
+func TestActor_ChannelLossLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapWouldStart(t *testing.T) {
+	run := func(finishWait time.Duration) (point, want time.Time) {
+		r := newActorRig(t)
+		blockRecoveryPosts(r)
+		r.startWith(types.AllMessageInterest, 1, 2)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		first := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.clock.advance(5 * time.Second)
+		taken := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.drainAll()
+		want = taken.Wall()
+		// a subscribed alive a second on, then session 2's queue is lost, and its recovery
+		// goes out a second later
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		r.clock.advance(time.Second)
+		r.a.handle(factChannelLost{session: sid(2), gen: 1})
+		r.a.handle(factChannelReopened{session: sid(2), gen: 2})
+		r.a.drain()
+		second := r.a.machine.byID[liveID].active.requestID
+		// session 1 takes a delivery it does not report yet, then the marker
+		r.clock.advance(time.Second)
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.finishWait = finishWait
+		r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+		r.closeBeforeRunning()
+		return r.timestampForRecovery(liveID), want
+	}
+	handled, want := run(2 * time.Second)
+	if handled.After(want) {
+		t.Fatalf("handled, the point = %v, want no later than %v", handled, want)
+	}
+	unhandled, want := run(0)
+	if unhandled.After(want) {
+		t.Fatalf("left unhandled, the point = %v, want no later than %v as when it is handled", unhandled, want)
+	}
+}
+
 // The close's own deadline bounds what the actor spends on the facts it holds: with it
 // past, nothing is handled and the points are taken back.
 func TestActor_CloseDeadlineBoundsWhatTheActorHandlesAsItCloses(t *testing.T) {
