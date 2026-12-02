@@ -372,11 +372,16 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) *lane {
 //
 // Before the start, nothing: the start gives every lane its seed, and the first reading after
 // it the disabled start of a producer still disabled.
+//
+// The epoch has moved when the last good reading's differs from the registration's: a failed
+// registration reading has unknownEpoch, which is no producer's, and so has moved. Both cases
+// that owe the gap have a good reading (epochKnown): the machine's at the lane, or with that one
+// failed, an earlier one.
 func (m *machine) missedToggle(t *track, l *lane, registered enableReading, read, enabled bool) {
 	if !m.started {
 		return
 	}
-	moved := read && (registered.epoch == unknownEpoch || !t.epochKnown || t.epochSeen != registered.epoch)
+	moved := read && t.epochSeen != registered.epoch
 	switch {
 	case t.epochUnread && moved && t.epochKnown && t.enabledSeen, !t.epochUnread && enabled && moved:
 		from := l.start()
