@@ -1802,6 +1802,28 @@ func TestDelay_GapOfAnotherCauseIsAskedForInsideTheInterval(t *testing.T) {
 	expect(t, f.m.mono() < tr.delayNotBefore, true, "inside the interval")
 }
 
+// A gap of the producer's own, which an unsubscribed alive opens, beside a lane's delay gap
+// that waits for the interval, is asked for as soon as the ordinary rules allow: the
+// delay gap that lateness alone opened does not hold it back.
+func TestDelay_ProducerGapBesideAWaitingDelayGapIsAskedForInsideTheInterval(t *testing.T) {
+	f, _ := lateLane(t)
+	tr := f.m.byID[pre]
+	f.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	f.refuse(f.lastSnapshot(pre))
+	l := laneOf(f, 1, pre)
+	expect(t, l.gap != nil && l.gap.onlyLate, true, "the delay gap waits")
+	f.advance(6 * time.Second) // past the ordinary backoff
+	f.alive(pre)
+	f.advance(time.Second)
+	before := len(f.snapshots(pre))
+	expect(t, f.m.delayHeld(tr, f.m.mono()), true, "the delay gap alone is held for the interval")
+	f.unsubscribed(pre)
+	expect(t, len(f.snapshots(pre)), before+1, "the producer's gap is asked for at once")
+	expect(t, f.m.mono() < tr.delayNotBefore, true, "inside the interval")
+}
+
 // A late delivery taken before several recoveries of the producer completed, handled after
 // them, starts where the session was before it, not at the checkpoint the first completion
 // left; also past the completions a lane keeps apart, and after an alive held behind it.
