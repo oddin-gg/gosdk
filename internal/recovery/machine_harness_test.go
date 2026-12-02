@@ -125,6 +125,22 @@ func (c *fakeCatalog) flipAfterNextRead(id int) {
 	c.flipAfterRead[id] = true
 }
 
+// registration reads every producer's enabled state as a session registers, as the actor's
+// catalog does (enableReadings), with no toggle armed for the machine's readings set off.
+func (c *fakeCatalog) registration() map[int]enableReading {
+	readings := map[int]enableReading{}
+	for _, p := range c.list {
+		id := p.ID()
+		c.observe(id)
+		if c.unreadable[id] {
+			readings[id] = enableReading{epoch: unknownEpoch}
+			continue
+		}
+		readings[id] = enableReading{enabled: !c.disabled[id], epoch: c.epochs[id]}
+	}
+	return readings
+}
+
 func newFakeCatalog(window int) *fakeCatalog {
 	return &fakeCatalog{
 		list: []types.Producer{
@@ -410,10 +426,16 @@ func (f *feed) open(n int, interest types.MessageInterest) {
 }
 
 // openAt opens session n with the reading of the clock the caller took before
-// binding the session's queue.
+// binding the session's queue, and the producers' enabled states read now.
 func (f *feed) openAt(n int, interest types.MessageInterest, at Stamp) {
+	f.openRegistered(n, interest, at, f.cat.registration())
+}
+
+// openRegistered opens session n with the readings of the clock and of the producers' enabled
+// states the caller took as the session registered, before it could take anything.
+func (f *feed) openRegistered(n int, interest types.MessageInterest, at Stamp, registered map[int]enableReading) {
 	f.opened = append(f.opened, n)
-	f.m.sessionOpened(sid(n), interest, at)
+	f.m.sessionOpened(sid(n), interest, at, registered)
 	// the first queue is bound, which the transport reports as it does a replacement
 	f.m.channelReopened(sid(n), f.gen(n))
 }

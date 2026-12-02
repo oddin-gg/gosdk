@@ -1166,3 +1166,60 @@ func TestManager_DisableAndEnableBetweenTwoTicksAskForTheDisabledPeriod(t *testi
 	r.snapshotComplete(s1, liveID, second.requestID)
 	eventually(t, "the live producer up again", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
 }
+
+// factGate holds the actor inside its handling until released, so that what is posted meanwhile
+// queues behind it. Tests only.
+type factGate struct{ entered, release chan struct{} }
+
+func (factGate) isFact() {}
+
+// A session registers while the actor is busy with a fact posted before it, the live producer
+// recovered and received by no other session. The client disables the producer and enables it
+// again before the actor gets to the session's open: the fact ahead of it reads the enable with
+// no session to give a gap to. The open carries the reading the registration took, so the
+// session's lane still gets a gap, and what it dropped is asked for.
+func TestManager_ASessionWhoseOpenIsQueuedBehindAnEnableGetsTheDisabledPeriod(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	a := r.mgr.actor()
+	a.setBeforeHandle(func(f fact) {
+		switch f := f.(type) {
+		case factBarrier:
+			close(f.done)
+		case factGate:
+			close(f.entered)
+			<-f.release
+		}
+	})
+	s1, s2 := uuid.New(), uuid.New()
+	r.openSession(s1, types.AllMessageInterest)
+	r.alive(liveID)
+	first := r.waitSnapshots(1)[0]
+	r.snapshotComplete(s1, liveID, first.requestID)
+	eventually(t, "the live producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+	r.mgr.OnFeedSessionGone(s1)
+	r.sync()
+	r.clock.advance(time.Second)
+	gate := factGate{entered: make(chan struct{}), release: make(chan struct{})}
+	a.postEssential(gate)
+	<-gate.entered
+	r.alive(liveID) // queued ahead of the session's open
+	opened := r.clock.Now().Wall()
+	r.openSession(s2, types.AllMessageInterest)
+	for _, enabled := range []bool{false, true} {
+		if err := r.pm.SetProducerState(t.Context(), liveID, enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(gate.release)
+	r.sync()
+	r.clock.advance(time.Second)
+	r.alive(liveID)
+	second := r.waitSnapshots(2)[1]
+	if second.producer != "live" || second.afterMillis > opened.UnixMilli() {
+		t.Fatalf("the recovery of what the session dropped: producer %q after %d, want live after no later than %d",
+			second.producer, second.afterMillis, opened.UnixMilli())
+	}
+	r.snapshotComplete(s2, liveID, second.requestID)
+	eventually(t, "the live producer up again", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+}

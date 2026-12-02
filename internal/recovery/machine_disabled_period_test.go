@@ -916,3 +916,93 @@ func TestDisabledPeriod_ALateStartSetBeforeALongDisableIsKept(t *testing.T) {
 	expectCalls(t, f, live, 2, "at the first alive since the enable")
 	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts: where the session was late from")
 }
+
+// A session registers while the producer, recovered before, has no other session; its open is
+// queued behind an alive. The client disables the producer, the session drops a live message,
+// and the client enables it again, all before the alive is handled: that alive reads the enable
+// with no lane to give a gap to. The session's lane, made after it, is judged by the reading
+// taken at the registration: the epoch has moved since, so the lane gets a gap from where it
+// opened, and the dropped message is asked for.
+func TestDisabledPeriod_ASessionWhoseOpenIsHandledAfterAnEnableAlreadyReadGetsAGap(t *testing.T) {
+	for _, disabledAtRegistration := range []bool{false, true} {
+		t.Run("disabled at the registration "+strconv.FormatBool(disabledAtRegistration), func(t *testing.T) {
+			f := upWith(t, all)
+			f.runWithAlives(30 * time.Second)
+			f.close(1)
+			if disabledAtRegistration {
+				f.cat.setDisabled(live, true)
+				f.advance(time.Second)
+			}
+			at, registered := f.stamp(), f.cat.registration()
+			f.cat.setDisabled(live, true)
+			f.clock.advance(time.Second)
+			dropped := f.now() // a live message the new session dropped
+			f.cat.setDisabled(live, false)
+			f.clock.advance(time.Second)
+			asked := len(f.snapshots(live))
+			f.alive(live)
+			expectCalls(t, f, live, asked, "at the alive that read the enable with no session receiving the producer")
+			f.openRegistered(2, all, at, registered)
+			f.alive(live)
+			expectCalls(t, f, live, asked+1, "once the session's open is handled")
+			if after := f.lastSnapshot(live).after; after.After(dropped) {
+				t.Fatalf("the recovery starts at %s, after the message dropped at %s", fmtTime(after), fmtTime(dropped))
+			}
+			expectDown(t, f, live, true, "the live producer with the session's gap open")
+			expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
+			f.complete(f.lastSnapshot(live), 2)
+			expectDown(t, f, live, false, "the live producer once the session's gap is recovered")
+		})
+	}
+}
+
+// A session whose registration and open read the same epoch, the producer enabled, gets no gap:
+// nothing changed in between that it could have dropped.
+func TestDisabledPeriod_ASessionOpenedWithNoToggleSinceItsRegistrationGetsNoGap(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.complete(f.lastSnapshot(live), 1)
+	asked := len(f.snapshots(live))
+	at, registered := f.stamp(), f.cat.registration()
+	f.clock.advance(time.Second)
+	f.openRegistered(2, all, at, registered)
+	f.runWithAlives(time.Minute)
+	expectCalls(t, f, live, asked, "a minute after the session opened")
+	if g := f.m.session(sid(2)).lane(live).gap; g != nil {
+		t.Fatal("the session has a gap of the live producer")
+	}
+	expectDown(t, f, live, false, "the live producer")
+}
+
+// As above, but the machine's reading at the open fails: the last good reading, which acted on
+// the enable with no lane there, says the epoch moved since the registration with the producer
+// enabled, so the lane gets its gap now; the next good reading shows no change, and would
+// forget a disabled start remembered for the failed one.
+func TestDisabledPeriod_ASessionWhoseOpenReadsNothingAfterAnEnableAlreadyReadGetsAGap(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.close(1)
+	at, registered := f.stamp(), f.cat.registration()
+	f.cat.setDisabled(live, true)
+	f.clock.advance(time.Second)
+	dropped := f.now() // a live message the new session dropped
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	asked := len(f.snapshots(live))
+	f.alive(live)
+	f.cat.unreadable = map[int]bool{live: true}
+	f.openRegistered(2, all, at, registered)
+	delete(f.cat.unreadable, live)
+	f.advance(time.Second)
+	f.alive(live)
+	expectCalls(t, f, live, asked+1, "once the session's open is handled and the state read again")
+	if after := f.lastSnapshot(live).after; after.After(dropped) {
+		t.Fatalf("the recovery starts at %s, after the message dropped at %s", fmtTime(after), fmtTime(dropped))
+	}
+	f.complete(f.lastSnapshot(live), 2)
+	expectDown(t, f, live, false, "the live producer once the session's gap is recovered")
+}

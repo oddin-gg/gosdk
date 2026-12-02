@@ -783,7 +783,7 @@ func (a *recoveryActor) handle(f fact) {
 	m := a.machine
 	switch f := f.(type) {
 	case factOpened:
-		m.sessionOpening(f.session, f.interest, f.at)
+		m.sessionOpening(f.session, f.interest, f.at, f.registered)
 	case factClosed:
 		m.sessionClosed(f.session)
 	case factStart:

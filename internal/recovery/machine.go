@@ -263,13 +263,22 @@ func newMachine(
 
 // ---- the lifecycle
 
+// enableReading is a producer's enabled state and enable epoch in one reading, the epoch
+// unknownEpoch for a reading that failed.
+type enableReading struct {
+	enabled bool
+	epoch   uint64
+}
+
 // sessionOpened registers a session whose queue is bound, before or after
 // start. A session whose interest has a lane gets one for every producer it
 // covers. openedAt is a reading of the clock taken by the caller before the
 // session's queue is bound, so no message in the queue is older than the
-// lane's checkpoint.
-func (m *machine) sessionOpened(id uuid.UUID, interest types.MessageInterest, openedAt Stamp) {
-	m.openSession(id, interest, openedAt, true)
+// lane's checkpoint; registered is the reading of each producer's enabled state the
+// caller took then too, before the session could drop a delivery of a disabled producer
+// (missedToggle). A producer it has no reading of counts as one whose reading failed.
+func (m *machine) sessionOpened(id uuid.UUID, interest types.MessageInterest, openedAt Stamp, registered map[int]enableReading) {
+	m.openSession(id, interest, openedAt, registered, true)
 }
 
 // sessionOpening registers a session whose queue is not bound yet, as
@@ -277,11 +286,11 @@ func (m *machine) sessionOpened(id uuid.UUID, interest types.MessageInterest, op
 // recovery of theirs is sent, until channelReopened says the queue is bound. A
 // recovery asked for before would send its snapshot to a queue that does not
 // exist, and its snapshot_complete with it.
-func (m *machine) sessionOpening(id uuid.UUID, interest types.MessageInterest, openedAt Stamp) {
-	m.openSession(id, interest, openedAt, false)
+func (m *machine) sessionOpening(id uuid.UUID, interest types.MessageInterest, openedAt Stamp, registered map[int]enableReading) {
+	m.openSession(id, interest, openedAt, registered, false)
 }
 
-func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, openedAt Stamp, bound bool) {
+func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, openedAt Stamp, registered map[int]enableReading, bound bool) {
 	if m.session(id) != nil {
 		m.log.Warnf("Session %s opened twice; the second is ignored", id)
 		return
@@ -296,7 +305,11 @@ func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, open
 	}
 	for _, t := range m.tracks {
 		if interest.IsProducerInScope(t.producer) {
-			m.addLane(s, t, openedAt)
+			// one reading decides: it acts on a change for the lanes there are, and the new
+			// lane is judged by it against the reading taken at the registration
+			enabled := m.seeEnabling(t)
+			l := m.addLane(s, t, openedAt)
+			m.missedToggle(t, l, registered[t.id], enabled)
 		}
 	}
 	for _, l := range s.lanes {
@@ -316,20 +329,57 @@ func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, open
 // recovery could bring; its checkpoint is that reading of the producer's clock
 // at openedAt, as a point may be placed at it (pointNow), the reading taken
 // before the session's queue was bound.
-func (m *machine) addLane(s *session, t *track, openedAt Stamp) {
+func (m *machine) addLane(s *session, t *track, openedAt Stamp) *lane {
 	l := &lane{producer: t.id}
 	s.lanes = append(s.lanes, l)
 	if !m.started {
-		return
+		return l
 	}
 	if !t.everRecovered {
 		l.gap = m.openGap(nil, m.seedAt(t, openedAt), false, causeSessionOpened)
 		l.checkpoint = l.gap.from
 		// a producer that is up with a recovery to make is down until it is made
 		m.markDown(t, causeSessionOpened)
-		return
+		return l
 	}
 	l.checkpoint = t.pointNow(openedAt)
+	return l
+}
+
+// missedToggle judges a lane the session got after its registration, whose consumer may have
+// taken deliveries since and dropped those of a disabled producer, by the reading of the
+// producer's enabled state taken at the registration (registered) and the machine's reading
+// at the lane (enabled, the one seeEnabling just took). A disable and an enable since the
+// registration may have been read before the lane was there, by a fact queued ahead of the
+// session's: they are acted on for the lanes there were, and the new lane is owed its own gap.
+//
+//   - The epoch has moved since the registration, or the registration's reading failed, and
+//     the producer reads enabled: the session may have dropped what the producer sent while it
+//     was disabled, and the lane gets a gap from where it opened, as at an enable (enabledAgain).
+//   - The producer reads disabled: the lane's start is its disabled start, as for any lane of a
+//     producer disabled (rememberMissingDisabledStarts), and the enable asks from it.
+//   - The machine's reading failed: the lane remembers its start as for a reading that fails
+//     (rememberDisabledStarts), and the next good reading decides; but a change since the
+//     registration that the last good reading had already acted on, with the producer enabled,
+//     owes the gap now, as no later reading shows it again.
+//
+// Before the start, nothing: the start gives every lane its seed, and the first reading after
+// it the disabled start of a producer still disabled.
+func (m *machine) missedToggle(t *track, l *lane, registered enableReading, enabled bool) {
+	if !m.started {
+		return
+	}
+	moved := registered.epoch == unknownEpoch || !t.epochKnown || t.epochSeen != registered.epoch
+	switch {
+	case t.epochUnread && moved && t.epochKnown && t.enabledSeen, !t.epochUnread && enabled && moved:
+		from := l.start()
+		l.gap = m.openGap(l.gap, from, false, causeEnabledAgain)
+		l.lose(from)
+		m.log.Infof("Producer %d enabled again since a session registered: what the session dropped meanwhile is asked for", t.id)
+		m.markDown(t, m.gapCause(t))
+	case !enabled:
+		l.disabledSet, l.disabledFrom = true, l.start()
+	}
 }
 
 // sessionClosed removes a session: it leaves the checkpoints and the

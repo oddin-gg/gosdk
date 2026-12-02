@@ -79,6 +79,19 @@ func (c *actorCatalog) enableState(id int) (bool, uint64) {
 	return enabled, epoch
 }
 
+// enableReadings reads the enabled state of every producer of the interest, as a session of
+// it registers: off the actor's goroutine, from the producer manager only.
+func (c *actorCatalog) enableReadings(interest types.MessageInterest) map[int]enableReading {
+	readings := make(map[int]enableReading, len(c.list))
+	for _, p := range c.list {
+		if interest.IsProducerInScope(p) {
+			enabled, epoch := c.enableState(p.ID())
+			readings[p.ID()] = enableReading{enabled: enabled, epoch: epoch}
+		}
+	}
+	return readings
+}
+
 func (c *actorCatalog) recoveryFrom(id int) time.Time {
 	if at, ok := c.seeds[id]; ok {
 		return at
