@@ -304,7 +304,7 @@ func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, open
 		m.log.Warnf("Session %s opened twice; the second is ignored", id)
 		return
 	}
-	s := &session{id: id, interest: interest, lost: !bound}
+	s := &session{id: id, interest: interest, lost: !bound, openedAt: openedAt, registered: registered}
 	m.sessions = append(m.sessions, s)
 	if !hasLane(interest) {
 		// a client's alive-only session receives no producer's messages: no
@@ -3755,6 +3755,11 @@ func (m *machine) known(producerID int) *track {
 
 // addTrack starts tracking a producer, and gives every session that receives it
 // a lane.
+//
+// After the start, the lanes go by one reading of the producer's enabled state and epoch,
+// taken after the reading of the clock they start at: the first reading, where the count
+// starts, which acts on no lane yet. Each lane is then judged against the reading its
+// session took as it registered (learnedLate).
 func (m *machine) addTrack(producer types.Producer) *track {
 	t := &track{
 		id:            producer.ID(),
@@ -3766,13 +3771,60 @@ func (m *machine) addTrack(producer types.Producer) *track {
 	}
 	m.tracks = append(m.tracks, t)
 	m.byID[t.id] = t
+	// a session already open has its queue bound: the lane starts now, as read before the
+	// producer's state, so nothing the session drops after that reading is before the lane
+	at := m.clock.Now()
+	enabled := false
+	if m.started {
+		enabled = m.seeEnabling(t)
+	}
 	for _, s := range m.sessions {
 		if hasLane(s.interest) && s.interest.IsProducerInScope(producer) {
-			// a session already open has its queue bound: the lane starts now
-			m.addLane(s, t, m.clock.Now())
+			l := m.addLane(s, t, at)
+			m.learnedLate(t, s, l, enabled)
 		}
 	}
 	return t
+}
+
+// learnedLate judges a lane the session gets when the machine learns its producer, after the
+// session registered. The session took nothing of the producer the machine has heard of, but
+// it may have dropped what the producer sent while the client had it disabled: a dropped
+// delivery reaches the machine as no fact, and the machine had no track to give a gap to.
+// The lane starts no later than where the session registered (its openedAt, as a point may
+// be placed at it), unless the reading the session took as it registered and the machine's
+// reading now (enabled, the one addTrack took) show the producer enabled all along: both read
+// enabled, with the same epoch. Then the session dropped nothing, and the lane keeps the seed
+// it got, as any lane of a producer that has not recovered: a session registered long before
+// is not asked from its registration for every producer the machine learns late.
+//
+// A producer the registration has no reading of, or whose reading failed then or now, may have
+// been disabled since: the lane starts from where the session registered. A producer that
+// reads disabled, or whose reading failed, gives the lane its start as its disabled start, as
+// rememberMissingDisabledStarts and rememberDisabledStarts would, and the enable asks from it.
+// The start is a loss (lose): a start the client sets before the first recovery does not
+// move it.
+//
+// Before the start, nothing: the start gives every lane its seed, and the first reading after
+// it the disabled start of a producer disabled, as for the lanes of every producer.
+func (m *machine) learnedLate(t *track, s *session, l *lane, enabled bool) {
+	if !m.started {
+		return
+	}
+	registered, read := s.registered[t.id]
+	throughout := read && registered.enabled && registered.epoch != unknownEpoch &&
+		enabled && t.epochKnown && !t.epochUnread && t.epochSeen == registered.epoch
+	if !throughout && l.gap != nil {
+		// the lane has the gap of a producer that has not recovered (addLane), from its seed
+		from := earlierOf(l.start(), t.pointNow(s.openedAt))
+		l.checkpoint = earlierOf(l.checkpoint, from)
+		l.gap.from = earlierOf(l.gap.from, from)
+		l.lose(from)
+		m.log.Infof("Producer %d learned after session %s registered: what the session may have dropped since is asked for", t.id, s.id)
+	}
+	if !enabled {
+		l.disabledSet, l.disabledFrom = true, l.start()
+	}
 }
 
 // laneOf is the session, the track and the session's lane of a producer, nil for
@@ -4137,6 +4189,12 @@ func (t *track) offsetAt(at Stamp) time.Duration {
 type session struct {
 	id       uuid.UUID
 	interest types.MessageInterest
+	// openedAt is the reading of the clock the session took as it registered, before its queue
+	// was bound, and registered the reading of each producer's enabled state it took then: what
+	// a lane it gets later, when the machine learns its producer (addTrack), is judged by
+	// (learnedLate).
+	openedAt   Stamp
+	registered map[int]enableReading
 	// lanes are the producers it receives.
 	lanes []*lane
 	// lost says its channel was lost, or has not been bound yet, and no queue

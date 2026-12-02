@@ -1157,3 +1157,109 @@ func TestDisabledPeriod_AnEnableUnreadAtTheNetsTriggerHoldsTheNetBack(t *testing
 	f.accept(f.lastSnapshot(live))
 	expect(t, len(f.out.resets), 1, "resets asked for once the net's recoveries were accepted")
 }
+
+// lateFeed is a feed whose catalog has the live producer but had not activated it when the
+// machine was made: the machine learns it from the first fact about it, an alive say, and the
+// sessions already open get their lanes of it then. The first recovery of a producer that has
+// not recovered starts an initial snapshot interval of five minutes back.
+func lateFeed(t *testing.T) *feed {
+	t.Helper()
+	f := withSettings(t, func(s *recoverySettings) { s.initialSnapshot = 5 * time.Minute })
+	f.cat.hidden = map[int]bool{live: true}
+	f.m = newMachine(f.cat, f.m.settings, f.out, f.clock, f.m.log, f.m.nextID)
+	return f
+}
+
+// A session registers while the machine has no track of the live producer, and the producer
+// is disabled at the registration, or toggled since. The session drops what the producer sends
+// while it is disabled, and none of that reaches the machine. Ten minutes later the client has
+// it enabled, and its first alive has the machine learn it: the session's new lane starts where
+// the session registered, not five minutes back from now, so the first recovery asks for what
+// the session dropped. A producer the registration has no reading of may have been disabled
+// since, and starts there too. One enabled all along at both readings was dropped by nobody: its
+// lane keeps the seed, five minutes back, and the session is not asked from its registration for
+// a producer the machine learns late.
+func TestDisabledPeriod_AProducerLearnedAfterTheRegistrationStartsNoLaterThanTheRegistration(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// before is what the client does before the registration, between is after it, while the
+		// session drops what the producer sends
+		before, between func(f *feed)
+		// noReading leaves the producer out of the registration's readings
+		noReading bool
+		// fromRegistration says the lane starts where the session registered, not at the seed
+		fromRegistration bool
+	}{
+		{"disabled at the registration", func(f *feed) { f.cat.setDisabled(live, true) }, nil, false, true},
+		{"toggled since the registration", nil, func(f *feed) {
+			f.cat.setDisabled(live, true)
+			f.clock.advance(time.Minute)
+			f.cat.setDisabled(live, false)
+		}, false, true},
+		{"no reading at the registration", func(f *feed) { f.cat.setDisabled(live, true) }, nil, true, true},
+		{"enabled all along", nil, nil, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := lateFeed(t)
+			if c.before != nil {
+				c.before(f)
+			}
+			at, registered := f.stamp(), f.cat.registration()
+			if c.noReading {
+				delete(registered, live)
+			}
+			f.openRegistered(1, all, at, registered)
+			f.startFeed()
+			f.alive(pre)
+			f.complete(f.lastSnapshot(pre), 1)
+			if f.m.byID[live] != nil {
+				t.Fatal("the machine tracks the live producer before a fact about it")
+			}
+			f.withAlivesOf(time.Minute, pre)
+			if c.between != nil {
+				c.between(f)
+			}
+			f.withAlivesOf(9*time.Minute, pre)
+			f.cat.setDisabled(live, false)
+			f.clock.advance(time.Second)
+			f.alive(live)
+			expectCalls(t, f, live, 1, "at the live producer's first alive")
+			want := f.now().Add(-5 * time.Minute)
+			if c.fromRegistration {
+				want = at.wall
+			}
+			expectTime(t, f.lastSnapshot(live).after, want, "where the first recovery of the live producer starts")
+			f.complete(f.lastSnapshot(live), 1)
+			expectDown(t, f, live, false, "the live producer once its first recovery completed")
+		})
+	}
+}
+
+// As above, the producer disabled at the registration, but the machine learns it from a message
+// the session took just before the client disabled it again, handled after that: the reading at
+// the new track finds it disabled, so the lane's disabled start is where the session registered,
+// and the enable asks from there, though the message moved the checkpoint on.
+func TestDisabledPeriod_AProducerLearnedWhileDisabledKeepsTheRegistrationAsItsDisabledStart(t *testing.T) {
+	f := lateFeed(t)
+	f.cat.setDisabled(live, true)
+	at, registered := f.stamp(), f.cat.registration()
+	f.openRegistered(1, all, at, registered)
+	f.startFeed()
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.withAlivesOf(8*time.Minute, pre)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	taken := f.now()
+	f.cat.setDisabled(live, true)
+	f.processed(1, live, taken, 0)
+	if f.m.byID[live] == nil {
+		t.Fatal("the machine did not learn the live producer from the message")
+	}
+	f.withAlivesOf(5*time.Minute, pre)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.alive(live)
+	expectCalls(t, f, live, 1, "at the live producer's first alive since the enable")
+	expectTime(t, f.lastSnapshot(live).after, at.wall, "where the recovery starts: where the session registered")
+}
