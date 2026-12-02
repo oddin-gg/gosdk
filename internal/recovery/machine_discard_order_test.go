@@ -212,7 +212,8 @@ func olderGapClosedNewerSessionAwaited(t *testing.T) (*feed, snapshotRequest) {
 // Session 2 drops the recovery while the producer is disabled; the fact that ends the recovery
 // (its channel lost, its deadline at an enabled tick, the API's refusal) is handled before or
 // after the report. Either way session 2 is left a gap from where the recovery started, the
-// producer is down for it, and the replacement asks from there.
+// producer is down for it, and the replacement asks from there; a report handled once the
+// producer can be asked for asks at once.
 func TestDiscardOrder_DropHandledAfterTheRecoveryEndedIsTheSameAsBefore(t *testing.T) {
 	for _, ending := range []string{"channel lost", "timed out", "refused"} {
 		for _, dropFirst := range []bool{true, false} {
@@ -252,6 +253,13 @@ func TestDiscardOrder_DropHandledAfterTheRecoveryEndedIsTheSameAsBefore(t *testi
 				}
 				expect(t, f.laneGap(2, live), true, "session 2's gap")
 				expectTime(t, f.laneGapFrom(2, live), r.after, "where session 2's gap starts")
+				if !dropFirst {
+					// the producer is enabled and can be asked for: the report asks at once,
+					// with no failure and no backoff, not at a later tick
+					expect(t, f.inFlight(live) != 0 && f.inFlight(live) != r.requestID, true,
+						"the replacement in flight at the report, before the clock moves")
+					expect(t, f.m.byID[live].failures, 0, "failures in a row")
+				}
 				f.advance(time.Second)
 				expectDown(t, f, live, true, "the live producer")
 				if f.lastSnapshot(live).requestID == r.requestID {
