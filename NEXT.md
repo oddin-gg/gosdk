@@ -1076,7 +1076,15 @@ the lead of a producer whose clock is steadily ahead. Ages, lateness, the safety
 the order of messages against a request read `producerNow`, the last alive's offset, as
 before. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
-known (`holdLanesAt`), so a start in the producer's future is never kept. The producers' clocks are trusted to run steadily, ahead of the SDK's or behind it:
+known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
+recovery of the producer is asked for, a later alive that places the producer's clock at
+the first alive earlier takes them back to it, and with no start set an initial snapshot
+interval is counted back from the producer's clock there (`unrecoveredStart`). Every
+time.Time the machine compares is wall time only: the stamps are made so (`stampOf`) and
+the client's start is taken so, as Go's monotonic reading in a time.Time from time.Now
+would compare two of them by itself, against the wall clock after a step; durations
+between events, a completed handle's grace period included, read the stamps' monotonic
+side. The producers' clocks are trusted to run steadily, ahead of the SDK's or behind it:
 a step back or a jump forward is an operational fault, not handled, as the feed is
 trusted to stamp its messages.
 A session's
