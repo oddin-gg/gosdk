@@ -1941,12 +1941,14 @@ func (m *machine) accepted(t *track, a *active, arrived time.Duration) {
 // a backlog reach past a recovery window.
 func (m *machine) lastAcceptance(s *session, p *pendingReset, mono time.Duration) {
 	// the catalog changes while the actor runs: every check below is made on this one
-	// reading of it. A producer enabled after it is treated as one enabled during the
-	// reset: reset marks it down, its lane has the reset's gap, and its recovery is
-	// asked for once the reset is done.
+	// reading of it, which reconciles the enable epoch first (seeEnabling): a disable and an
+	// enable since the last reading open the gap of the disabled period, which the net's
+	// recovery in flight does not cover, and the open-gap check below vetoes the reset. A
+	// producer enabled after it is treated as one enabled during the reset: reset marks it
+	// down, its lane has the reset's gap, and its recovery is asked for once the reset is done.
 	enabledAt := make(map[int]bool, len(s.lanes))
 	for _, l := range s.lanes {
-		enabledAt[l.producer] = m.catalog.enabled(l.producer)
+		enabledAt[l.producer] = m.seeEnabling(m.byID[l.producer])
 	}
 	enabled := func(id int) bool { return enabledAt[id] }
 	for _, l := range s.lanes {
@@ -2805,9 +2807,12 @@ func (m *machine) producerDisabled(t *track) {
 // message or an alive a session finished, a completion, which also brings the producer up,
 // and a start the client sets, which can move the seed), by every request, so that none goes
 // out without the gap it has to cover, by every bring-up (markUp), so that the producer is not
-// told up with a disabled period not recovered, and by the tick, at least once a second. So the lanes'
-// starts at a change are where they were when the client made it, or earlier: whatever moved
-// them since the last reading was taken before the change.
+// told up with a disabled period not recovered, by the safety net's last acceptance, so that
+// the gap of a disabled period vetoes the reset as any open gap does, by a session's open, whose
+// new lanes it judges against the reading taken as the session registered (missedToggle), and
+// by the tick, at least once a second. So the lanes' starts at a change are where they were when
+// the client made it, or earlier: whatever moved them since the last reading was taken before
+// the change.
 //
 // A reading that fails after the start says nothing of a change, and may come after one: each
 // lane remembers its start then as at a disable, before whatever read it moves the lane, and
