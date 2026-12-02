@@ -964,8 +964,10 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 }
 
 // clockSeen records the producer's clock as an alive the actor joined with others
-// shows it, among the offsets of the last minute that the points read (pointNow): the
-// alive itself, if the machine is given it, is handled by alive. One the machine would
+// shows it, among the offsets of the last minute that the points read (pointNow), and,
+// before the machine has handled an alive of the producer, holds the lanes at the
+// producer's now at its receipt (holdLanesAt): the alive itself, if the machine is given
+// it, is handled by alive. One the machine would
 // ignore is ignored here too, and a producer the catalog does not have is counted by
 // alive alone.
 func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stamp) {
@@ -976,7 +978,15 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 	if t == nil || !m.catalog.enabled(t.id) || !validStamp(generatedAt) {
 		return
 	}
-	t.recentOffsets = recentOffsets(t.recentOffsets, measureOffset(generatedAt, received), received.mono)
+	offset := measureOffset(generatedAt, received)
+	t.recentOffsets = recentOffsets(t.recentOffsets, offset, received.mono)
+	if !t.hasAlive {
+		// the producer's clock is known from this alive's receipt on, not from the later one
+		// of the slot that alive handles: a client's start the lanes took before it goes back
+		// to the producer's now at this receipt, as alive would take it back had this one
+		// been handled on its own
+		m.holdLanesAt(t, received.wall.Add(-offset.notAhead(received)))
+	}
 }
 
 // processed says a session has finished a message of the producer. A live one

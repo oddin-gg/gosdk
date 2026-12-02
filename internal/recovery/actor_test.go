@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -429,7 +430,7 @@ func TestActor_AliveWithoutAPositiveStampJoinedInASlotStaysOutOfTheClocks(t *tes
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	now := r.stamp()
-	r.a.onAlive(liveID, time.UnixMilli(0), now, true)
+	r.a.onAlive(liveID, time.UnixMilli(0), now, true, 0)
 	r.clock.advance(time.Second)
 	r.postAlive(liveID, true)
 	r.a.drain()
@@ -439,6 +440,33 @@ func TestActor_AliveWithoutAPositiveStampJoinedInASlotStaysOutOfTheClocks(t *tes
 	}
 	now = r.stamp()
 	expectTime(t, tr.pointNow(now), now.Wall(), "the producer's now for the points")
+}
+
+// A client's start ahead, and the first two alives of a producer half a minute behind the
+// SDK's clock joined in one slot while the actor was busy: the lanes take the producer's
+// clock as the first of them shows it, as they do when each alive is handled on its own,
+// not as the second, ten seconds later, would place it.
+func TestActor_FirstAlivesJoinedInASlotHoldTheStartWhereTheFirstShowsTheClock(t *testing.T) {
+	for _, joined := range []bool{true, false} {
+		r := newActorRigAs(t, func(pm *producer.Manager, clock *fakeClock) {
+			if err := pm.SetProducerRecoveryFromTimestamp(t.Context(), liveID, clock.Now().Wall().Add(59*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		})
+		r.startWith(types.AllMessageInterest, 1)
+		r.a.drain()
+		first := r.stamp()
+		r.a.onAlive(liveID, first.Wall().Add(-30*time.Second), first, true, 0)
+		if !joined {
+			r.a.drain()
+		}
+		r.clock.advance(10 * time.Second)
+		now := r.stamp()
+		r.a.onAlive(liveID, now.Wall().Add(-30*time.Second), now, true, 0)
+		r.a.drain()
+		cp := r.a.machine.session(sid(1)).lane(liveID).checkpoint
+		expectTime(t, cp, first.Wall().Add(-30*time.Second), "the session's checkpoint, joined "+strconv.FormatBool(joined))
+	}
 }
 
 // An alive is never dropped for want of room: the sample queue full changes
