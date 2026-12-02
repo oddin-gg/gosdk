@@ -265,7 +265,7 @@ func newMachine(
 		eventRecoveries: make(map[int]*eventActive),
 	}
 	for _, producer := range catalog.producers() {
-		m.addTrack(producer)
+		m.addTrack(producer, clock.Now())
 	}
 	return m
 }
@@ -636,7 +636,14 @@ func (m *machine) rewind(producerID int, to time.Time, at Stamp) {
 	if !m.started {
 		return
 	}
-	t := m.known(producerID)
+	// a producer the machine learns from the client's start: its lanes take the start capped
+	// at the producer's now as the client set it, as reseed caps it, and not as the machine
+	// handles it, which they would read the start the client stored at, with nothing left
+	// for reseed to change
+	t := m.byID[producerID]
+	if t == nil {
+		t = m.learn(producerID, at)
+	}
 	if t == nil {
 		return
 	}
@@ -3826,14 +3833,21 @@ func (m *machine) awaited(t *track) map[uuid.UUID]bool {
 }
 
 // known is the track of a producer; one the machine has not seen before is
-// added from the catalog, and one the catalog does not have is counted and
-// ignored.
+// added from the catalog, its lanes starting now (learn), and one the catalog does
+// not have is counted and ignored.
 func (m *machine) known(producerID int) *track {
 	if t := m.byID[producerID]; t != nil {
 		return t
 	}
+	return m.learn(producerID, m.clock.Now())
+}
+
+// learn adds the track of a producer the machine has not seen before from the catalog, its
+// lanes starting at the reading at (addTrack), taken before the machine reads anything for
+// it; one the catalog does not have is counted and ignored.
+func (m *machine) learn(producerID int, at Stamp) *track {
 	if producer, ok := m.catalog.producer(producerID); ok {
-		return m.addTrack(producer)
+		return m.addTrack(producer, at)
 	}
 	m.counters.unknownProducers++
 	// the first, then one in a thousand: a feed of such a producer would flood the log
@@ -3847,12 +3861,15 @@ func (m *machine) known(producerID int) *track {
 // a lane.
 //
 // After the start, the lanes go by one reading of the producer's enabled state and epoch,
-// taken after the reading of the clock they start at: the first reading, where the count
+// taken after the reading of the clock they start at, at: the first reading, where the count
 // starts, which acts on no lane yet. Each lane is then judged against the reading its
-// session took as it registered (learnedLate). With no alive of the producer yet, the lane
-// is placed at the SDK's clock (pointNow), which the producer's first alive takes back to
-// its own (placedUnclocked).
-func (m *machine) addTrack(producer types.Producer) *track {
+// session took as it registered (learnedLate). A session already open has its queue bound:
+// the lane starts at at, the reading taken before the producer's state and before anything
+// the machine is handling of the producer, so nothing the session drops after that reading
+// is before the lane. With no alive of the producer yet, the lane is placed at the SDK's
+// clock at at (pointNow), which the producer's first alive takes back to its own
+// (placedUnclocked).
+func (m *machine) addTrack(producer types.Producer, at Stamp) *track {
 	t := &track{
 		id:            producer.ID(),
 		producer:      producer,
@@ -3863,9 +3880,6 @@ func (m *machine) addTrack(producer types.Producer) *track {
 	}
 	m.tracks = append(m.tracks, t)
 	m.byID[t.id] = t
-	// a session already open has its queue bound: the lane starts now, as read before the
-	// producer's state, so nothing the session drops after that reading is before the lane
-	at := m.clock.Now()
 	enabled := false
 	if m.started {
 		enabled = m.seeEnabling(t)

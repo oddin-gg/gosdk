@@ -1431,6 +1431,47 @@ func TestDisabledPeriod_AStartTheClientSetsBeforeTheProducersClockIsKnownIsCappe
 	}
 }
 
+// The client's start is the first fact about the live producer: the machine learns it from the
+// start, which the client set a little ahead, and its lanes take it capped at the producer's now
+// as the client set it, not as the machine handles the start. The session registered with the
+// producer enabled, and it stays so until the start is handled: the lane keeps the start. A
+// message the producer sent after the client set the start, still in the session's queue when
+// the client disables the producer, is dropped, and the enable asks for it, also with the
+// producer's clock two minutes behind the SDK's.
+func TestDisabledPeriod_AStartThatIsTheFirstFactAboutAProducerIsCappedAtItsNowAsItWasSet(t *testing.T) {
+	for _, lag := range []time.Duration{0, 2 * time.Minute} {
+		t.Run(fmt.Sprintf("%s behind", lag), func(t *testing.T) {
+			f := lateFeed(t)
+			f.open(1, all)
+			f.startFeed()
+			f.alive(pre)
+			f.complete(f.lastSnapshot(pre), 1)
+			f.clock.advance(time.Second)
+			set := f.stamp()
+			to := set.wall.Add(50 * time.Second)
+			// the setter stores the start before the machine handles it
+			f.cat.from[live] = to
+			f.clock.advance(3 * time.Second)
+			queued := f.now().Add(-lag) // sent after the start was set, still in the session's queue
+			f.clock.advance(2 * time.Second)
+			f.m.rewind(live, to, set)
+			if f.m.byID[live] == nil {
+				t.Fatal("the machine did not learn the live producer from the start")
+			}
+			f.cat.setDisabled(live, true)
+			f.advance(time.Second)
+			f.withAlivesOf(time.Minute, pre)
+			f.cat.setDisabled(live, false)
+			f.clock.advance(time.Second)
+			f.aliveBehind(live, lag)
+			expectCalls(t, f, live, 1, "at the live producer's first alive")
+			if after := f.lastSnapshot(live).after; after.After(queued) {
+				t.Fatalf("the recovery starts at %s, after the message sent at %s and dropped", fmtTime(after), fmtTime(queued))
+			}
+		})
+	}
+}
+
 // longDisableAndEnable disables the live producer for two minutes, with the prematch producer's
 // alives meanwhile, enables it again, and hands the machine the first alive of the live producer
 // since the enable, on the alive channel: the machine reads the enable there. The session has
