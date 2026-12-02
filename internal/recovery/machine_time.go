@@ -389,7 +389,8 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		if quiet && m.bound(s) {
 			// what the session spent on replayed messages meanwhile explains that much of
 			// the silence, the one it is on now included
-			genuine := mono-l.lastAt-s.replayed.until(l.lastAt, mono) > limit
+			since := l.silentSince(t)
+			genuine := mono-since-s.replayed.until(since, mono) > limit
 			m.lateFound(t, l, l.checkpointAt(l.lastAt), mono, genuine)
 		}
 		switch {
@@ -477,9 +478,19 @@ func (m *machine) dropLateStart(l *lane) {
 }
 
 // quiet reports whether the lane has taken nothing of the producer for longer than the
-// limit while the producer's alives say it sends.
+// limit while the producer's alives say it sends: silent since its last take, or since the
+// producer was enabled again when that is later (silentSince).
 func (m *machine) quiet(t *track, l *lane, mono time.Duration) bool {
-	return l.taken && mono-l.lastAt > m.settings.maxInactivity && m.aliveRecent(t, mono)
+	return l.taken && mono-l.silentSince(t) > m.settings.maxInactivity && m.aliveRecent(t, mono)
+}
+
+// silentSince is when, on the monotonic clock, the lane's silence starts: its last take, or
+// the producer's last enable when that is later. The session dropped the producer's
+// deliveries while the client had it disabled, and is no more silent for that; the disabled
+// period is asked for as such (enabledAgain). A late start the lane kept from before the
+// disable stays: only the silence since is measured from the enable.
+func (l *lane) silentSince(t *track) time.Duration {
+	return max(l.lastAt, t.enabledAt)
 }
 
 // anyLateStart reports whether a lane of the producer keeps where it was late from: a late
