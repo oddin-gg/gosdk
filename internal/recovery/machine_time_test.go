@@ -1709,6 +1709,43 @@ func TestMachineTime_AliveStampedAheadMovesNoRecoveryStartPastTheWindowAsTheEarl
 	}
 }
 
+// The safety net's window checks read the window's start on the last alive's clock
+// (windowStart), not on the earliest clock the alives of the last minute show (earliestNow)
+// as a recovery's start is clamped: an alive on time and then one stamped ahead, before the
+// last acceptance, place a session's backlog inside the window by the earliest reading and
+// too near its edge by the last alive's. The reset is not made: the session's backlog of the
+// producer is reported as reaching back past the window, and its recoveries finish on the
+// queue as it is.
+func TestMachineTime_AliveStampedAheadMakesTheNetsWindowCheckRefuseAResetTheEarliestAliveWouldAllow(t *testing.T) {
+	f := upNetWithWindow(t, 60)
+	f.runFor(40 * time.Minute)
+	before := f.calls()
+	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)) > 0, true, "a request")
+	f.accept(f.lastSnapshot(pre))
+	expect(t, f.m.session(sid(1)).pending != nil, true, "a reset pending")
+	s := f.m.session(sid(1))
+	tr := f.m.byID[pre]
+	margin := windowMargin(tr)
+	drop := f.m.dropStart(s, s.lane(pre))
+
+	// the earliest reading's window edge lies before the backlog's start; an alive stamped
+	// ahead by lead moves the last alive's edge five minutes past it
+	f.clock.advance(time.Second)
+	f.aliveBoth()
+	f.clock.advance(time.Second)
+	lead := drop.Sub(f.now().Add(-time.Hour+margin)) + 5*time.Minute
+	f.aliveOffBy(pre, lead, true)
+	earliest := tr.earliestNow(f.clock.Now()).Add(-time.Hour + margin)
+	last := tr.producerNow(f.clock.Now()).Add(-time.Hour + margin)
+	expect(t, drop.Before(earliest), false, "the backlog lies before the earliest reading's edge")
+	expect(t, drop.Before(last), true, "the backlog lies before the last alive's edge")
+
+	f.accept(f.lastSnapshot(live))
+	expect(t, len(f.out.resets), 0, "resets asked for")
+	expect(t, s.pending == nil, true, "the pending reset is cancelled")
+	expect(t, f.logCount("reaches back past the producer's recovery window"), 1, "warnings of the backlog outside the window")
+}
+
 // A producer on time with a recovery window of an hour, a client's start 90 minutes back, the
 // queue not bound, an alive delayed in transit by 30 seconds and then one on time: the earliest
 // clock the alives of the last minute show reads the producer's clock 30 seconds early, and
