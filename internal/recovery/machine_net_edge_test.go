@@ -210,3 +210,34 @@ func TestNet_WindowEdgeCheckJudgesAClampedRecoveryWithoutTheEdgeMargin(t *testin
 	expect(t, len(f.out.resets), 0, "resets")
 	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
 }
+
+// A client's rewind 20 seconds inside the window's start, and then a lane found late since
+// before the window, its checkpoint well inside: the net's recovery is clamped to the window's
+// start for the late start and goes windowEdgeMargin after it, past the rewind, so the rewind
+// accounts for its start before the checkpoint as much as the late start does. The check at
+// the last acceptance looks at it as at any rewind: the reset would drop the rewind's replay
+// on the old queue, and the follow-up starts at a window that has moved past the rewind. The
+// reset is not made, and the warning names the rewind. (A rewind later than the lane's late
+// start is ignored, as later than the producer's point; the late start is set after it.)
+func TestNet_RewindInsideTheEdgeMarginOfALateStartsRecoveryIsCheckedAtTheWindowEdge(t *testing.T) {
+	f := upNetWithWindow(t, 60)
+	f.runFor(40 * time.Minute)
+	l := f.m.session(sid(1)).lane(pre)
+	edge, _ := f.m.windowStart(f.m.byID[pre])
+	// the window's start at the request, 61 seconds on, and 20 seconds inside it
+	rewind := edge.Add(61*time.Second + 20*time.Second)
+	f.m.rewind(pre, rewind)
+	expect(t, f.m.byID[pre].rewind != nil, true, "the rewind pending")
+	l.lateSet, l.lateFrom, l.genuine = true, edge.Add(-10*time.Minute), true
+	before := f.calls()
+	expect(t, f.stale(1, oldAge, 3*time.Minute, f.untilAsked(before)), 61, "seconds to the request")
+	a := f.m.byID[pre].active
+	expect(t, a.netAfter.Before(rewind), true, "the start the net judges lies before the rewind")
+	expect(t, a.after.Before(rewind), false, "the recovery's start lies at or after the rewind")
+	expect(t, a.after.Before(l.checkpoint), true, "the recovery starts before the checkpoint")
+	f.accept(f.lastSnapshot(pre))
+	f.accept(f.lastSnapshot(live))
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
+	expect(t, f.logCount("(a client's rewind) that a recovery after the reset"), 1, "warnings naming the rewind")
+}

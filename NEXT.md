@@ -1110,7 +1110,9 @@ before; the net's window checks (`windowStart`) so place the window's start no e
 than the clamp does, and where the two readings disagree a reset is refused, never made.
 The net judges a recovery's start without the margin (`active.netAfter`, read by
 `earlierThanCheckpoints` and `askedFromTheWindowEdge`), so the margin makes none of its
-checks less cautious. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+checks less cautious; a client's rewind no later than the start as it went out
+(`active.after`) is named over the session's own late start, so the late start's
+exemption at the last acceptance never covers a rewind the recovery replays. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
 recovery of the producer is asked for, an alive that places the producer's clock at the
