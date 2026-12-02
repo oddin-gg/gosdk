@@ -122,16 +122,19 @@ import (
 //
 // A session is not reset when its checkpoint of any producer the catalog has enabled
 // lies before where that producer's recovery would start, clamped to its stateful
-// recovery window, or within resetWindowMargin of that start (at most half the
-// window): what the reset drops of it no recovery repeats. A client's pending rewind
+// recovery window, or within resetReserve of that start (resetWindowMargin, at most half
+// the window, plus windowEdgeMargin, where the recovery after the reset starts): what
+// the reset drops of it no recovery repeats. A client's pending rewind
 // of the producer does not count in that check, so a rewind that stays does not keep
 // the session lagging. But the recoveries the net asked for start at the earlier of
 // the rewind and the checkpoint, clamped, and what they replay before the checkpoint
 // is in the old queue only: the last acceptance cancels the reset when the start of
-// one of them lies before the window start now plus the margin, and they finish on
+// one of them lies before the window start now plus the reserve, and they finish on
 // the queue as it is, which clears the rewind. The margin covers the
 // time from the last acceptance to the recovery asked into the new queue, during
-// which the window moves on; it is a margin, not a proof. The session is lagging
+// which the window moves on; it is a margin, not a proof. With a window of two minutes
+// or less the reserve reaches the producer's now: such a producer's backlog keeps the
+// session from being reset. The session is lagging
 // instead, with a warning of its own for the episode, and nothing is asked. The same
 // check is made when the last acceptance arrives; a reset that fails it is cancelled. Once the feed is closing the resets waiting for the API
 // are cancelled, and an acceptance handled after that makes none.
@@ -2021,7 +2024,7 @@ func (m *machine) lastAcceptance(s *session, p *pendingReset, mono time.Duration
 
 // askedFromTheWindowEdge finds, among the enabled producers the net asked for, one
 // whose recovery started (a.netAfter, as it went out, less windowEdgeMargin when it
-// took that) before the producer's window start now plus the margin. The check at the start of the net looks at the checkpoint
+// took that) before the producer's window start now plus the reserve (resetReserve). The check at the start of the net looks at the checkpoint
 // alone, but a recovery starts at the earlier of the client's pending rewind and the
 // checkpoint, clamped to the window then: what it replays of the rewind from before
 // the checkpoint can only be in the old queue, and the follow-up after the reset
@@ -2054,7 +2057,7 @@ func (m *machine) askedFromTheWindowEdge(s *session, p *pendingReset, enabled fu
 			continue
 		}
 		t := m.byID[l.producer]
-		if start, ok := m.windowStart(t); ok && a.netAfter.Before(start.Add(windowMargin(t))) {
+		if start, ok := m.windowStart(t); ok && a.netAfter.Before(start.Add(resetReserve(t))) {
 			return l.producer, why, true
 		}
 	}
@@ -2926,11 +2929,22 @@ func windowMargin(t *track) time.Duration {
 	return min(resetWindowMargin, window/2)
 }
 
+// resetReserve is how far after the producer's window start now what a reset drops must
+// start for the net to make it: windowMargin, for the window moving on before the
+// recovery after the reset, and windowEdgeMargin, since that recovery's start is clamped
+// to the window's start plus that margin (after), past what lies between. For a window of
+// two minutes or less the reserve reaches the producer's now or past it, and the net
+// resets no session with a backlog of such a producer.
+func resetReserve(t *track) time.Duration {
+	return windowMargin(t) + windowEdgeMargin
+}
+
 // producerOutsideWindow finds, among the producers the session receives that the
 // catalog has enabled, one whose checkpoint for the session lies before where a
 // recovery of it would start now, clamped to its stateful recovery window, plus the
-// margin (windowMargin): the window moves on before the recovery asked into the new
-// queue, and a checkpoint at its edge would be outside it by then. A reset
+// reserve (resetReserve): the window moves on before the recovery asked into the new
+// queue, and a checkpoint at its edge would be outside it by then, and that recovery
+// starts windowEdgeMargin after the window's start, past what lies between. A reset
 // replaces the whole queue, so it drops the backlog of every producer of the
 // session, and a recovery starts from the checkpoint, clamped just the same: what
 // lies before the window is out of reach. A lane with no checkpoint is asked for from
@@ -2942,7 +2956,7 @@ func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int
 			continue
 		}
 		t := m.byID[l.producer]
-		if start, ok := m.windowStart(t); ok && from.Before(start.Add(windowMargin(t))) {
+		if start, ok := m.windowStart(t); ok && from.Before(start.Add(resetReserve(t))) {
 			return l.producer, true
 		}
 	}

@@ -1405,8 +1405,9 @@ func TestNet_BacklogInsideTheRecoveryWindowIsResetAsBefore(t *testing.T) {
 	expect(t, f.logCount(notResetOutsideWindow), 0, "warnings of a reset not made")
 }
 
-// The margin of resetWindowMargin from the window's edge is ten minutes: a checkpoint
-// less than that inside the window lags, one that far or farther is reset.
+// The net's reserve from the window's edge is resetWindowMargin, ten minutes, plus
+// windowEdgeMargin, one, where the recovery after the reset starts: a checkpoint less than
+// eleven minutes inside the window lags, one that far or farther is reset.
 func TestNet_CheckpointNearTheWindowEdgeIsResetOnlyFromTheMarginOn(t *testing.T) {
 	const window = 60 * time.Minute
 	for _, c := range []struct {
@@ -1414,10 +1415,10 @@ func TestNet_CheckpointNearTheWindowEdgeIsResetOnlyFromTheMarginOn(t *testing.T)
 		inside time.Duration // the checkpoint's distance from the window's edge
 		reset  bool
 	}{
-		{"nine minutes", 9 * time.Minute, false},
-		{"a millisecond short of the margin", 10*time.Minute - time.Millisecond, false},
-		{"exactly the margin", 10 * time.Minute, true},
-		{"just past the margin", 10*time.Minute + time.Second, true},
+		{"ten minutes", 10 * time.Minute, false},
+		{"a millisecond short of the margin", 11*time.Minute - time.Millisecond, false},
+		{"exactly the margin", 11 * time.Minute, true},
+		{"just past the margin", 11*time.Minute + time.Second, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := upNetWithWindow(t, 60)

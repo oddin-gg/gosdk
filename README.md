@@ -437,7 +437,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   lateness and the safety net still read the producer's clock as its last alive shows it;
   for the net's window checks that places the window's start no earlier, so where the two
   readings disagree a reset is refused, not made. The net judges a recovery's start without
-  that minute, as cautiously as it would without it.
+  that minute, as cautiously as it would without it, and keeps that minute clear past its
+  own margin to the window's edge, since the recovery after a reset starts there.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
   is the seed of a producer's first recovery, and the zero time clears it (a full
   snapshot). After `Connect` the zero time does nothing: what was set before it stays
@@ -555,18 +556,22 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   counted and warned, whichever of these ended the reset. It does not reset a
   subscription whose backlog reaches past the producer's stateful recovery window
   (its checkpoint of any enabled producer it receives is older than the start a
-  recovery could have, or lies within ten minutes of it, at most half the window,
-  since the window moves on before the recovery asked into the new queue): the
+  recovery could have, or lies within eleven minutes of it: ten, at most half the
+  window, since the window moves on before the recovery asked into the new queue, and
+  the one minute after the window's start where that recovery starts): the
   recovery could not repeat what the reset would drop, so the subscription is
   logged as lagging (one WARN) and nothing is asked, until it catches up. The
-  margin is a margin, not a proof. The client's pending recovery timestamp
+  margin is a margin, not a proof. With a window of two minutes or less, those
+  eleven minutes (at most half the window plus one minute) reach the producer's
+  clock, so a subscription with a backlog of such a producer is not reset but
+  lags. The client's pending recovery timestamp
   does not count in that check, so one that stays does not keep the subscription
   lagging; but the recoveries the net asks for start at the earlier of it and the
   checkpoint, clamped to the window, and the last acceptance makes no reset when
-  the start of one of them lies within ten minutes of the window's start (at most
-  half the window), since what it replays before the checkpoint would be lost with
-  the queue. That holds only for a recovery that started before the subscription's
-  checkpoint when it was asked for, for the timestamp or another gap of the producer:
+  the start of one of them lies within those eleven minutes of the window's start,
+  since what it replays before the checkpoint would be lost with the queue. That
+  holds only for a recovery that started before the subscription's checkpoint when it
+  was asked for, for the timestamp or another gap of the producer:
   one from the checkpoint covers what came after it, and what the subscription
   consumed while the API answered costs duplicates at most; one that started where
   the subscription was first found late is reset all the same, since what the queue's
