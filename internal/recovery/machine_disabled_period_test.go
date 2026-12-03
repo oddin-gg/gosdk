@@ -483,7 +483,8 @@ func TestDisabledPeriod_AStartTheClientSetsLaterKeepsTheDisabledPeriod(t *testin
 
 // The readings of a producer before the feed starts remember nothing: the lanes have nothing
 // yet, and the start gives them the client's seed, from which the producer disabled before the
-// start is asked for once it is enabled.
+// start is asked for once it is enabled. Until its first alive the resume point is a full
+// snapshot: the producer's clock is not known yet, and the disable is not placed on it.
 func TestDisabledPeriod_ProducerDisabledBeforeTheStartAsksFromTheSeedOnceEnabled(t *testing.T) {
 	f := newFeed(t)
 	seed := f.now().Add(-time.Hour)
@@ -497,14 +498,17 @@ func TestDisabledPeriod_ProducerDisabledBeforeTheStartAsksFromTheSeedOnceEnabled
 	f.complete(f.lastSnapshot(pre), 1)
 	f.runWithAlives(30 * time.Second)
 	expectCalls(t, f, live, 0, "while the live producer is disabled")
-	if point, ok := f.resume(live); !ok || !point.Equal(seed) {
-		t.Fatalf("the resume point while disabled is %s, want the seed %s", fmtTime(point), fmtTime(seed))
+	if point, ok := f.resume(live); !ok || !point.IsZero() {
+		t.Fatalf("the resume point while disabled is %s, want a full snapshot", fmtTime(point))
 	}
 	f.cat.setDisabled(live, false)
 	f.advance(time.Second)
 	f.alive(live)
 	expectCalls(t, f, live, 1, "once enabled, at its first alive")
 	expectTime(t, f.lastSnapshot(live).after, seed, "where it starts: the seed")
+	if point, ok := f.resume(live); !ok || !point.Equal(seed) {
+		t.Fatalf("the resume point after the first alive is %s, want the seed %s", fmtTime(point), fmtTime(seed))
+	}
 }
 
 // A producer no session receives has nothing dropped that a session misses: the enable puts it
@@ -1599,4 +1603,162 @@ func TestDisabledPeriod_ASessionWhoseRegistrationCouldNotReadTheProducerMayHaveM
 		expectCalls(t, f, live, 1, "once the state reads")
 		expectTime(t, f.lastSnapshot(live).after, seed, "where the first recovery starts: the seed")
 	})
+}
+
+// behindTheDisable is a feed whose one session receives both producers, the live producer's
+// clock a minute behind the SDK's and no alive of it yet, with the client's start before
+// the feed opened the given time before the disable by the SDK's clock: the start lies after
+// what the producer sends once disabled, stamped by its own clock. The client disables the
+// live producer two seconds after the start, and half a minute goes by. It returns the
+// producer's time at the disable: what it sends from there on the session drops.
+func behindTheDisable(t *testing.T, beforeTheDisable time.Duration) (*feed, time.Time) {
+	t.Helper()
+	f := newFeed(t)
+	f.cat.from[live] = f.now().Add(2*time.Second - beforeTheDisable)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(2 * time.Second)
+	droppedFrom := f.now().Add(-time.Minute)
+	f.cat.setDisabled(live, true)
+	f.advance(30 * time.Second)
+	return f, droppedFrom
+}
+
+// The live producer is disabled before its first alive with its clock a minute behind the
+// SDK's, and the client's start five or thirty seconds before the disable by the SDK's clock:
+// the SDK cannot compare the two clocks before that alive, and by the producer's clock the
+// start lies after what the producer sent once disabled. The resume point published while
+// the producer is disabled, and at the close, is a full snapshot, and a restart from it five
+// minutes later skips nothing that was dropped.
+func TestDisabledPeriod_AStartBeforeTheDisableOfAProducerBehindTheSDKsClockLetsARestartSkipNothingDropped(t *testing.T) {
+	for _, before := range []time.Duration{5 * time.Second, 30 * time.Second} {
+		t.Run(fmt.Sprintf("the start %s before the disable", before), func(t *testing.T) {
+			f, droppedFrom := behindTheDisable(t, before)
+			if point, ok := f.resume(live); !ok || !point.IsZero() {
+				t.Errorf("the resume point while disabled is %s, want a full snapshot", fmtTime(point))
+			}
+			// the actor publishes the points after every fact, the close's among them
+			f.m.beginClosing()
+			f.m.publishResumePoints()
+			f.close(1)
+			point, ok := f.resume(live)
+			if !ok || !point.IsZero() {
+				t.Errorf("the resume point at the close is %s, want a full snapshot", fmtTime(point))
+			}
+
+			restart := newFeed(t)
+			restart.clock.advance(5 * time.Minute)
+			restart.cat.from[live] = point
+			restart.open(1, all)
+			restart.startFeed()
+			restart.aliveBehind(live, time.Minute)
+			expectCalls(t, restart, live, 1, "the restart's first recovery")
+			if after := restart.lastSnapshot(live).after; after.After(droppedFrom) {
+				t.Fatalf("the restart's recovery starts at %s from the published point %s, after %s: what was dropped is skipped",
+					fmtTime(after), fmtTime(point), fmtTime(droppedFrom))
+			}
+		})
+	}
+}
+
+// As above, but the client enables the live producer again a minute later and its first alive
+// comes: that alive places the disable on the producer's clock, so the recovery of the
+// disabled period, and the resume point published from then on, are no later than the
+// producer's time at the disable.
+func TestDisabledPeriod_TheFirstAliveOfAProducerBehindTheSDKsClockPlacesADisableBeforeItOnItsClock(t *testing.T) {
+	for _, before := range []time.Duration{5 * time.Second, 30 * time.Second} {
+		t.Run(fmt.Sprintf("the start %s before the disable", before), func(t *testing.T) {
+			f, droppedFrom := behindTheDisable(t, before)
+			f.withAlivesOf(time.Minute, pre)
+			f.cat.setDisabled(live, false)
+			f.clock.advance(time.Second)
+			f.aliveBehind(live, time.Minute)
+			expectCalls(t, f, live, 1, "at the live producer's first alive")
+			if after := f.lastSnapshot(live).after; after.After(droppedFrom) {
+				t.Fatalf("the recovery starts at %s, after %s: what was dropped is skipped", fmtTime(after), fmtTime(droppedFrom))
+			}
+			if point, ok := f.resume(live); !ok || point.After(droppedFrom) {
+				t.Fatalf("the resume point after the first alive is %s, after %s", fmtTime(point), fmtTime(droppedFrom))
+			}
+		})
+	}
+}
+
+// restartSkipsNothing restarts the feed five minutes later from the point, with the live
+// producer's clock a minute behind the SDK's, and fails when its first recovery starts after
+// droppedFrom, by the producer's clock.
+func restartSkipsNothing(t *testing.T, point, droppedFrom time.Time) {
+	t.Helper()
+	restart := newFeed(t)
+	restart.clock.advance(5 * time.Minute)
+	restart.cat.from[live] = point
+	restart.open(1, all)
+	restart.startFeed()
+	restart.aliveBehind(live, time.Minute)
+	expectCalls(t, restart, live, 1, "the restart's first recovery")
+	if after := restart.lastSnapshot(live).after; after.After(droppedFrom) {
+		t.Fatalf("the restart's recovery starts at %s from the published point %s, after %s: what was dropped is skipped",
+			fmtTime(after), fmtTime(point), fmtTime(droppedFrom))
+	}
+}
+
+// closeAndResume begins the close, publishes, closes session 1, and returns the resume point
+// of the live producer, which must be a full snapshot.
+func (f *feed) closeAndResume() time.Time {
+	f.t.Helper()
+	f.m.beginClosing()
+	f.m.publishResumePoints()
+	f.close(1)
+	point, ok := f.resume(live)
+	if !ok || !point.IsZero() {
+		f.t.Errorf("the resume point at the close is %s, want a full snapshot", fmtTime(point))
+	}
+	return point
+}
+
+// The live producer, its clock a minute behind the SDK's, is disabled before the feed opens and
+// never enabled, the client's start a few seconds before the start by the SDK's clock: the
+// point the start publishes, before any tick, is a full snapshot already, and so is the one at
+// a close that follows at once; a restart from it skips nothing dropped.
+func TestDisabledPeriod_AProducerDisabledBeforeTheFeedOpensPublishesAFullSnapshotFromTheStart(t *testing.T) {
+	f := newFeed(t)
+	f.cat.from[live] = f.now().Add(-5 * time.Second)
+	f.cat.setDisabled(live, true)
+	f.open(1, all)
+	droppedFrom := f.now().Add(-time.Minute)
+	f.startFeed()
+	if point, ok := f.resume(live); !ok || !point.IsZero() {
+		t.Errorf("the resume point the start publishes is %s, want a full snapshot", fmtTime(point))
+	}
+	restartSkipsNothing(t, f.closeAndResume(), droppedFrom)
+}
+
+// A session registers while the live producer, its clock a minute behind the SDK's, is disabled
+// and the machine has no track of it, with the client's start at the registration by the SDK's
+// clock. A minute later the client enables it, and a message the session takes has the machine
+// learn it, enabled, before any alive of it: the lane starts at the registration by the SDK's
+// clock, after what the producer sent once the session registered, by its own. The point
+// published from then on is a full snapshot, and a restart from the one at the close skips
+// nothing the session dropped.
+func TestDisabledPeriod_AProducerLearnedLateAndEnabledBeforeItsFirstAlivePublishesAFullSnapshot(t *testing.T) {
+	f := lateFeed(t)
+	f.cat.setDisabled(live, true)
+	at, registered := f.stamp(), f.cat.registration()
+	f.cat.from[live] = at.Wall()
+	f.openRegistered(1, all, at, registered)
+	droppedFrom := at.Wall().Add(-time.Minute + time.Second)
+	f.startFeed()
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.withAlivesOf(time.Minute, pre)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.processed(1, live, f.now().Add(-time.Minute), 0)
+	if f.m.byID[live] == nil {
+		t.Fatal("the machine did not learn the live producer from the message")
+	}
+	if point, ok := f.resume(live); !ok || !point.IsZero() {
+		t.Errorf("the resume point once the producer is learned is %s, want a full snapshot", fmtTime(point))
+	}
+	restartSkipsNothing(t, f.closeAndResume(), droppedFrom)
 }

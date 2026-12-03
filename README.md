@@ -448,7 +448,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   disabled start: its checkpoint, or the earlier point it was late from; a gap it has
   open keeps its own earlier start. The disabled start holds the resume point back, so
   a client that closes while the producer is disabled and starts again from
-  `TimestampForRecovery()` recovers the period. When the client enables the producer
+  `TimestampForRecovery()` recovers the period. Disabled before the SDK has an alive of
+  the producer, the producer's clock is not known yet, and the SDK cannot place the
+  disable on it: until that alive `TimestampForRecovery()` is the zero time, a full
+  snapshot, whatever start the client set, also for a producer disabled before the feed
+  opened and never enabled since. When the client enables the producer
   again, every subscription that receives it gets a gap from its disabled start (one
   opened while the producer was disabled, from where it opened), the producer is down
   for it (the status reason `OtherProducerStatusReason`, or the reason of a safety-net
@@ -487,7 +491,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   subscription registered and a start the client set are placed by the SDK's clock; the
   producer's first alive shows its clock, and they go back to the producer's time at that
   moment, so a producer whose clock runs behind the SDK's is asked for from no later than
-  its own time then. With a
+  its own time then. So does a start the client set, for a producer disabled before that
+  alive: it goes back to the producer's time at the disable, which that alive places. With a
   producer disabled before the feed opened every
   subscription has the seed as its disabled start. So a subscription that had taken nothing of the producer when it was disabled
   is recovered from the seed it had then (a full snapshot, when that was the seed), and a
