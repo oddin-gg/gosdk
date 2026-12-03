@@ -345,6 +345,7 @@ func (r *recordingRecoveryProcessor) OnMessageProcessingEnded(_ uuid.UUID, _ int
 }
 func (r *recordingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
+func (*recordingRecoveryProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (r *recordingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }
@@ -535,6 +536,7 @@ func (noopRecoveryProcessor) OnMessageProcessingStarted(uuid.UUID, int, recovery
 func (noopRecoveryProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (noopRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
+func (noopRecoveryProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (noopRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }
@@ -1776,6 +1778,7 @@ func (c *countingRecoveryProcessor) OnMessageProcessingEnded(uuid.UUID, int, tim
 }
 func (c *countingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
+func (*countingRecoveryProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (c *countingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }

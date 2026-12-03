@@ -61,6 +61,7 @@ func (*lossRecordingProcessor) OnMessageProcessingStarted(uuid.UUID, int, recove
 func (*lossRecordingProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (*lossRecordingProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
+func (*lossRecordingProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (*lossRecordingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }

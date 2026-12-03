@@ -412,11 +412,19 @@ One recovery actor runs every producer's recovery state. The rules, per producer
 - **The producer's now a point is placed at.** A checkpoint, the point a completed
   recovery moves a checkpoint to, the start of a recovery and the resume point are never
   later than the producer's clock as every alive of the last minute shows it, a clock
-  ahead of the SDK's counting as the SDK's. One alive stamped ahead moves none of them
-  forward. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
+  ahead of the SDK's counting as the SDK's. The alives of the SDK's own alive channel
+  received while the client has the producer disabled count among them: its clock runs
+  all the same, though they say nothing of its status. One alive stamped ahead moves none
+  of them forward, also the first after an enable. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
   the SDK's clock: they repeat up to that lead more than needed. An alive stamped more
-  than a day behind the SDK's clock, or with no positive timestamp, shows no clock: the
-  SDK ignores it and logs a WARN (the first, then one in a thousand). A producer's clock is
+  than a day behind the SDK's clock and the producer's clock as its alives showed it, or
+  with no positive timestamp, shows no clock: the SDK ignores it and logs a WARN (the
+  first, then one in a thousand). Three such alives in a row, each stamped later than the
+  one before by the time between their receipts (within five seconds), are the producer's
+  clock from the third on: a producer whose clock is more than a day behind the SDK's, from
+  the start or after a step of the SDK's clock, is not kept down for good. The SDK follows
+  the clocks of 64 producers at most for this; a further one is judged by the SDK's clock
+  alone. A producer's clock is
   trusted to run steadily, ahead of the SDK's or behind it: one that steps back or jumps
   forward is not handled, as the feed is trusted to stamp its messages. A subscription's
   lateness and the safety net still read the producer's clock as its last alive shows it.
@@ -617,7 +625,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   keeps where it was late from, the producer stays down for the processing delay, and
   it asks when the time is up, a refused one included: the next waits for the same time;
   a gap of any other cause is asked for as usual and takes it with it; a recovery that
-  goes out for another reason meanwhile covers it. A consumer that keeps falling behind therefore costs one recovery a minute
+  goes out for another reason meanwhile covers it. Such a recovery goes to every
+  subscription that receives the producer, so it also waits while any of them is still
+  late or silent: a subscription on time again waits for the others, and one recovery
+  then covers them all. A consumer that keeps falling behind therefore costs one recovery a minute
   and is never reported down as a failed recovery for it.
   A subscription is on time again only on the evidence of a message taken on its
   queue after it was last found late, within `WithMaxInactivity`, with the producer's

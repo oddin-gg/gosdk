@@ -205,6 +205,7 @@ func (c *callLog) OnSessionAlive(uuid.UUID, int, time.Time, recovery.Stamp, uint
 func (c *callLog) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 	c.add("alive")
 }
+func (c *callLog) OnDisabledAlive(int, time.Time, recovery.Stamp) { c.add("alive clock") }
 func (c *callLog) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) error {
 	c.add("discarded")
 	return nil
@@ -215,11 +216,15 @@ func (c *callLog) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, in
 }
 
 // Everything else of a disabled producer is dropped and acked, nothing told to the recovery of
-// any kind: the machine ignores the alives of a disabled producer, and a lane whose checkpoint
+// its status: the machine ignores the alives of a disabled producer, and a lane whose checkpoint
 // stays where it was only makes the recovery after enabling start earlier. The alive of the
-// SDK's own alive session and of a session of the client are both dropped.
-func TestSession_AliveOfADisabledProducerIsAckedAndTellsTheRecoveryNothing(t *testing.T) {
-	for _, mi := range []types.MessageInterest{types.AllMessageInterest, types.SystemAliveOnly} {
+// SDK's own alive session and of a session of the client are both dropped; the first tells the
+// recovery its clock alone, as the producer's clock runs whatever the client's state of it.
+func TestSession_AliveOfADisabledProducerIsAckedAndTellsTheRecoveryItsClockAlone(t *testing.T) {
+	for mi, want := range map[types.MessageInterest][]string{
+		types.AllMessageInterest: nil,
+		types.SystemAliveOnly:    {"alive clock"},
+	} {
 		calls := &callLog{}
 		o := disabledProducerSession(t, &fakeSnapshotProcessor{})
 		o.recoveryMessageProcessor = calls
@@ -229,8 +234,8 @@ func TestSession_AliveOfADisabledProducerIsAckedAndTellsTheRecoveryNothing(t *te
 			Msg: deliveryOf(&feedXML.Alive{ProductID: 1, Subscribed: &subscribed}),
 			Ack: func() { acks++ },
 		}, &mi, false)
-		if got := calls.all(); len(got) != 0 || acks != 1 || len(o.msgCh) != 0 {
-			t.Fatalf("calls = %v, acks = %d, envelopes = %d, want none, 1, 0", got, acks, len(o.msgCh))
+		if got := calls.all(); !slices.Equal(got, want) || acks != 1 || len(o.msgCh) != 0 {
+			t.Fatalf("%s: calls = %v, acks = %d, envelopes = %d, want %v, 1, 0", mi, got, acks, len(o.msgCh), want)
 		}
 	}
 }

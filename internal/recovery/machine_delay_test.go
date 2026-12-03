@@ -637,6 +637,87 @@ func TestDelay_GapOfAnotherReasonJoinedOnTimeAgainIsNotTakenBack(t *testing.T) {
 	expectTime(t, l.gap.from, other, "the joined gap's start")
 }
 
+// bothLate is two sessions of these interests, both producers up, and both sessions' lanes of
+// the prematch producer found late: the earlier of their late starts is returned.
+func bothLate(t *testing.T, first, second types.MessageInterest) (*feed, time.Time) {
+	t.Helper()
+	f := newFeed(t)
+	f.open(1, first)
+	f.open(2, second)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, lateBy)
+	f.live(2, pre, lateBy)
+	f.advance(10 * time.Millisecond)
+	for _, n := range []int{1, 2} {
+		expect(t, laneOf(f, n, pre).lateSet, true, fmt.Sprintf("session %d keeps a late start", n))
+	}
+	return f, earlierOf(laneOf(f, 1, pre).lateFrom, laneOf(f, 2, pre).lateFrom)
+}
+
+// oneCaughtUpWhileTheOtherIsLate has session onTime on time and session late still late, a
+// message each a second for half a minute, the alives every ten: nothing is asked meanwhile.
+func oneCaughtUpWhileTheOtherIsLate(t *testing.T, f *feed, onTime, late int) {
+	t.Helper()
+	before := len(f.snapshots(pre))
+	for second := range 30 {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.alive(pre)
+			f.alive(live)
+		}
+		f.live(onTime, pre, time.Second)
+		f.live(late, pre, lateBy)
+		f.m.tick()
+		expect(t, len(f.snapshots(pre)), before, fmt.Sprintf("nothing asked while session %d is late, second %d", late, second))
+	}
+	g := laneOf(f, onTime, pre).gap
+	expect(t, g != nil && g.onlyLate, true, "the gap of the session on time waits")
+	expect(t, laneOf(f, late, pre).lateSet, true, "the late session keeps its start")
+	expectDown(t, f, pre, true, "down for the delay")
+	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "cause")
+}
+
+// bothOnTimeAndRecovered has both sessions on time: one recovery from the earlier late start,
+// which both await, and the producer up once both took its snapshot_complete.
+func bothOnTimeAndRecovered(t *testing.T, f *feed, from time.Time) {
+	t.Helper()
+	before := len(f.snapshots(pre))
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.live(2, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	expect(t, len(f.snapshots(pre)), before+1, "one recovery once both are on time")
+	r := f.lastSnapshot(pre)
+	expectTime(t, r.after, from, "from the earlier late start")
+	expect(t, laneOf(f, 1, pre).lateSet || laneOf(f, 2, pre).lateSet, false, "both starts covered")
+	f.complete(r, 2)
+	expect(t, f.inFlight(pre), r.requestID, "it awaits session 1 too")
+	f.complete(r, 1)
+	expectDown(t, f, pre, false, "up once both have it")
+	expect(t, len(f.snapshots(pre)), before+1, "nothing more asked")
+}
+
+// Two sessions late; session 1 catches up while session 2 is still late. The delay recovery
+// goes to both, and would land behind session 2's backlog, whose snapshot_complete the queue's
+// limit could drop with it: it waits until session 2 is on time too, and then one recovery
+// covers both late starts.
+func TestDelay_ASessionOnTimeWaitsWhileAnotherIsStillLateAndOneRecoveryCoversBoth(t *testing.T) {
+	f, from := bothLate(t, all, all)
+	oneCaughtUpWhileTheOtherIsLate(t, f, 1, 2)
+	bothOnTimeAndRecovered(t, f, from)
+}
+
+// The same for a prematch session paired with a session of all messages, which both receive
+// the prematch producer and both await its recovery: the second catches up first, and nothing
+// goes out while the prematch one is still late.
+func TestDelay_ASessionOnTimeWaitsForThePrematchSessionStillLate(t *testing.T) {
+	f, from := bothLate(t, prematch, all)
+	oneCaughtUpWhileTheOtherIsLate(t, f, 2, 1)
+	bothOnTimeAndRecovered(t, f, from)
+}
+
 // ---- a lost queue
 
 // The queue is gone with its timing: a lost channel does not leave a quiet lane to be

@@ -44,6 +44,7 @@ func (f *fakeSnapshotProcessor) OnMessageProcessingStarted(uuid.UUID, int, recov
 func (f *fakeSnapshotProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (f *fakeSnapshotProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
+func (*fakeSnapshotProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (f *fakeSnapshotProcessor) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, req int, _ recovery.Stamp) error {
 	f.calls.Add(1)
 	f.discardMu.Lock()

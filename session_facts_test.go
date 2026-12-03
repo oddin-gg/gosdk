@@ -86,6 +86,7 @@ func (l *factLog) OnSessionAlive(s uuid.UUID, p int, generated time.Time, taken 
 func (l *factLog) OnAliveReceived(p int, ts types.MessageTimestamp, received recovery.Stamp, subscribed bool, _ uint64) {
 	l.add(factEvent{kind: "system-alive", producer: p, generatedAt: ts.Created, taken: received, subscribed: subscribed})
 }
+func (*factLog) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (l *factLog) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, req int, taken recovery.Stamp) error {
 	l.add(factEvent{kind: "snapshot-complete", session: s, producer: p, requestID: req, taken: taken})
 	return nil

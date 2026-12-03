@@ -184,6 +184,11 @@ type recoveryMessageProcessor interface {
 	// by the session at received. enableEpoch is the producer's enable epoch,
 	// read with the enabled check that let the alive through.
 	OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received recovery.Stamp, isSubscribed bool, enableEpoch uint64)
+	// OnDisabledAlive reports an alive of the alive-only interest that the session
+	// received at received while the client had the producer disabled, and drops:
+	// generatedAt is its timestamp. It tells the producer's clock alone, nothing of
+	// its status.
+	OnDisabledAlive(producerID int, generatedAt time.Time, received recovery.Stamp)
 	// OnRecoveryDiscarded reports that the session dropped, for a producer
 	// the client has disabled, a message of the recovery requestID or its
 	// snapshot-complete: what the recovery sent did not reach the client, so
@@ -503,6 +508,11 @@ func (o *oddsFeedSessionImpl) processMessage(ctx context.Context, env feed.Queue
 		o.emitUnparsable(ctx, unparsableMsg, fmt.Errorf("gosdk: session: is producer enabled %d: %w", producerID, err), env.Ack, emitRaw, msg.RawFeedMessage)
 		return
 	case !isProducerEnabled:
+		if _, alive := msg.FeedMessage.Message.(*feedXML.Alive); alive && *messageInterest == types.SystemAliveOnly {
+			// the producer's clock runs whatever the client's state of it: the alive tells
+			// the recovery its clock alone, and its delivery is dropped as any other
+			o.recoveryMessageProcessor.OnDisabledAlive(producerID, msg.FeedMessage.Timestamp.Created, o.stamp())
+		}
 		if !o.reportDiscard(ctx, producerID, msg.FeedMessage) {
 			return // not admitted: left unacked for redelivery
 		}

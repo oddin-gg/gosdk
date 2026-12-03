@@ -89,6 +89,8 @@ type recoveryActor struct {
 	// it. Guarded by essentialMu.
 	openAlives map[int]*factAlives
 	otherSeq   uint64
+	// far judges whether each alive of the alive channel shows the producer's clock.
+	far farClocks
 
 	// issued are the request ids the actor has asked for: a snapshot_complete of
 	// any other is of a request this feed never made (another instance's, which
@@ -166,7 +168,7 @@ type actorCounters struct {
 	unhandledAtClose  atomic.Uint64
 	factsHandledTotal atomic.Uint64
 	// alivesRefused counts the alives of the alive channel that show no producer's
-	// clock (clockSample).
+	// clock (farClocks.clock).
 	alivesRefused atomic.Uint64
 }
 
@@ -396,11 +398,28 @@ func (a *recoveryActor) start() { a.postEssential(factStart{}) }
 // their order; the alives of different producers, which touch no common state, may
 // be handled in another order than they were posted.
 //
-// An alive that shows no producer's clock (clockSample) is refused here, counted and
-// logged: the machine would ignore it, and joined in a slot as its latest it would
-// take the place of an alive the machine needs.
+// An alive that shows no producer's clock (farClocks.clock) is refused here, counted and
+// logged: as the producer's clock it would put the producer's now that far back, and
+// joined in a slot as its latest it would take the place of an alive the machine needs.
+// The machine takes the alives handed over for clocks.
 func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received Stamp, subscribed bool, epoch uint64) {
-	if !clockSample(generatedAt, received) {
+	a.joinAlive(producerID, aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed, epoch: epoch})
+}
+
+// onAliveClock posts an alive of the SDK's alive channel that the session received while
+// the client had the producer disabled, and dropped: the producer's clock runs whatever the
+// client's state of it, so the alive tells its offset (machine.offsetSeen), and nothing of the
+// producer's status. It joins its producer's slot as onAlive's alives do, refused as they are,
+// and takes no place among the alives the machine is given.
+func (a *recoveryActor) onAliveClock(producerID int, generatedAt time.Time, received Stamp) {
+	a.joinAlive(producerID, aliveSeen{generatedAt: generatedAt, received: received, clockOnly: true})
+}
+
+// joinAlive is onAlive and onAliveClock: the alive joins its producer's slot, or one is
+// posted for it.
+func (a *recoveryActor) joinAlive(producerID int, alive aliveSeen) {
+	generatedAt, received := alive.generatedAt, alive.received
+	if !a.far.clock(producerID, generatedAt, received) {
 		n := a.counters.alivesRefused.Add(1)
 		// the first, then one in a thousand: a producer whose clock is off sends one every few seconds
 		if n == 1 || n%1000 == 0 {
@@ -410,7 +429,6 @@ func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received 
 		}
 		return
 	}
-	alive := aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed, epoch: epoch}
 	a.essentialMu.Lock()
 	if a.closed {
 		a.essentialMu.Unlock()
@@ -840,6 +858,10 @@ func (a *recoveryActor) handle(f fact) {
 // showed, then the alives the machine needs.
 func (a *recoveryActor) takeAlives(f *factAlives) {
 	for _, alive := range f.slot.clocks {
+		if alive.clockOnly {
+			a.machine.offsetSeen(f.producer, alive.generatedAt, alive.received)
+			continue
+		}
 		a.machine.clockSeen(f.producer, alive.generatedAt, alive.received)
 	}
 	for _, alive := range f.slot.inOrder() {
