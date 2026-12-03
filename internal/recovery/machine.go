@@ -1906,10 +1906,11 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		// before the window's start: from the margin after it. A start inside the window
 		// keeps it, however near the edge: moving it would skip what the API still holds
 		after, judged = m.capped(t, edge), m.capped(t, low)
-		if asked := m.oldestAsked(t); !asked.IsZero() && !asked.Before(low) {
+		if asked, ok := m.earliestAsked(t, low); ok {
 			// a gap that asks again for what a session dropped asks from no later than the
-			// recovery it repeats, while that start is inside the window: the edge, a moment
-			// on, lies past it
+			// earliest of the recoveries it repeats whose start is still inside the window: the edge, a moment on, lies past it, and would skip the
+			// start of what that recovery sent; one that has left the window hides none
+			// of the later ones
 			after = m.capped(t, earlierOf(edge, asked))
 		}
 	}
@@ -1924,13 +1925,18 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 	return after, judged
 }
 
-// oldestAsked is the earliest start of the recoveries that the producer's gaps, or its lanes'
-// gaps, ask for again (gap.asked); the zero time for none.
-func (m *machine) oldestAsked(t *track) time.Time {
-	var oldest time.Time
+// earliestAsked is the earliest start at or after floor among those of the recoveries that
+// the producer's gap, or any of its lanes' gaps, asks for again (gap.asked), and whether
+// there is one.
+func (m *machine) earliestAsked(t *track, floor time.Time) (time.Time, bool) {
+	var earliest time.Time
+	found := false
 	consider := func(g *gap) {
-		if g != nil && !g.asked.IsZero() && (oldest.IsZero() || g.asked.Before(oldest)) {
-			oldest = g.asked
+		if g == nil {
+			return
+		}
+		if at, ok := g.asked.earliestFrom(floor); ok && (!found || at.Before(earliest)) {
+			earliest, found = at, true
 		}
 	}
 	consider(t.gap)
@@ -1939,7 +1945,7 @@ func (m *machine) oldestAsked(t *track) time.Time {
 			consider(l.gap)
 		}
 	}
-	return oldest
+	return earliest, found
 }
 
 // windowEdgeMargin is how far after the window's start (earliestNow less the window) a
@@ -2237,11 +2243,9 @@ func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 		l.lose(r.outage)
 	}
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
-	if !r.after.IsZero() && (l.gap.asked.IsZero() || r.after.Before(l.gap.asked)) {
-		// clamped to the window again a moment later, the gap's start would ask from past
-		// where the recovery it repeats asked: what lies between would never be asked for
-		l.gap.asked = r.after
-	}
+	// clamped to the window again a moment later, the gap's start would ask from past where
+	// the recovery it repeats asked: what lies between would never be asked for
+	l.gap.asked = l.gap.asked.with(r.after)
 }
 
 // witnessed reports whether a session still open saw the recovery's
@@ -4014,11 +4018,61 @@ type gap struct {
 	// start, since a recovery sent into the renewed backlog could be cut from the
 	// queue with it. A gap joined with any other is not, and is asked for as it is.
 	onlyLate bool
-	// asked is where the recovery that a session dropped, and that this gap asks for again,
-	// asked from (retryWhatWasDropped), the earliest when several joined; the zero time for
-	// none. A recovery of the gap asks from no later while that start is inside the window
-	// (after).
-	asked time.Time
+	// asked are where the recoveries asked from whose messages the session dropped, and
+	// that this gap asks for again (retryWhatWasDropped), each on its own. A recovery of the
+	// gap asks from no later than the earliest of them still inside the window (after):
+	// clamped to the window's edge as it is then, it would skip the start of what that
+	// recovery sent.
+	asked starts
+}
+
+// starts are where recoveries asked from (active.after), each on its own, ascending: a
+// recovery that asks for their messages again asks from no later than the earliest still
+// inside the window, and one that has left the window hides none of the later ones. At
+// most maxStarts: past them the earliest goes, as it leaves the window first. A value is
+// never changed in place, so gaps and lanes may share one.
+type starts []time.Time
+
+// maxStarts is more than a lane's queue holds the recoveries of, or a gap asks again for,
+// but for a flood.
+const maxStarts = 8
+
+// with is the starts and at; a full snapshot's start, the zero time, adds nothing: its
+// recovery asked for everything the window holds.
+func (ss starts) with(at time.Time) starts {
+	if at.IsZero() {
+		return ss
+	}
+	i, found := slices.BinarySearchFunc(ss, at, time.Time.Compare)
+	if found {
+		return ss
+	}
+	all := make(starts, 0, len(ss)+1)
+	all = append(all, ss[:i]...)
+	all = append(all, at)
+	all = append(all, ss[i:]...)
+	if len(all) > maxStarts {
+		all = all[len(all)-maxStarts:]
+	}
+	return all
+}
+
+// withAll is the starts and every one of more.
+func (ss starts) withAll(more starts) starts {
+	for _, at := range more {
+		ss = ss.with(at)
+	}
+	return ss
+}
+
+// earliestFrom is the earliest start at or after floor, and whether there is one.
+func (ss starts) earliestFrom(floor time.Time) (time.Time, bool) {
+	for _, at := range ss {
+		if !at.Before(floor) {
+			return at, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // active is a producer's recovery in flight.
