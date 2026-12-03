@@ -1094,6 +1094,20 @@ the cap at the SDK's clock does not take back. The clamp decides on the window's
 on the margin after it: a gap that began inside the window keeps its start, however near
 the edge, since moving it would skip what the API still holds and the snapshot_complete
 would close the gap over it; one older than the window loses up to the margin at its edge.
+A gap that asks again for the messages of recoveries a lane may have held keeps where each of
+them asked from (`gap.asked`, a set of `starts`, at most `maxStarts`, 8), and the clamp asks
+from no later than the earliest of all the producer's gaps' starts still inside the window,
+by the reading the clamp takes (`machine.earliestAsked`): the edge, a moment on, would skip
+the start of what that recovery sent, and an earlier start that has left the window hides
+none of the later ones. The starts a lane may hold (`machine.heldAsked`) are those of the
+recovery in flight, of the recoveries that ended without reaching the session
+(`ended.undelivered`), and of the completions whose jump the lane keeps and that the start
+reaches back past (`jump.asked`). A dropped recovery's gap takes its start
+(`retryWhatWasDropped`); a lost queue's gap the starts the lane may hold and the late start's;
+a late start (`lane.lateAsked`) the starts the lane may hold as it is set or moved back, and
+the start of every recovery that ends while it is kept (`machine.lateOverRecovery`), and gives
+them to the gap it goes into (the delay gap, a lost queue's, the net's, and back from a gap it
+takes back). A start the lane did not need costs a repeat, never a skip.
 A start within the delay of an alive delayed in transit of the window's true start goes
 out unclamped and is refused. A refusal says the start was likely too early, so once the
 API has refused a recovery of the producer's failures in a row (`track.refused`, set in

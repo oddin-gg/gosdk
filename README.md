@@ -423,7 +423,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   window of a minute), and so is the start of a producer ahead of the SDK by about its
   window or more: an alive delayed on its way makes that clock read early by its delay, and
   the API refuses a start before its window. A gap older than the window loses up to that
-  margin more at its edge. A start within such a delay of the window's start can be refused
+  margin more at its edge, but never what a recovery it repeats sent: a gap that asks again
+  for what a subscription dropped while the producer was disabled, lost with its queue, or
+  may have lost to a queue length limit while it was late, recoveries' messages among it,
+  asks from no later than the earliest start of those recoveries still inside the window (one
+  that has left the window hides none of the later ones); that repeats what lies between
+  that start and the margin. A start within such a delay of the window's start can be refused
   once: once the API has refused a recovery, its re-issues read the window's start on the
   latest clock those alives show, which an alive on time places where the API does, and
   ask from the margin after it. The clamp goes back to the earliest clock once a recovery
