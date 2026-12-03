@@ -1124,6 +1124,12 @@ func (c *Client) do(ctx context.Context, method, path string, locale *types.Loca
 		pc       *pendingCapture
 		attempts int
 	)
+	begun := time.Now()
+	exp := backoff.NewExponentialBackOff()
+	exp.InitialInterval = initialRetryDelay
+	exp.MaxInterval = maxRetryDelay
+	exp.RandomizationFactor = 0.3
+	pacing := &retryAfterBackOff{BackOff: exp}
 	op := func() (*http.Response, error) {
 		attempts++
 
@@ -1222,15 +1228,27 @@ func (c *Client) do(ctx context.Context, method, path string, locale *types.Loca
 			// 429: the server rate-limited the request WITHOUT processing
 			// it, so retrying is safe under both idempotency policies —
 			// unlike other 4xx (terminal) and unlike 5xx for non-idempotent
-			// requests. Pacing comes from the exponential schedule; the
-			// Retry-After header is deliberately not mapped onto
-			// backoff/v5's RetryAfterError, which carries no cause and
-			// would degrade the terminal error on exhaustion.
+			// requests. Pacing comes from the exponential schedule, lengthened
+			// by the Retry-After header when that asks for longer (see
+			// parseRetryAfter); a wait that is longer than the time the call
+			// has left ends the call now instead, with this error as the
+			// cause. The header is deliberately not mapped onto backoff/v5's
+			// RetryAfterError, which carries no cause and would degrade the
+			// terminal error on exhaustion.
 			parserBytes, eventBytes, truncated, _ := c.readErrorBody(r)
 			_ = r.Body.Close()
 			retryErr := c.toAPIError(method, path, r.StatusCode, parserBytes)
 			c.emitEventReqResp(req, r.StatusCode, latency, attempts, reqBody, reqTruncated, eventBytes, truncated, locale, retryErr)
 			c.breaker.failure(endpointOf(path))
+			if asked, ok := parseRetryAfter(r.Header.Get("Retry-After"), time.Now()); ok && asked > 0 {
+				// A caller that cancelled meanwhile ends the call with its
+				// cancellation, which the retry loop returns: a wait that
+				// does not fit must not make this 429 final first.
+				if ctx.Err() == nil && asked > timeLeft(ctx, begun, time.Now()) {
+					return nil, backoff.Permanent(retryErr)
+				}
+				pacing.asked = asked
+			}
 			apipolicy.AttemptFailed(ctx)
 			return nil, retryErr
 		case r.StatusCode >= 400 && r.StatusCode < 500:
@@ -1271,11 +1289,6 @@ func (c *Client) do(ctx context.Context, method, path string, locale *types.Loca
 		}
 	}
 
-	exp := backoff.NewExponentialBackOff()
-	exp.InitialInterval = initialRetryDelay
-	exp.MaxInterval = maxRetryDelay
-	exp.RandomizationFactor = 0.3
-
 	tries := c.maxAttempts
 	if tries <= 0 {
 		// backoff/v5 treats WithMaxTries(0) as UNLIMITED attempts —
@@ -1283,8 +1296,9 @@ func (c *Client) do(ctx context.Context, method, path string, locale *types.Loca
 		tries = defaultMaxAttempts
 	}
 	r, err := backoff.Retry(ctx, op,
-		backoff.WithBackOff(exp),
+		backoff.WithBackOff(pacing),
 		backoff.WithMaxTries(uint(tries)),
+		backoff.WithMaxElapsedTime(retryBudget),
 	)
 	if err != nil {
 		// Retry exhaustion / Permanent: include the actual attempt
@@ -1293,6 +1307,14 @@ func (c *Client) do(ctx context.Context, method, path string, locale *types.Loca
 		// carries method+path+status (toAPIError) or method+path+
 		// ctx context (transport-error path); double-prefix is
 		// acceptable for the diagnostic value.
+		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+			// A call whose context is done ends with the context's error,
+			// whatever ended the loop: backoff/v5 checks the attempt limit
+			// before cancellation, so a cancellation during the last attempt
+			// would otherwise come back as that attempt's error. The error
+			// of the attempt stays in the chain.
+			return nil, nil, fmt.Errorf("api: %s %s: gave up after %d attempt(s): %w: %w", method, path, attempts, cerr, err)
+		}
 		return nil, nil, fmt.Errorf("api: %s %s: gave up after %d attempt(s): %w", method, path, attempts, err)
 	}
 	// Success: transfer ctx-cleanup ownership to the returned body (see

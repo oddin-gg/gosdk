@@ -118,11 +118,22 @@ func (a *recoveryActor) request(r snapshotRequest) {
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
 	a.snapshotCancels[r.producerID] = cancel
+	call := &snapshotCall{cancel: cancel}
+	a.issuedMu.Lock()
+	a.snapshotByRequest[r.requestID] = call
+	a.issuedMu.Unlock()
 	nodeID := a.cfg.SdkNodeID()
 	a.detached.Add(1) // joined (bounded) by stopBounded
 	go func() {
 		defer a.detached.Done()
 		defer cancel()
+		defer func() {
+			a.issuedMu.Lock()
+			if a.snapshotByRequest[r.requestID] == call {
+				delete(a.snapshotByRequest, r.requestID)
+			}
+			a.issuedMu.Unlock()
+		}()
 		success, err := a.api.PostRecovery(ctx, r.producer, r.requestID, nodeID, r.after)
 		a.answer(ctx, r.requestID, success, err)
 	}()
