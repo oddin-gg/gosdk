@@ -372,6 +372,7 @@ func (s stubMessage) Timestamp() types.MessageTimestamp               { return s
 func (s stubMessage) RequestID() types.Optional[int]                  { return types.None[int]() }
 func (s stubMessage) RawMessage() []byte                              { return nil }
 func (s stubMessage) Event() any                                      { return nil }
+func (s stubMessage) EventID() types.URN                              { return types.URN{} }
 func (s stubMessage) Markets() []types.MarketWithOdds                 { return nil }
 func (s stubMessage) MarketsSettlement() []types.MarketWithSettlement { return nil }
 func (s stubMessage) MarketsCancel() []types.MarketCancel             { return nil }

@@ -240,6 +240,7 @@ func (f *FeedMessageFactory) BuildMessage(ctx context.Context, feedMessage *type
 			timestamp:  timestamp,
 			rawMessage: feedMessage.RawMessage,
 			message:    msg,
+			eventID:    *rk.EventID,
 			event:      event,
 			markets:    markets,
 		}, nil
@@ -249,6 +250,7 @@ func (f *FeedMessageFactory) BuildMessage(ctx context.Context, feedMessage *type
 			timestamp:  timestamp,
 			requestID:  types.FromPtr(msg.RequestID),
 			rawMessage: feedMessage.RawMessage,
+			eventID:    *rk.EventID,
 			event:      event,
 		}, nil
 	case *feedXML.BetSettlement:
@@ -261,6 +263,7 @@ func (f *FeedMessageFactory) BuildMessage(ctx context.Context, feedMessage *type
 			timestamp:  timestamp,
 			rawMessage: feedMessage.RawMessage,
 			message:    msg,
+			eventID:    *rk.EventID,
 			event:      event,
 			markets:    markets,
 		}, nil
@@ -274,6 +277,7 @@ func (f *FeedMessageFactory) BuildMessage(ctx context.Context, feedMessage *type
 			timestamp:  timestamp,
 			rawMessage: feedMessage.RawMessage,
 			message:    msg,
+			eventID:    *rk.EventID,
 			event:      event,
 			markets:    markets,
 		}, nil
@@ -283,6 +287,7 @@ func (f *FeedMessageFactory) BuildMessage(ctx context.Context, feedMessage *type
 			timestamp:  timestamp,
 			rawMessage: feedMessage.RawMessage,
 			message:    msg,
+			eventID:    *rk.EventID,
 			event:      event,
 		}, nil
 	case *feedXML.RollbackBetSettlement:
@@ -295,6 +300,7 @@ func (f *FeedMessageFactory) BuildMessage(ctx context.Context, feedMessage *type
 			timestamp:  timestamp,
 			rawMessage: feedMessage.RawMessage,
 			message:    msg,
+			eventID:    *rk.EventID,
 			event:      event,
 			markets:    markets,
 		}, nil
@@ -308,6 +314,7 @@ func (f *FeedMessageFactory) BuildMessage(ctx context.Context, feedMessage *type
 			timestamp:  timestamp,
 			rawMessage: feedMessage.RawMessage,
 			message:    msg,
+			eventID:    *rk.EventID,
 			event:      event,
 			markets:    markets,
 		}, nil
@@ -535,6 +542,7 @@ type oddsChangeImpl struct {
 	timestamp  types.MessageTimestamp
 	rawMessage []byte
 	message    *feedXML.OddsChange
+	eventID    types.URN
 	event      interface{}
 	markets    []types.MarketWithOdds
 }
@@ -553,6 +561,10 @@ func (m oddsChangeImpl) RequestID() types.Optional[int] {
 
 func (m oddsChangeImpl) RawMessage() []byte {
 	return cloneBytes(m.rawMessage)
+}
+
+func (m oddsChangeImpl) EventID() types.URN {
+	return m.eventID
 }
 
 func (m oddsChangeImpl) Event() interface{} {
@@ -575,6 +587,7 @@ type betStopImpl struct {
 	timestamp  types.MessageTimestamp
 	requestID  types.Optional[int]
 	rawMessage []byte
+	eventID    types.URN
 	event      interface{}
 }
 
@@ -594,6 +607,10 @@ func (b betStopImpl) RawMessage() []byte {
 	return cloneBytes(b.rawMessage)
 }
 
+func (b betStopImpl) EventID() types.URN {
+	return b.eventID
+}
+
 func (b betStopImpl) Event() interface{} {
 	return b.event
 }
@@ -603,6 +620,7 @@ type betSettlementImpl struct {
 	timestamp  types.MessageTimestamp
 	rawMessage []byte
 	message    *feedXML.BetSettlement
+	eventID    types.URN
 	event      interface{}
 	markets    []types.MarketWithSettlement
 }
@@ -623,6 +641,10 @@ func (m betSettlementImpl) RawMessage() []byte {
 	return cloneBytes(m.rawMessage)
 }
 
+func (m betSettlementImpl) EventID() types.URN {
+	return m.eventID
+}
+
 func (m betSettlementImpl) Event() interface{} {
 	return m.event
 }
@@ -636,6 +658,7 @@ type betCancelImpl struct {
 	timestamp  types.MessageTimestamp
 	rawMessage []byte
 	message    *feedXML.BetCancel
+	eventID    types.URN
 	event      interface{}
 	markets    []types.MarketCancel
 }
@@ -654,6 +677,10 @@ func (m betCancelImpl) RequestID() types.Optional[int] {
 
 func (m betCancelImpl) RawMessage() []byte {
 	return cloneBytes(m.rawMessage)
+}
+
+func (m betCancelImpl) EventID() types.URN {
+	return m.eventID
 }
 
 func (m betCancelImpl) Event() interface{} {
@@ -688,6 +715,7 @@ type fixtureChangeImpl struct {
 	timestamp  types.MessageTimestamp
 	rawMessage []byte
 	message    *feedXML.FixtureChange
+	eventID    types.URN
 	event      interface{}
 }
 
@@ -705,6 +733,10 @@ func (f fixtureChangeImpl) RequestID() types.Optional[int] {
 
 func (f fixtureChangeImpl) RawMessage() []byte {
 	return cloneBytes(f.rawMessage)
+}
+
+func (f fixtureChangeImpl) EventID() types.URN {
+	return f.eventID
 }
 
 func (f fixtureChangeImpl) Event() interface{} {
@@ -737,6 +769,7 @@ type rollbackBetSettlementImpl struct {
 	timestamp  types.MessageTimestamp
 	rawMessage []byte
 	message    *feedXML.RollbackBetSettlement
+	eventID    types.URN
 	event      interface{}
 	markets    []types.Market
 }
@@ -757,6 +790,10 @@ func (m rollbackBetSettlementImpl) RawMessage() []byte {
 	return cloneBytes(m.rawMessage)
 }
 
+func (m rollbackBetSettlementImpl) EventID() types.URN {
+	return m.eventID
+}
+
 func (m rollbackBetSettlementImpl) Event() interface{} {
 	return m.event
 }
@@ -770,6 +807,7 @@ type rollbackBetCancelImpl struct {
 	timestamp  types.MessageTimestamp
 	rawMessage []byte
 	message    *feedXML.RollbackBetCancel
+	eventID    types.URN
 	event      interface{}
 	markets    []types.Market
 }
@@ -788,6 +826,10 @@ func (m rollbackBetCancelImpl) RequestID() types.Optional[int] {
 
 func (m rollbackBetCancelImpl) RawMessage() []byte {
 	return cloneBytes(m.rawMessage)
+}
+
+func (m rollbackBetCancelImpl) EventID() types.URN {
+	return m.eventID
 }
 
 func (m rollbackBetCancelImpl) Event() interface{} {
