@@ -1112,16 +1112,20 @@ the start of every recovery that ends while it is kept (`machine.lateOverRecover
 them to the gap it goes into (the delay gap, a lost queue's, the net's, and back from a gap it
 takes back). A start the lane did not need costs a repeat, never a skip.
 A start within the delay of an alive delayed in transit of the window's true start goes
-out unclamped and is refused. A refusal says the start was likely too early, so once the
-API has refused a recovery of the producer's failures in a row (`track.refused`, set in
-`machine.failed`), its re-issues read the window's start on the latest clock of the minute
-(`track.latestNow`), the reading that errs toward the API's window: with an alive on time in
-the minute, the first re-issue asks from the margin after the window's true start. The first
-request of a streak keeps the earliest reading, which an alive stamped ahead does not move;
-`track.rearm` (a completion, an alive after the producer went inactive, a producer up with
-nothing missing) and a failure with no gap left clear the flag. One refusal is the cost;
-with an alive stamped ahead in the minute, the re-issues after a refusal read the window's
-start that alive places. The net still judges
+out unclamped and is refused. A refusal says the start was likely too early, so once a
+recovery of the producer's failures in a row has failed at the request (`track.refused`, set
+in `machine.failed`; any error of the request call counts, a 503, a 429 or a network error
+among them, as the error is not parsed), its re-issues read the window's start on the
+latest clock of the minute (`track.latestNow`), the reading that errs toward the API's
+window, but no more than `edgeMargin` later than the earliest reading: with an alive on time
+in the minute and one delayed by up to the margin, the first re-issue asks from the margin
+after the window's true start. The first request of a streak keeps the earliest reading,
+which an alive stamped ahead does not move; `track.rearm` (a completion, an alive after the
+producer went inactive, a producer up with nothing missing) and a failure with no gap left
+clear the flag. One refusal is the cost; with an alive stamped ahead in the minute, the
+re-issues after a failure read the window's start up to the margin later than the earliest
+clock places it, whatever that alive's lead: a gap inside the window by less than twice
+the margin loses up to that much, one older than it up to the margin more. The net still judges
 a recovery's start without the margin (`active.netAfter`), on the reading the clamp took. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
 alive taken showed it, moved by any step of the SDK's clock since, is no clock

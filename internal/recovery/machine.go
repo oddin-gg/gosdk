@@ -1922,11 +1922,14 @@ func (m *machine) oldestGap(t *track) time.Time {
 // With an alive delayed in transit the window's start reads early, and a start within the
 // delay of the window's true start goes out and is refused. So once the API has refused a
 // recovery of the streak (track.refused), its re-issues read the window's start on the latest
-// clock of the minute (latestNow): a refusal says the start likely lay before the API's
-// window, and that reading, an alive on time among the minute's, places the window's start
-// where the API does, so the first re-issue asks from inside it. One refusal is the cost,
-// where a start moved inside the window loses what it skips for certain. The first request of
-// a streak keeps the earliest reading, which an alive stamped ahead does not move forward.
+// clock of the minute (latestNow), but no more than edgeMargin past the earliest reading: a
+// refusal says the start likely lay before the API's window, and that reading, an alive on
+// time among the minute's, places the window's start where the API does for an alive delayed
+// by up to the margin, so the first re-issue asks from inside it. The bound holds what an
+// alive stamped ahead in the minute moves with it to the margin, whatever its lead, and any
+// failure of the request counts as a refusal: the error is not parsed. One refusal is the
+// cost, where a start moved inside the window loses what it skips for certain. The first
+// request of a streak keeps the earliest reading, which an alive stamped ahead does not move.
 //
 // judged is the start without the margin, the gap's start clamped to the window's start: what
 // the safety net judges the recovery's start by (netAfter), so the margin makes none of its
@@ -1942,8 +1945,8 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 	if t.refused {
 		// a re-issue after the API refused the start: it likely lay before the API's window,
 		// so the window's start is read on the latest clock of the minute, the reading that
-		// errs toward where the API places it
-		low = t.latestNow(now).Add(-window)
+		// errs toward where the API places it, but no more than the margin past the earliest
+		low = earlierOf(t.latestNow(now).Add(-window), low.Add(edgeMargin(t)))
 	}
 	if !oldestGap.Before(low) {
 		after = m.capped(t, oldestGap)
@@ -2014,7 +2017,8 @@ func edgeMargin(t *track) time.Duration {
 // producer's clock the alives of the last minute show (latestNow): the safety net's
 // window checks take it so, as it places the window's start no earlier than the
 // earliest reading (earliestNow) that a recovery's start is clamped with (after; its
-// re-issues after a refusal take this reading too), and a
+// re-issues after a refusal read no later than this, and at most edgeMargin past the
+// earliest), and a
 // reset is refused, never made, when the two disagree. Each side errs the safe way: the
 // clamp asks for more, the net resets less. The last alive's clock alone would not do:
 // an alive delayed in transit reads it early, and the window's start with it, so a

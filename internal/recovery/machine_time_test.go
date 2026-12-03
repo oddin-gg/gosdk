@@ -1837,18 +1837,22 @@ func TestMachineTime_StartInsideADelayedAlivesWindowIsReissuedFromTheLatestClock
 }
 
 // A refusal moves the clamp to the latest clock of the minute for the re-issues of its streak
-// alone. A producer on time with a recovery window of an hour, a client's start 55 minutes
-// back, an alive on time and then one stamped 10 minutes ahead: the first recovery reads the
-// window's start on the earliest clock, which the alive stamped ahead does not move, and asks
-// from the client's start. Refused, its re-issue reads the latest clock, the alive stamped
-// ahead, and asks from the margin after the window's start that places, 49 minutes back: the
-// cost of a refusal with an alive stamped ahead in the minute. Once it completes, a new
-// recovery of a client's rewind 55 minutes back, with another alive stamped ahead in the
-// minute, reads the earliest clock again and asks from the rewind.
+// alone, and no more than the edge margin past the earliest. A producer on time with a recovery
+// window of an hour, a client's start 59 minutes 30 seconds back, an alive on time and then one
+// stamped 10 minutes ahead: the first recovery reads the window's start on the earliest clock,
+// which the alive stamped ahead does not move, and asks from the client's start. Refused, its
+// re-issue reads the latest clock, the alive stamped ahead, bound to the margin after the
+// earliest reading: the window's start 59 minutes back, and it asks from the margin after it,
+// 58 minutes back, not from the margin after the window's start the alive stamped ahead
+// places, 49 minutes back. That minute and a half is the cost of a refusal with an alive
+// stamped ahead in the minute. Once it completes, a new recovery of a client's rewind 59
+// minutes 30 seconds back, with another alive stamped ahead in the minute, reads the earliest
+// clock again and asks from the rewind.
 func TestMachineTime_AliveStampedAheadMovesNoFirstRequestAndTheLatestClockLastsForTheRefusedStreakAlone(t *testing.T) {
 	const ahead = 10 * time.Minute
+	const back = 59*time.Minute + 30*time.Second
 	f := newFeedWith(t, defaultSettings(), 60)
-	start := f.now().Add(-55 * time.Minute)
+	start := f.now().Add(-back)
 	f.cat.from[pre] = start
 	f.open(1, all)
 	f.startFeed()
@@ -1868,11 +1872,12 @@ func TestMachineTime_AliveStampedAheadMovesNoFirstRequestAndTheLatestClockLastsF
 	f.advance(time.Second)
 	expect(t, len(f.snapshots(pre)), asked+1, "asked for again after the first backoff")
 	retry := f.lastSnapshot(pre)
-	expectTime(t, retry.after, f.now().Add(ahead-time.Hour+windowEdgeMargin), "the re-issue's start, the margin after the window's start on the latest clock")
+	expectTime(t, retry.after, f.now().Add(-time.Hour+2*windowEdgeMargin),
+		"the re-issue's start, the margin after the window's start on the latest clock, bound to the margin after the earliest reading")
 	f.complete(retry, 1)
 	expect(t, f.isDown(pre), false, "up once the re-issue completes")
 
-	rewind := f.now().Add(-55 * time.Minute)
+	rewind := f.now().Add(-back)
 	f.m.rewind(pre, rewind)
 	f.clock.advance(time.Second)
 	f.unsubscribed(pre)
@@ -1881,6 +1886,40 @@ func TestMachineTime_AliveStampedAheadMovesNoFirstRequestAndTheLatestClockLastsF
 	f.advance(time.Second)
 	expect(t, len(f.snapshots(pre)), asked+2, "a new recovery once the producer says subscribed again")
 	expectTime(t, f.lastSnapshot(pre).after, rewind, "the new recovery's start, the client's rewind on the earliest clock")
+}
+
+// Any failure of the request counts as a refusal, a 503 among them, and an alive stamped ahead
+// by more than the window may be in the minute: the re-issue reads the window's start no more
+// than the edge margin past the earliest clock. A producer on time with a recovery window of
+// an hour, a client's start 30 minutes back, an alive on time and then one stamped two hours
+// ahead, and a 503 to the first recovery. The re-issue asks from the client's start, inside the
+// window by every alive on time. Read on the latest clock alone, the window's start lay an hour
+// after the SDK's clock, and the re-issue asked from the margin after it, in the producer's
+// future: the whole gap would have been closed unasked.
+func TestMachineTime_FailureWithAnAliveStampedFarAheadMovesTheReissueNoMoreThanTheEdgeMargin(t *testing.T) {
+	const ahead = 2 * time.Hour
+	f := newFeedWith(t, defaultSettings(), 60)
+	start := f.now().Add(-30 * time.Minute)
+	f.cat.from[pre] = start
+	f.open(1, all)
+	f.startFeed()
+	f.lost(1)
+	f.alive(pre)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(pre, ahead, true)
+	f.reopened(1)
+	first := f.lastSnapshot(pre)
+	expectTime(t, first.after, start, "the first recovery's start, the client's start")
+
+	f.refuse(first)
+	asked := len(f.snapshots(pre))
+	f.clock.advance(backoffs[0] - time.Second)
+	f.alive(pre)
+	f.advance(time.Second)
+	expect(t, len(f.snapshots(pre)), asked+1, "asked for again after the first backoff")
+	retry := f.lastSnapshot(pre)
+	expectTime(t, retry.after, start, "the re-issue's start, the client's start")
+	expect(t, retry.after.After(f.now()), false, "the re-issue starts no later than the SDK's clock")
 }
 
 // One alive stamped more than a day behind the SDK's clock between alives on time is no
