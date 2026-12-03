@@ -385,3 +385,91 @@ func TestDiscard_TheEarliestStartInsideTheWindowIsTakenFromWhicheverLanesGapHold
 	expect(t, older.after.Before(low), false, "the older start is inside the window")
 	expectTime(t, again.after, older.after, "from the older recovery's start, held by the second lane's gap")
 }
+
+// A producer's clock steadily an hour ahead of the SDK's, a window of an hour, and a client's
+// start 90 minutes back: the recovery asks from the margin after the window's start, a minute
+// after the SDK's clock, as for any producer ahead by about its window. A session drops it
+// while the client has the producer disabled, and the recovery that asks again 20 seconds
+// later asks from where the dropped one asked, still inside the window, not from the margin
+// after the window's start as it is then, 20 seconds past it.
+func TestDiscard_RecoveryOfAProducerAheadByItsWindowIsAskedAgainFromWhereItAsked(t *testing.T) {
+	const ahead = time.Hour
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.cat.from[pre] = f.now().Add(-90 * time.Minute)
+	f.open(1, all)
+	f.startFeed()
+	f.aliveOffBy(pre, ahead, true)
+	first := f.lastSnapshot(pre)
+	expectTime(t, first.after, f.now().Add(ahead-time.Hour+windowEdgeMargin), "the first recovery's start, the margin after the window's start")
+	expect(t, first.after.After(f.now()), true, "the first recovery starts after the SDK's clock")
+	f.accept(first)
+	aheadFor := func(d time.Duration) {
+		for range int(d / time.Second) {
+			f.clock.advance(time.Second)
+			f.aliveOffBy(pre, ahead, true)
+			f.m.tick()
+		}
+	}
+	aheadFor(10 * time.Second)
+	f.cat.disabled[pre] = true
+	f.m.recoveryDiscarded(sid(1), pre, first.requestID)
+	f.snapshotComplete(1, pre, first.requestID)
+	delete(f.cat.disabled, pre)
+	aheadFor(10 * time.Second)
+	again := f.lastSnapshot(pre)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	low := f.now().Add(ahead - time.Hour)
+	expect(t, first.after.Before(low), false, "the dropped recovery's start is inside the window")
+	expectTime(t, again.after, first.after, "from where the dropped recovery asked, not from the margin after the window's start as it is then")
+}
+
+// Two sessions, a window of an hour: session 2's channel is lost and stays lost for an hour,
+// so its gap is older than the window when the channel is back; session 1's channel is lost 40
+// seconds after it, a gap that began inside the window by 20 seconds when both are back. The
+// recovery covers both gaps and asks from where session 1's began: the margin after the
+// window's start, from where a gap older than the window is asked for, lies 40 seconds past
+// it, which the API still holds and session 1 never had.
+func TestMachine_AGapInsideTheWindowKeepsItsStartBesideAGapOlderThanTheWindow(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	bound := map[int]bool{1: true, 2: true}
+	run := func(d time.Duration) {
+		for range int(d / time.Second) {
+			f.clock.advance(time.Second)
+			if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+				for _, p := range []int{pre, live} {
+					f.alive(p)
+					for n, b := range bound {
+						if b {
+							f.sessionAlive(n, p)
+						}
+					}
+				}
+			}
+			f.m.tick()
+		}
+	}
+	run(10 * time.Second)
+	f.lost(2)
+	bound[2] = false
+	older := f.m.session(sid(2)).lane(pre).gap.from
+	expect(t, older.IsZero(), false, "session 2's gap has a start")
+	run(40 * time.Second)
+	f.lost(1)
+	bound[1] = false
+	inside := f.m.session(sid(1)).lane(pre).gap.from
+	expect(t, inside.After(older.Add(30*time.Second)), true, "session 1's gap begins at least 30 seconds after session 2's")
+	run(inside.Add(time.Hour - 20*time.Second).Sub(f.now()))
+	before := len(f.snapshots(pre))
+	f.reopened(1)
+	f.reopened(2)
+	expect(t, len(f.snapshots(pre)), before+1, "a recovery once both channels are bound")
+	low := f.now().Add(-time.Hour)
+	expect(t, older.Before(low), true, "session 2's gap began before the window")
+	expect(t, inside.Before(low), false, "session 1's gap began inside the window")
+	expect(t, inside.Before(low.Add(windowEdgeMargin)), true, "session 1's gap began inside the margin after the window's start")
+	expectTime(t, f.lastSnapshot(pre).after, inside, "from where session 1's gap began")
+}

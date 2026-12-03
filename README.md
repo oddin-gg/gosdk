@@ -415,24 +415,27 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   ahead of the SDK's counting as the SDK's. The alives of the SDK's own alive channel
   received while the client has the producer disabled count among them: its clock runs
   all the same, though they say nothing of its status. One alive stamped ahead moves none
-  of them forward, also the first after an enable. The stateful recovery window a recovery's start is clamped to is placed by the
-  earliest clock those alives show, so one alive stamped ahead does not move the clamp
-  forward either: a gap inside the window is asked for from where it began, however near
-  the window's start. A start before the window's start is asked for from one minute after
-  it (a quarter of the window, for a window shorter than four minutes: 15 seconds for a
-  window of a minute), and so is the start of a producer ahead of the SDK by about its
-  window or more: an alive delayed on its way makes that clock read early by its delay, and
-  the API refuses a start before its window. A gap older than the window loses up to that
-  margin more at its edge, but never what a recovery it repeats sent: a gap that asks again
-  for what a subscription dropped while the producer was disabled, lost with its queue, or
-  may have lost to a queue length limit while it was late, recoveries' messages among it,
-  asks from no later than the earliest start of those recoveries still inside the window (one
-  that has left the window hides none of the later ones); that repeats what lies between
-  that start and the margin. A start within such a delay of the window's start can be refused
-  once: once the API has refused a recovery, its re-issues read the window's start on the
-  latest clock those alives show, which an alive on time places where the API does, and
-  ask from the margin after it. The clamp goes back to the earliest clock once a recovery
-  completes, or the failures in a row end otherwise. A producer
+  of them forward, also the first after an enable. The stateful recovery window a
+  recovery's start is clamped to is placed by the earliest clock those alives show, so one
+  alive stamped ahead does not move the clamp forward either: a gap inside the window is
+  asked for from where it began, however near the window's start, also for a producer
+  ahead of the SDK by about its window. A start before the window's start is asked for from
+  one minute after it (a quarter of the window, for a window shorter than four minutes: 15
+  seconds for a window of a minute), also when that lies after the SDK's clock, for a
+  producer ahead of the SDK by about its window or more: an alive delayed on its way makes
+  that clock read early by its delay, and the API refuses a start before its window. A gap
+  older than the window loses up to that margin more at its edge, but never what another
+  gap needs: a recovery that also covers a gap that began inside the window asks from no
+  later than that gap's start, and a gap that asks again for what a subscription dropped
+  while the producer was disabled, lost with its queue, or may have lost to a queue length
+  limit while it was late, recoveries' messages among it, asks from no later than the
+  earliest start of those recoveries still inside the window (one that has left the window
+  hides none of the later ones); that repeats what lies between that start and the margin.
+  A start within such a delay of the window's start can be refused once: once the API has
+  refused a recovery, its re-issues read the window's start on the latest clock those
+  alives show, which an alive on time places where the API does, and ask from the margin
+  after it. The clamp goes back to the earliest
+  clock once a recovery completes, or the failures in a row end otherwise. A producer
   whose clock is steadily ahead of the SDK's gets its recoveries from the SDK's clock:
   they repeat up to that lead more than needed. An alive stamped more
   than a day behind the SDK's clock and the producer's clock as its alives showed it, or

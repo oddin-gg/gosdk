@@ -1995,11 +1995,11 @@ func TestMachineTime_ProducerAheadByAboutItsWindowWithADelayedAliveIsAskedFromTh
 
 // A producer's clock steadily 59 minutes 30 seconds ahead of the SDK's, a window of an hour,
 // and a client's start ten seconds back: the window's start lies 30 seconds before the SDK's
-// clock, and the start inside the window by 20 seconds, which the clamp keeps. The margin
-// after the window's start lies after the SDK's clock, so the raise for a producer ahead by
-// about its window takes the start there, and the warning says the start lay inside the
-// window, not before it.
-func TestMachineTime_RaiseOfAStartInsideTheEdgeMarginIsAWarningThatItIsInsideTheWindow(t *testing.T) {
+// clock, and the start inside the window by 20 seconds. The margin after the window's start
+// lies after the SDK's clock, where a start before the window goes for such a producer; the
+// start inside it is asked for from where it is, as any start inside the window, the net
+// judges it, and nothing is warned: the 40 seconds up to the margin are recovered.
+func TestMachineTime_StartInsideTheWindowOfAProducerAheadByAboutItsWindowIsKept(t *testing.T) {
 	const ahead = 59*time.Minute + 30*time.Second
 	f := newFeedWith(t, defaultSettings(), 60)
 	from := f.now().Add(-10 * time.Second)
@@ -2011,9 +2011,12 @@ func TestMachineTime_RaiseOfAStartInsideTheEdgeMarginIsAWarningThatItIsInsideThe
 	r := f.lastSnapshot(pre)
 	low := f.now().Add(ahead - time.Hour)
 	expect(t, from.Before(low), false, "the start lies inside the window")
-	expectTime(t, r.after, low.Add(windowEdgeMargin), "the recovery's start")
-	expectTime(t, f.m.byID[pre].active.netAfter, low, "the start the net judges, without the margin")
-	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(r.requestID)+" of producer 1: the gap began at "+fmtTime(from)+
-		", inside the producer's stateful recovery window of 60 minutes by less than 1m0s; asking from "+fmtTime(r.after)+
-		", the window's start plus that margin, so 40s of what the producer sent is not recovered")
+	expect(t, low.Add(windowEdgeMargin).After(f.now()), true, "the margin after the window's start lies after the SDK's clock")
+	expectTime(t, r.after, from, "the recovery's start, the client's start")
+	expectTime(t, f.m.byID[pre].active.netAfter, from, "the start the net judges")
+	for _, line := range f.logs.take() {
+		if strings.Contains(line, "stateful recovery window") {
+			t.Fatalf("a start inside the window is warned: %q", line)
+		}
+	}
 }

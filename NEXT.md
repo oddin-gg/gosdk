@@ -1083,23 +1083,26 @@ the last minute shows ahead by more than its stateful recovery window is asked f
 the window's start as the earliest of them places it (`track.earliestNow`), which then
 lies after the SDK's clock; one alive stamped ahead places no such start by itself. The
 clamp to the window reads that same earliest clock (`machine.after`), so the last alive
-stamped ahead moves the window's start no further forward than the raise does: a gap
-inside the window is asked for from where it began, not from the cap. That earliest clock
+stamped ahead does not move the window's start forward: a gap inside the window is asked
+for from where it began, not from the cap. That earliest clock
 reads early by the transit of an alive that was delayed, and the API refuses a start
 before its window, so retries clamped to the window's start read so would keep failing
 while delayed alives keep arriving: a start before the window's start is clamped to the
 window's start plus `edgeMargin` (`windowEdgeMargin`, one minute, at most a quarter of the
-window), and a raise for a producer ahead by about its window or more goes there too, which
-the cap at the SDK's clock does not take back. The clamp decides on the window's start, not
-on the margin after it: a gap that began inside the window keeps its start, however near
-the edge, since moving it would skip what the API still holds and the snapshot_complete
-would close the gap over it; one older than the window loses up to the margin at its edge.
-A gap that asks again for the messages of recoveries a lane may have held keeps where each of
-them asked from (`gap.asked`, a set of `starts`, at most `maxStarts`, 8), and the clamp asks
-from no later than the earliest of all the producer's gaps' starts still inside the window,
-by the reading the clamp takes (`machine.earliestAsked`): the edge, a moment on, would skip
-the start of what that recovery sent, and an earlier start that has left the window hides
-none of the later ones. The starts a lane may hold (`machine.heldAsked`) are those of the
+window), which is not capped: it lies before the producer's now as the cap places it, but
+for a producer ahead by about its window or more, where the cap at the SDK's clock would
+ask from before the window. The clamp decides on the oldest gap's start against the window's
+start, not on the margin after it: a gap that began inside the window keeps its start,
+however near the edge, a producer ahead by about its window included, since moving it would
+skip what the API still holds and the snapshot_complete would close the gap over it; one
+older than the window loses up to the margin at its edge, and no more than that: the
+clamped start goes no later than the earliest start inside the window, by the reading the
+clamp takes, of the producer's gap, the client's rewind and the lanes' gaps, and of the
+recoveries a lane's gap asks for again (`machine.earliestInWindow`). A gap that asks again
+for the messages of recoveries a lane may have held keeps where each of them asked from
+(`gap.asked`, a set of `starts`, at most `maxStarts`, 8; a lane's gap alone has them): the
+edge, a moment on, would skip the start of what that recovery sent, and an earlier start
+that has left the window hides none of the later ones. The starts a lane may hold (`machine.heldAsked`) are those of the
 recovery in flight, of the recoveries that ended without reaching the session
 (`ended.undelivered`), and of the completions whose jump the lane keeps and that the start
 reaches back past (`jump.asked`). A dropped recovery's gap takes its start
@@ -1111,14 +1114,14 @@ takes back). A start the lane did not need costs a repeat, never a skip.
 A start within the delay of an alive delayed in transit of the window's true start goes
 out unclamped and is refused. A refusal says the start was likely too early, so once the
 API has refused a recovery of the producer's failures in a row (`track.refused`, set in
-`machine.failed`), its re-issues read the window's start, for the clamp and the raise, on
-the latest clock of the minute (`track.latestNow`), the reading that errs toward the API's
-window: with an alive on time in the minute, the first re-issue asks from the margin after
-the window's true start. The first request of a streak keeps the earliest reading, which
-an alive stamped ahead does not move; `track.rearm` (a completion, an alive after the
-producer went inactive, a producer up with nothing missing) and a failure with no gap left
-clear the flag. One refusal is the cost; with an alive stamped ahead in the minute, the
-re-issues after a refusal read the window's start that alive places. The net still judges
+`machine.failed`), its re-issues read the window's start on the latest clock of the minute
+(`track.latestNow`), the reading that errs toward the API's window: with an alive on time in
+the minute, the first re-issue asks from the margin after the window's true start. The first
+request of a streak keeps the earliest reading, which an alive stamped ahead does not move;
+`track.rearm` (a completion, an alive after the producer went inactive, a producer up with
+nothing missing) and a failure with no gap left clear the flag. One refusal is the cost;
+with an alive stamped ahead in the minute, the re-issues after a refusal read the window's
+start that alive places. The net still judges
 a recovery's start without the margin (`active.netAfter`), on the reading the clamp took. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
 alive taken showed it, moved by any step of the SDK's clock since, is no clock
@@ -1148,9 +1151,7 @@ checks less cautious; and both window checks (`producerOutsideWindow`,
 recovery after a reset starts there. A client's rewind earlier than the session's
 checkpoint at the request is named over the session's own late start, before or after
 the start as it went out (`active.after`), so the late start's exemption at the last
-acceptance never covers a rewind the recovery replays. A start inside the window that the
-raise for a producer ahead moved to the margin is warned as such, not as one before the
-window. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+acceptance never covers a rewind the recovery replays. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
 recovery of the producer is asked for, an alive that places the producer's clock at the

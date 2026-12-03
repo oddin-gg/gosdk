@@ -104,7 +104,7 @@ func TestMachine_ClampToTheStatefulRecoveryWindowIsAWarningWithWhatIsDropped(t *
 func clampLine(level string, r snapshotRequest, gapStart time.Time) string {
 	return level + " Recovery " + strconv.Itoa(r.requestID) + " of producer 1: the gap began at " + fmtTime(gapStart) +
 		", before the producer's stateful recovery window of 4320 minutes; asking from " + fmtTime(r.after) +
-		", the window's start plus a margin, so " + r.after.Sub(gapStart).String() + " of what the producer sent is not recovered, " +
+		", no later than the window's start plus a margin, so " + r.after.Sub(gapStart).String() + " of what the producer sent is not recovered, " +
 		r.after.Add(-windowEdgeMargin).Sub(gapStart).String() + " of it from before the window"
 }
 
@@ -207,7 +207,7 @@ func TestMachine_StartBeforeAOneMinuteWindowIsClampedToAQuarterOfItAfterItsStart
 	expectTime(t, r.after, f.now().Add(-45*time.Second), "the start")
 	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(r.requestID)+" of producer 1: the gap began at "+fmtTime(from)+
 		", before the producer's stateful recovery window of 1 minutes; asking from "+fmtTime(r.after)+
-		", the window's start plus a margin, so 25s of what the producer sent is not recovered, 10s of it from before the window")
+		", no later than the window's start plus a margin, so 25s of what the producer sent is not recovered, 10s of it from before the window")
 }
 
 // A window of four minutes takes the full windowEdgeMargin, a quarter of it: a gap that began

@@ -1797,27 +1797,16 @@ func fromWhere(after time.Time) string {
 	return "from " + after.UTC().Format(time.RFC3339Nano)
 }
 
-// clamped logs a recovery asked for from after, the producer's stateful recovery
-// window's start plus edgeMargin, not from gapStart, where its oldest gap began:
-// what the producer sent between them is not recovered. judged is the gap's start
-// clamped to the window's start alone (after): later than gapStart when the gap began
-// before the window, where the API keeps nothing; otherwise the gap began inside the
-// window, which the clamp keeps, and only the raise for a producer ahead of the SDK by
-// about its window moved the start to the margin. A warning the first time for that gap;
-// the re-issues of the same request, with the window moving on, are debug.
+// clamped logs a recovery asked for from after, inside the producer's stateful recovery
+// window, no later than its start plus edgeMargin, not from gapStart, where its oldest gap
+// began, before the window: what the producer sent between them is not recovered. judged is
+// the window's start. A warning the first time for that gap; the re-issues of the same
+// request, with the window moving on, are debug.
 func (m *machine) clamped(t *track, requestID int, gapStart, judged, after time.Time) {
-	var msg string
-	if judged.After(gapStart) {
-		msg = fmt.Sprintf("Recovery %d of producer %d: the gap began at %s, before the producer's stateful recovery window of %d minutes;"+
-			" asking from %s, the window's start plus a margin, so %s of what the producer sent is not recovered, %s of it from before the window",
-			requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(),
-			after.UTC().Format(time.RFC3339Nano), after.Sub(gapStart), judged.Sub(gapStart))
-	} else {
-		msg = fmt.Sprintf("Recovery %d of producer %d: the gap began at %s, inside the producer's stateful recovery window of %d minutes by less than %s;"+
-			" asking from %s, the window's start plus that margin, so %s of what the producer sent is not recovered",
-			requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(), edgeMargin(t),
-			after.UTC().Format(time.RFC3339Nano), after.Sub(gapStart))
-	}
+	msg := fmt.Sprintf("Recovery %d of producer %d: the gap began at %s, before the producer's stateful recovery window of %d minutes;"+
+		" asking from %s, no later than the window's start plus a margin, so %s of what the producer sent is not recovered, %s of it from before the window",
+		requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(),
+		after.UTC().Format(time.RFC3339Nano), after.Sub(gapStart), judged.Sub(gapStart))
 	if !t.clampWarnedFrom.Equal(gapStart) {
 		t.clampWarnedFrom = gapStart
 		m.log.Warnf("%s", msg)
@@ -1913,32 +1902,35 @@ func (m *machine) oldestGap(t *track) time.Time {
 	return oldest
 }
 
-// after is where a recovery starts: the oldest open gap, clamped to the
-// producer's stateful recovery window and capped at the producer's now, but never
-// before the window's start plus edgeMargin when every alive of the last minute
-// places that after the SDK's clock, a producer ahead of the SDK by about its window or
-// more; the zero
-// time asks for a full snapshot. The window's start is read on the earliest clock
-// the alives of the last minute show (earliestNow), the reading the raise takes
-// too: one alive stamped ahead, the last, say, moves neither the clamp nor the
-// raise forward by itself, so a gap inside the window is asked for from where it
-// began, and the cap holds, as it holds the points. A start before the window's start is
-// clamped to the window's start plus edgeMargin, and a raise goes there too, which the cap
-// does not take back. A start inside the window keeps it, however near the edge: moved to
-// the margin, it would skip what the API still holds, and the snapshot_complete would close
-// the gap over it. With an alive delayed in transit the window's start reads early, and a
-// start within the delay of the window's true start goes out and is refused. So once the
-// API has refused a recovery of the streak (track.refused), its re-issues read the window's
-// start on the latest clock of the minute (latestNow), the raise with it: a refusal says
-// the start likely lay before the API's window, and that reading, an alive on time among
-// the minute's, places the window's start where the API does, so the first re-issue asks
-// from inside it. One refusal is the cost, where a start moved inside the window loses what
-// it skips for certain. The first request of a streak keeps the earliest reading, which an
-// alive stamped ahead does not move forward.
+// after is where a recovery starts: the oldest open gap, clamped to the producer's stateful
+// recovery window and capped at the producer's now; the zero time asks for a full snapshot.
+// The window's start is read on the earliest clock the alives of the last minute show
+// (earliestNow): one alive stamped ahead, the last, say, does not move it forward, so a gap
+// inside the window is asked for from where it began, and the cap holds, as it holds the
+// points. A start inside the window keeps it, however near the edge: moved, it would skip what
+// the API still holds, and the snapshot_complete would close the gap over it.
 //
-// judged is the start without that margin, the gap's start clamped to the window's start:
-// what the safety net judges the recovery's start by (netAfter), so the margin makes none
-// of its checks less cautious.
+// A start before the window's start goes edgeMargin after it, but never past the earliest
+// start inside the window of another gap of the producer, or of a recovery that a gap asks for
+// again (earliestInWindow): the margin is the cost of a gap older than the window alone. That
+// start is not capped: it lies before the producer's now as the cap places it, but for a
+// producer whose clock every alive of the minute shows ahead of the SDK's by about its window
+// or more, where the cap at the SDK's clock would ask from before the window, which the API
+// refuses; the window's start and the margin after it, as those alives place them, are all
+// there is to ask for then.
+//
+// With an alive delayed in transit the window's start reads early, and a start within the
+// delay of the window's true start goes out and is refused. So once the API has refused a
+// recovery of the streak (track.refused), its re-issues read the window's start on the latest
+// clock of the minute (latestNow): a refusal says the start likely lay before the API's
+// window, and that reading, an alive on time among the minute's, places the window's start
+// where the API does, so the first re-issue asks from inside it. One refusal is the cost,
+// where a start moved inside the window loses what it skips for certain. The first request of
+// a streak keeps the earliest reading, which an alive stamped ahead does not move forward.
+//
+// judged is the start without the margin, the gap's start clamped to the window's start: what
+// the safety net judges the recovery's start by (netAfter), so the margin makes none of its
+// checks less cautious.
 func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time) {
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 || oldestGap.IsZero() {
@@ -1948,63 +1940,55 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 	now := m.clock.Now()
 	low := t.earliestNow(now).Add(-window)
 	if t.refused {
-		// a re-issue after the API refused the start: it likely lay before the API's
-		// window, so the window's start is read on the latest clock of the minute, the
-		// reading that errs toward where the API places it
+		// a re-issue after the API refused the start: it likely lay before the API's window,
+		// so the window's start is read on the latest clock of the minute, the reading that
+		// errs toward where the API places it
 		low = t.latestNow(now).Add(-window)
 	}
-	edge := low.Add(edgeMargin(t))
-	after, judged = m.capped(t, oldestGap), m.capped(t, oldestGap)
-	if oldestGap.Before(low) {
-		// before the window's start: from the margin after it. A start inside the window
-		// keeps it, however near the edge: moving it would skip what the API still holds
-		after, judged = m.capped(t, edge), m.capped(t, low)
-		if asked, ok := m.earliestAsked(t, low); ok {
-			// a gap that asks again for what a session dropped, or may have lost, asks from
-			// no later than the earliest of the recoveries it repeats whose start is still
-			// inside the window: the edge, a moment on, lies past it, and would skip the
-			// start of what that recovery sent; one that has left the window hides none
-			// of the later ones
-			after = m.capped(t, earlierOf(edge, asked))
-		}
+	if !oldestGap.Before(low) {
+		after = m.capped(t, oldestGap)
+		return after, after
 	}
-	if edge.After(now.wall) && after.Before(edge) {
-		// a producer's clock ahead of the SDK's by about its window or more: the cap at the
-		// SDK's clock would ask from before the window, which the API refuses; the window's
-		// start, as the alives of the minute agree on it, is all there is to ask for, as
-		// for any gap older than the window, and the margin after it, which the cap does
-		// not take back
-		after, judged = edge, low
+	after = low.Add(edgeMargin(t))
+	if at, ok := m.earliestInWindow(t, low); ok {
+		// a gap that began inside the window, or a recovery a gap asks for again whose start
+		// is still inside it, what a session dropped or may have lost: the edge would skip
+		// its start; one that has left the window hides none of the later ones
+		after = earlierOf(after, at)
 	}
-	return after, judged
+	return after, low
 }
 
-// earliestAsked is the earliest start at or after floor among those of the recoveries that
-// the producer's gap, or any of its lanes' gaps, asks for again (gap.asked), and whether
-// there is one.
-func (m *machine) earliestAsked(t *track, floor time.Time) (time.Time, bool) {
+// earliestInWindow is the earliest time at or after low among the starts of the producer's
+// gap, the client's rewind and its lanes' gaps, and the starts of the recoveries that its
+// lanes' gaps ask for again (gap.asked), and whether there is one. The producer's own gap asks
+// for no recovery again: a recovery it covered that a session dropped is that lane's gap from
+// then on (retryWhatWasDropped).
+func (m *machine) earliestInWindow(t *track, low time.Time) (time.Time, bool) {
 	var earliest time.Time
 	found := false
-	consider := func(g *gap) {
-		if g == nil {
-			return
-		}
-		if at, ok := g.asked.earliestFrom(floor); ok && (!found || at.Before(earliest)) {
+	consider := func(at time.Time, ok bool) {
+		if ok && !at.Before(low) && (!found || at.Before(earliest)) {
 			earliest, found = at, true
 		}
 	}
-	consider(t.gap)
+	if t.gap != nil {
+		consider(t.gap.from, true)
+	}
+	if t.rewind != nil {
+		consider(t.rewind.from, true)
+	}
 	for _, s := range m.sessions {
-		if l := s.lane(t.id); l != nil {
-			consider(l.gap)
+		if l := s.lane(t.id); l != nil && l.gap != nil {
+			consider(l.gap.from, true)
+			consider(l.gap.asked.earliestFrom(low))
 		}
 	}
 	return earliest, found
 }
 
 // windowEdgeMargin is how far after the window's start (earliestNow less the window) a
-// recovery's start goes at most when it lies before that start and is clamped, or is
-// raised to it (edgeMargin). The earliest clock the alives of the last minute show reads
+// recovery's start goes at most when it lies before that start and is clamped (edgeMargin). The earliest clock the alives of the last minute show reads
 // early by the transit of an alive that was delayed, and the API refuses a start before its
 // window: clamped to the window's start read so, every retry would be refused for as long
 // as delayed alives keep arriving. The margin keeps a clamped start inside the window for a
@@ -2014,7 +1998,7 @@ func (m *machine) earliestAsked(t *track, floor time.Time) (time.Time, bool) {
 const windowEdgeMargin = time.Minute
 
 // edgeMargin is the margin after the producer's window start that a recovery's start
-// before the window is clamped to, or a start is raised to: windowEdgeMargin, at most a
+// before the window is clamped to at most: windowEdgeMargin, at most a
 // quarter of the window. A full minute of a short window would reach the producer's now
 // (for a window of a minute, with alives on time), and a gap older than the window would
 // be asked for from the producer's now, past everything the window still holds of it; a
@@ -4089,8 +4073,9 @@ type gap struct {
 	onlyLate bool
 	// asked are where the recoveries asked from whose messages the session dropped or lost,
 	// or its queue may have dropped while it was late, and that this gap asks for again
-	// (retryWhatWasDropped, heldAsked, lane.lateAsked), each on its own. A recovery of the
-	// gap asks from no later than the earliest of them still inside the window (after):
+	// (retryWhatWasDropped, heldAsked, lane.lateAsked), each on its own: a lane's gap alone
+	// has them. A recovery of the gap asks from no later than the earliest of them still
+	// inside the window (after, earliestInWindow):
 	// clamped to the window's edge as it is then, it would skip the start of what that
 	// recovery sent.
 	asked starts
@@ -4150,9 +4135,8 @@ type active struct {
 	requestID int
 	// after is where it starts, the zero time for a full snapshot.
 	after time.Time
-	// netAfter is after without edgeMargin, where a start clamped or raised to
-	// the window's start took it, the gap's start clamped to the window's start: what
-	// the safety net judges the start by
+	// netAfter is after without edgeMargin, the window's start where a start before it was
+	// clamped, the gap's start otherwise: what the safety net judges the start by
 	// (earlierThanCheckpoints, askedFromTheWindowEdge), as cautious as without the margin.
 	netAfter time.Time
 	// issuedWall is when it was asked for by the SDK's wall clock: what the
