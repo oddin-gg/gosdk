@@ -495,7 +495,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   one of those is open), and a recovery is asked for from the earliest start, as for any gap: at once
   when an alive came within `WithMaxInactivity`, else at the next alive, with the
   usual limits, backoff, deadline and window clamp, so a disable longer than the
-  producer's stateful recovery window is asked for from the window's start. The
+  producer's stateful recovery window is asked for from the window's start plus its edge
+  margin (one minute, at most a quarter of the window). The
   producer is up when that recovery completes. The same holds for a disable of any
   length, and for a disable and an enable between two looks of the SDK (it counts
   every change of the enabled state, and reads that count with the state before it
