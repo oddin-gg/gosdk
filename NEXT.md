@@ -1104,10 +1104,15 @@ put or one that jumps is still refused. The alive channel follows the clocks of 
 at most (`farClocksKept`); a further one is judged by `clockSample` alone, and one whose every
 alive is refused is silent to the SDK. The machine takes the alives the actor hands over for
 clocks; `machine.alive`, the entry the tests drive without the actor, judges them by a gate of
-its own. Ages, lateness, the safety net and
+its own. Ages, lateness and
 the order of messages against a request read `producerNow`, the last alive's offset, as
-before; the net's window checks (`windowStart`) so place the window's start no earlier
-than the clamp does, and where the two readings disagree a reset is refused, never made.
+before. The net's window checks (`windowStart`) read the latest clock the alives of the
+last minute show (`track.latestNow`, the counterpart of `earliestNow`): the last alive's
+alone, delayed in transit, would read the window's start early and pass a reset whose
+follow-up, clamped once on-time alives place the start where it is, skips the first
+seconds after the checkpoint. So each side errs the safe way, the clamp by asking for
+more, the net by resetting less; it places the window's start no earlier than the clamp
+does, and where the two readings disagree a reset is refused, never made.
 The net judges a recovery's start without the margin (`active.netAfter`, read by
 `earlierThanCheckpoints` and `askedFromTheWindowEdge`), so the margin makes none of its
 checks less cautious; and both window checks (`producerOutsideWindow`,

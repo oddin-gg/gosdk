@@ -187,11 +187,12 @@ func TestNet_RecoveryRecordsWhyItStartedBeforeTheCheckpoint(t *testing.T) {
 // A rewind older than the window has the net's recovery start windowEdgeMargin after the
 // window's start; the check at the last acceptance judges it where the window's start
 // placed it, without the margin, so the margin makes the check no less cautious. The
-// session is 20 minutes behind, and an alive delayed by ten minutes and a half before the
-// last acceptance moves the window's edge back by that much: the recovery's start without
-// the margin lies less than the eleven minutes of the net's reserve to the edge inside the
-// window, and the reset is not made. Judged with the margin, it would lie past them, and it
-// would be.
+// session is 20 minutes behind, and for 75 seconds before the last acceptance every alive
+// of the prematch producer arrives twelve minutes late, so the latest clock the alives of
+// the last minute show moves the window's edge back by that much, less the time gone by:
+// the recovery's start without the margin lies less than the eleven minutes of the net's
+// reserve to the edge inside the window, and the reset is not made. Judged with the margin,
+// it would lie past them, and it would be.
 func TestNet_WindowEdgeCheckJudgesAClampedRecoveryWithoutTheEdgeMargin(t *testing.T) {
 	f := upNetNeverLate(t, 60)
 	f.runFor(70 * time.Minute)
@@ -205,8 +206,12 @@ func TestNet_WindowEdgeCheckJudgesAClampedRecoveryWithoutTheEdgeMargin(t *testin
 	expectTime(t, preReq.after, low.Add(windowEdgeMargin), "the recovery starts after the window's start by the margin")
 	expectTime(t, f.m.byID[pre].active.netAfter, low, "the start the net judges")
 	f.accept(preReq)
-	f.clock.advance(time.Second)
-	f.aliveOffBy(pre, -(10*time.Minute + 30*time.Second), true)
+	f.preSkew = 12 * time.Minute // every alive of the minute delayed, and the on-time ones gone
+	f.stale(1, 20*time.Minute, 75*time.Second, func() bool { return false })
+	tr := f.m.byID[pre]
+	start, _ := f.m.windowStart(tr)
+	expect(t, tr.active.netAfter.Before(start.Add(resetReserve(tr))), true, "the start the net judges lies inside the reserve")
+	expect(t, tr.active.after.Before(start.Add(resetReserve(tr))), false, "the start with the margin lies past it")
 	f.accept(liveReq)
 	expect(t, len(f.out.resets), 0, "resets")
 	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
@@ -243,13 +248,14 @@ func TestNet_RewindInsideTheEdgeMarginOfALateStartsRecoveryIsCheckedAtTheWindowE
 	expect(t, f.logCount("(a client's rewind) that a recovery after the reset"), 1, "warnings naming the rewind")
 }
 
-// The check at the last acceptance reads the window's start on the last alive's clock
-// (windowStart), not on the earliest clock the alives of the last minute show
-// (earliestNow): a rewind 12 minutes inside the window's edge, and an alive on time and
-// then one stamped five minutes ahead before the last acceptance. By the earliest reading
-// the rewind lies past the eleven minutes of the net's reserve, and the reset would be made;
-// by the last alive's, it lies seven minutes inside the edge, and the reset is not made.
-func TestNet_WindowEdgeCheckReadsTheLastAlivesClockNotTheEarliest(t *testing.T) {
+// The check at the last acceptance reads the window's start on the latest clock the alives
+// of the last minute show (windowStart, latestNow), not on the earliest (earliestNow) nor on
+// the last alive's: a rewind 12 minutes inside the window's edge, and an alive on time, one
+// stamped five minutes ahead and another on time, the last, before the last acceptance. By
+// the earliest reading, or the last alive's, the rewind lies past the eleven minutes of the
+// net's reserve, and the reset would be made; by the latest, it lies seven minutes inside
+// the edge, and the reset is not made.
+func TestNet_WindowEdgeCheckReadsTheLatestClockOfTheMinuteNotTheEarliest(t *testing.T) {
 	f := upNetNeverLate(t, 60)
 	f.runFor(70 * time.Minute)
 	f.freshLive()
@@ -266,10 +272,13 @@ func TestNet_WindowEdgeCheckReadsTheLastAlivesClockNotTheEarliest(t *testing.T) 
 	f.aliveBoth()
 	f.clock.advance(time.Second)
 	f.aliveOffBy(pre, 5*time.Minute, true)
+	f.clock.advance(time.Second)
+	f.aliveBoth()
 	tr := f.m.byID[pre]
 	margin := resetReserve(tr)
 	expect(t, rewind.Before(tr.earliestNow(f.clock.Now()).Add(-time.Hour+margin)), false, "the rewind lies past the margin by the earliest reading")
-	expect(t, rewind.Before(tr.producerNow(f.clock.Now()).Add(-time.Hour+margin)), true, "the rewind lies inside the margin by the last alive's")
+	expect(t, rewind.Before(tr.producerNow(f.clock.Now()).Add(-time.Hour+margin)), false, "the rewind lies past the margin by the last alive's")
+	expect(t, rewind.Before(tr.latestNow(f.clock.Now()).Add(-time.Hour+margin)), true, "the rewind lies inside the margin by the latest reading")
 	f.accept(liveReq)
 	expect(t, len(f.out.resets), 0, "resets")
 	expect(t, f.logCount("starts so near the edge of the producer's recovery window"), 1, "warnings of the start")
@@ -358,6 +367,39 @@ func TestNet_SiblingWithATwoMinuteWindowIsNotResetForABacklogTheEdgeMarginWouldS
 	f.accept(liveReq)
 	expect(t, len(f.out.resets), 0, "resets")
 	expect(t, f.logCount("backlog of producer 2 reaches back past the producer's recovery window of 2 minutes"), 1, "warnings of the reset not made")
+}
+
+// A sibling producer with a window of three minutes, alives on time, and its last alive
+// before the last acceptance delayed in transit by 40 seconds: the session's backlog of it
+// began 75 seconds before. By the last alive's clock the window's start lies 40 seconds
+// early, and the backlog 10 seconds past the reserve of two minutes and a quarter; once that
+// alive has left the minute, alives on time place the window's start where it is, and a
+// recovery after the reset sent within the net's own margin would be clamped past the
+// backlog's first seconds, which the reset drops. The net reads the latest clock the alives
+// of the last minute show (latestNow), on time: the backlog lies 30 seconds inside the
+// reserve, and the reset is not made.
+func TestNet_DelayedLastAliveOfAThreeMinuteWindowMakesNoResetTheOnTimeAlivesRefuse(t *testing.T) {
+	f := upNetNeverLate(t, 60)
+	f.setWindow(live, 3)
+	f.runFor(10 * time.Minute)
+	expect(t, f.staleWithLiveAged(0, 3*time.Minute), true, "the net asked")
+	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
+	f.accept(preReq)
+	f.runFor(60 * time.Second) // alives on time; the session takes nothing of the live producer
+	f.clock.advance(14 * time.Second)
+	f.aliveOffBy(live, -40*time.Second, true)
+	f.clock.advance(time.Second)
+	s := f.m.session(sid(1))
+	tr := f.m.byID[live]
+	drop := f.m.dropStart(s, s.lane(live))
+	expect(t, f.now().Sub(drop), 75*time.Second, "the backlog's age")
+	reserve := resetReserve(tr)
+	expect(t, reserve, 135*time.Second, "the reserve")
+	expect(t, drop.Before(tr.producerNow(f.clock.Now()).Add(-3*time.Minute+reserve)), false, "the backlog lies past the reserve by the last alive's clock")
+	expect(t, drop.Before(tr.latestNow(f.clock.Now()).Add(-3*time.Minute+reserve)), true, "the backlog lies inside the reserve by the latest clock")
+	f.accept(liveReq)
+	expect(t, len(f.out.resets), 0, "resets")
+	expect(t, f.logCount("backlog of producer 2 reaches back past the producer's recovery window of 3 minutes"), 1, "warnings of the reset not made")
 }
 
 // The same with a window of three minutes: the reserve is a minute and a half plus 45

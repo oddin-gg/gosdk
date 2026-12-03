@@ -1710,14 +1710,14 @@ func TestMachineTime_AliveStampedAheadMovesNoRecoveryStartPastTheWindowAsTheEarl
 	}
 }
 
-// The safety net's window checks read the window's start on the last alive's clock
-// (windowStart), not on the earliest clock the alives of the last minute show (earliestNow)
-// as a recovery's start is clamped: an alive on time and then one stamped ahead, before the
-// last acceptance, place a session's backlog inside the window by the earliest reading and
-// too near its edge by the last alive's. The reset is not made: the session's backlog of the
-// producer is reported as reaching back past the window, and its recoveries finish on the
-// queue as it is.
-func TestMachineTime_AliveStampedAheadMakesTheNetsWindowCheckRefuseAResetTheEarliestAliveWouldAllow(t *testing.T) {
+// The safety net's window checks read the window's start on the latest clock the alives of
+// the last minute show (windowStart, latestNow), not on the earliest (earliestNow) as a
+// recovery's start is clamped, nor on the last alive's: an alive on time, one stamped ahead
+// and another on time, the last, before the last acceptance, place a session's backlog
+// inside the window by the earliest reading and the last alive's, and too near its edge by
+// the latest. The reset is not made: the session's backlog of the producer is reported as
+// reaching back past the window, and its recoveries finish on the queue as it is.
+func TestMachineTime_AliveStampedAheadInTheMinuteMakesTheNetsWindowCheckRefuseAResetTheEarliestOrLastAliveWouldAllow(t *testing.T) {
 	f := upNetWithWindow(t, 60)
 	f.runFor(40 * time.Minute)
 	before := f.calls()
@@ -1730,16 +1730,21 @@ func TestMachineTime_AliveStampedAheadMakesTheNetsWindowCheckRefuseAResetTheEarl
 	drop := f.m.dropStart(s, s.lane(pre))
 
 	// the earliest reading's window edge lies before the backlog's start; an alive stamped
-	// ahead by lead moves the last alive's edge five minutes past it
+	// ahead by lead moves the latest reading's edge five minutes past it, and an alive on
+	// time after it takes the last alive's edge back
 	f.clock.advance(time.Second)
 	f.aliveBoth()
 	f.clock.advance(time.Second)
 	lead := drop.Sub(f.now().Add(-time.Hour+margin)) + 5*time.Minute
 	f.aliveOffBy(pre, lead, true)
+	f.clock.advance(time.Second)
+	f.aliveBoth()
 	earliest := tr.earliestNow(f.clock.Now()).Add(-time.Hour + margin)
 	last := tr.producerNow(f.clock.Now()).Add(-time.Hour + margin)
-	expect(t, drop.Before(earliest), false, "the backlog lies before the earliest reading's edge")
-	expect(t, drop.Before(last), true, "the backlog lies before the last alive's edge")
+	latest := tr.latestNow(f.clock.Now()).Add(-time.Hour + margin)
+	expect(t, drop.Before(earliest), false, "the backlog lies past the earliest reading's edge")
+	expect(t, drop.Before(last), false, "the backlog lies past the last alive's edge")
+	expect(t, drop.Before(latest), true, "the backlog lies before the latest reading's edge")
 
 	f.accept(f.lastSnapshot(live))
 	expect(t, len(f.out.resets), 0, "resets asked for")

@@ -435,9 +435,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   alone. A producer's clock is
   trusted to run steadily, ahead of the SDK's or behind it: one that steps back or jumps
   forward is not handled, as the feed is trusted to stamp its messages. A subscription's
-  lateness and the safety net still read the producer's clock as its last alive shows it;
-  for the net's window checks that places the window's start no earlier, so where the two
-  readings disagree a reset is refused, not made. The net judges a recovery's start without
+  lateness still reads the producer's clock as its last alive shows it. The safety net's
+  window checks read the latest clock the alives of the last minute show, so an alive
+  delayed on its way does not move the window's start back for them: the clamp errs by
+  asking for more, the net by resetting less, and where the two readings disagree a reset
+  is refused, not made. The net judges a recovery's start without
   that minute, as cautiously as it would without it, and keeps that minute clear past its
   own margin to the window's edge, since the recovery after a reset starts there.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`

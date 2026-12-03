@@ -1926,17 +1926,21 @@ func edgeMargin(t *track) time.Duration {
 
 // windowStart is the earliest start a recovery of the producer may have now: the
 // producer's now less its stateful recovery window, by the producer's clock, as the
-// gaps' starts are. Not ok when the producer has no window. It reads the last alive's
-// clock (producerNow), the latest the SDK has: the safety net's window checks take it
-// so, as it places the window's start no earlier than the earliest reading
-// (earliestNow) that a recovery's start is clamped with (after), and a reset is
-// refused, never made, when the two disagree.
+// gaps' starts are. Not ok when the producer has no window. It reads the latest
+// producer's clock the alives of the last minute show (latestNow): the safety net's
+// window checks take it so, as it places the window's start no earlier than the
+// earliest reading (earliestNow) that a recovery's start is clamped with (after), and a
+// reset is refused, never made, when the two disagree. Each side errs the safe way: the
+// clamp asks for more, the net resets less. The last alive's clock alone would not do:
+// an alive delayed in transit reads it early, and the window's start with it, so a
+// reset would pass whose follow-up, clamped once that alive has left the minute and
+// on-time alives place the window's start later, skips what lies after the checkpoint.
 func (m *machine) windowStart(t *track) (time.Time, bool) {
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 {
 		return time.Time{}, false
 	}
-	return t.producerNow(m.clock.Now()).Add(-window), true
+	return t.latestNow(m.clock.Now()).Add(-window), true
 }
 
 // capped is point, but no later than the producer's now as a point may be placed
@@ -3685,6 +3689,24 @@ func (t *track) earliestNow(at Stamp) time.Time {
 	for _, o := range t.recentOffsets {
 		if at.mono-o.at <= offsetWindow {
 			offset = max(offset, o.offset.at(at))
+		}
+	}
+	return at.wall.Add(-offset)
+}
+
+// latestNow is the latest producer's clock the alives of the last offsetWindow show at
+// a reading, the last alive's among them: the counterpart of earliestNow, what the
+// safety net's window checks read (windowStart). An alive delayed in transit reads the
+// producer's clock early, and the alives on time of the same minute read it as it is.
+// Before the first alive it is the SDK's wall clock.
+func (t *track) latestNow(at Stamp) time.Time {
+	if !t.hasAlive {
+		return at.wall
+	}
+	offset := t.offset.at(at)
+	for _, o := range t.recentOffsets {
+		if at.mono-o.at <= offsetWindow {
+			offset = min(offset, o.offset.at(at))
 		}
 	}
 	return at.wall.Add(-offset)
