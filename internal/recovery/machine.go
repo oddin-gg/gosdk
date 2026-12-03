@@ -462,6 +462,10 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 // told before the start) is replaced, not joined: nothing was received before
 // the start, so there is nothing more to miss than the seed says, and joining
 // it at the checkpoint the lane started from would ask for a full snapshot.
+//
+// Each producer's change of its enabled state not read yet is placed no earlier than now
+// (track.readAt). The first reading after the start, connectionUp's in the same fact, finds
+// a producer disabled before it disabled (disabledBeforeFirstAlive).
 func (m *machine) start() {
 	if m.started {
 		return
@@ -477,6 +481,11 @@ func (m *machine) start() {
 			// nothing to move it
 			l.checkpoint = l.gap.from
 		}
+	}
+	at := m.clock.Now()
+	for _, t := range m.tracks {
+		// nothing before the start counts: a change not read yet is placed no earlier
+		t.readAt, t.readAtSet = at, true
 	}
 }
 
@@ -1125,6 +1134,9 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		// back to the producer's clock at the reading it was placed at, as this alive and
 		// those before it place it
 		m.clockLanes(t)
+		// and nothing a lane holds is after the producer's clock at a disable read before
+		// this producer's first alive: what the sessions dropped came after it
+		m.clockDisable(t)
 	}
 	markAt = earlierOf(markAt, point)
 	t.lastAliveMark = markAt
@@ -1939,6 +1951,49 @@ func (m *machine) clockLanes(t *track) {
 		}
 		if l.disabledSet {
 			lower(&l.disabledFrom)
+		}
+	}
+}
+
+// disabledBeforeFirstAlive records that the producer was disabled after the start and before
+// its first alive, or before the start and still at it: a reading of its state found it
+// disabled, or found a change since the last reading. The SDK cannot place that disable on
+// the producer's clock until its first alive shows that clock, and a producer whose clock runs
+// behind the SDK's stamps what it sent after the disable, which the sessions dropped, before
+// the SDK's time of it, by however far behind it runs. So until that alive no point is safe
+// for a client that restarts, a start the client set before the disable by the SDK's clock
+// included: publishResumePoints publishes a full snapshot. before is a reading of the SDK's
+// clock no later than the disable, when known (the clock read before the last good reading
+// of the producer's state, or at the start): that alive takes what the lanes hold back to the
+// producer's now then (clockDisable). A producer the machine learns after the start has no
+// such reading; its lanes are placed where the sessions registered (learnedLate), which that
+// alive takes back to the producer's clock (clockLanes). The first reading known is kept: it
+// is no later than any disable since.
+func (m *machine) disabledBeforeFirstAlive(t *track, before Stamp, known bool) {
+	if !m.started || t.hasAlive {
+		return
+	}
+	t.disabledUnclocked = true
+	if known && !t.disabledAtSet {
+		t.disabledAt, t.disabledAtSet = before, true
+	}
+}
+
+// clockDisable takes what each lane of the producer holds after the producer's now at the
+// reading no later than a disable read before its first alive (disabledBeforeFirstAlive) back
+// to it, never raising anything: a start the client set by the SDK's clock may lie after what
+// the producer sent once disabled, by its own clock, and the sessions dropped. The disabled
+// starts go back with the rest. As clockLanes, the machine does so at each alive it handles
+// until the first recovery is asked for, the first one included.
+func (m *machine) clockDisable(t *track) {
+	if !t.disabledAtSet {
+		return
+	}
+	point := t.pointNow(t.disabledAt)
+	m.holdLanesAt(t, point)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.disabledSet && l.disabledFrom.After(point) {
+			l.disabledFrom = point
 		}
 	}
 }
@@ -2981,7 +3036,8 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 // feed is closing, only a point that goes back (and a gap of the producer's
 // opened after its last session closed still takes it back). Each is capped at
 // the producer's now, so a client that persists it never resumes from the
-// producer's future.
+// producer's future. A producer disabled before its first alive publishes a full
+// snapshot until that alive, whatever the client's start (disabledBeforeFirstAlive).
 func (m *machine) publishResumePoints() {
 	if !m.started {
 		return
@@ -2996,6 +3052,11 @@ func (m *machine) publishResumePoints() {
 		}
 		if !ok {
 			continue
+		}
+		if t.disabledUnclocked && !t.hasAlive {
+			// a disable not placed on the producer's clock yet: no point is safe but a full
+			// snapshot (disabledBeforeFirstAlive)
+			point = time.Time{}
 		}
 		point = m.capped(t, point)
 		moved := t.published == nil || !point.Equal(*t.published)
@@ -3159,6 +3220,9 @@ func (m *machine) producerDisabled(t *track) {
 // earlier start for the gap of the enable; no change forgets the starts remembered for the
 // failure, unless the producer was disabled at that reading (forgetUnreadStarts).
 //
+// A change, or a reading that finds the producer disabled, before the producer's first alive
+// is a disable the SDK cannot place on the producer's clock yet (disabledBeforeFirstAlive).
+//
 // A change to disabled remembers each lane's disabled start (rememberDisabledStarts); a
 // change to enabled remembers them as well (a disable and an enable between two readings)
 // and gives each lane its gap (enabledAgain). The first reading is where the count starts,
@@ -3175,6 +3239,11 @@ func (m *machine) producerDisabled(t *track) {
 // that fails: a caller decides on the same reading that reconciled the epoch, not on another
 // that may already see a change this one did not act on.
 func (m *machine) seeEnabling(t *track) bool {
+	var readAt Stamp
+	if m.started {
+		// before the reading: no later than a change it finds after this one
+		readAt = m.clock.Now()
+	}
 	enabled, epoch := m.catalog.enableState(t.id)
 	if epoch == unknownEpoch {
 		if m.started {
@@ -3191,13 +3260,18 @@ func (m *machine) seeEnabling(t *track) bool {
 	if !m.started {
 		return enabled
 	}
+	// a change this reading finds came after the last good one, and after the clock read before it
+	before, beforeSet := t.readAt, t.readAtSet
+	t.readAt, t.readAtSet = readAt, true
 	switch {
 	case changed:
+		m.disabledBeforeFirstAlive(t, before, beforeSet)
 		m.rememberDisabledStarts(t)
 		if enabled {
 			m.enabledAgain(t)
 		}
 	case !enabled:
+		m.disabledBeforeFirstAlive(t, before, beforeSet)
 		// disabled since the last reading, or before the start: a lane with no disabled start
 		// yet gets one before anything can move it
 		m.rememberMissingDisabledStarts(t)
@@ -3914,7 +3988,9 @@ func (m *machine) addTrack(producer types.Producer, at Stamp) *track {
 // The start is a loss (lose): a start the client sets before the first recovery does not
 // move it. Before the producer's first alive the machine places the registration at the SDK's
 // clock, and keeps the reading: the producer's clock, once known, takes the lane back to its
-// now at the registration should it run behind the SDK's (placedUnclocked).
+// now at the registration should it run behind the SDK's (placedUnclocked); until then the
+// published resume point is a full snapshot, as for a disable the machine read before that
+// alive (disabledBeforeFirstAlive).
 //
 // Before the start, nothing: the start gives every lane its seed, and the first reading after
 // it the disabled start of a producer disabled, as for the lanes of every producer.
@@ -3929,6 +4005,9 @@ func (m *machine) learnedLate(t *track, s *session, l *lane, enabled bool) {
 		// the lane has the gap of a producer that has not recovered (addLane), from its seed
 		from := earlierOf(l.start(), t.pointNow(s.openedAt))
 		m.placedUnclocked(t, l, s.openedAt, from)
+		// the session may have dropped what the producer sent while disabled: a full snapshot
+		// is published until its first alive, as for a disable the machine read
+		m.disabledBeforeFirstAlive(t, Stamp{}, false)
 		l.checkpoint = earlierOf(l.checkpoint, from)
 		l.gap.from = earlierOf(l.gap.from, from)
 		l.lose(from)
@@ -4114,6 +4193,19 @@ type track struct {
 	// seeded is the start the client set after the feed opened, which replaced the
 	// seed of a producer that had not recovered; nil for none.
 	seeded *time.Time
+	// readAt is a reading of the SDK's clock, when readAtSet, no later than any change of the
+	// producer's enabled state the machine has not read yet: taken at the start and before
+	// each good reading since (seeEnabling).
+	readAt    Stamp
+	readAtSet bool
+	// disabledUnclocked says the producer was disabled after the start and before its first
+	// alive, or before the start and still at it (disabledBeforeFirstAlive): until that alive
+	// the published resume point is a full snapshot. disabledAt is a reading of the SDK's
+	// clock no later than that disable, when disabledAtSet, which the producer's alives place
+	// on its clock (clockDisable).
+	disabledUnclocked bool
+	disabledAt        Stamp
+	disabledAtSet     bool
 	// published is the resume point last published, nil for none.
 	published *time.Time
 

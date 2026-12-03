@@ -48,6 +48,10 @@ type Producer interface {
 	// producer from, as the recovery of the feed knows it. Before the feed has
 	// connected it is the start set with SetProducerRecoveryFromTimestamp. It
 	// can move back as a loss opens a gap, and forward as a recovery closes it.
+	// A producer disabled before the SDK has had an alive of it, also one disabled
+	// before the feed opened and never enabled since, has the zero time, a full
+	// snapshot, until that alive, whatever start was set: the SDK cannot place the
+	// disable on the producer's clock before the alive shows that clock.
 	//
 	// The SDK acks a message when it enters the subscription's buffer, and the
 	// point counts it from then on, whether or not the client has read it. After
