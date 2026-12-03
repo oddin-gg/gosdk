@@ -424,8 +424,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   window or more: an alive delayed on its way makes that clock read early by its delay, and
   the API refuses a start before its window. A gap older than the window loses up to that
   margin more at its edge. A start within such a delay of the window's start can be refused
-  once: the retry asks from the margin once the start lies before the window as the alives
-  show it, at the latest when the delayed alive is more than a minute old. A producer
+  once: once the API has refused a recovery, its re-issues read the window's start on the
+  latest clock those alives show, which an alive on time places where the API does, and
+  ask from the margin after it. The clamp goes back to the earliest clock once a recovery
+  completes, or the failures in a row end otherwise. A producer
   whose clock is steadily ahead of the SDK's gets its recoveries from the SDK's clock:
   they repeat up to that lead more than needed. An alive stamped more
   than a day behind the SDK's clock and the producer's clock as its alives showed it, or

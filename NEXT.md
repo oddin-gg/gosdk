@@ -1094,10 +1094,18 @@ the cap at the SDK's clock does not take back. The clamp decides on the window's
 on the margin after it: a gap that began inside the window keeps its start, however near
 the edge, since moving it would skip what the API still holds and the snapshot_complete
 would close the gap over it; one older than the window loses up to the margin at its edge.
-Known limit: a start within the delay of an alive delayed in transit of the window's true
-start goes out unclamped and is refused; the retry is clamped once the start lies before
-the window as the alives of the last minute show it, at the latest when the delayed alive
-is more than a minute old. A refusal and a retry, not a loss. An alive with no positive timestamp, or stamped more than a
+A start within the delay of an alive delayed in transit of the window's true start goes
+out unclamped and is refused. A refusal says the start was likely too early, so once the
+API has refused a recovery of the producer's failures in a row (`track.refused`, set in
+`machine.failed`), its re-issues read the window's start, for the clamp and the raise, on
+the latest clock of the minute (`track.latestNow`), the reading that errs toward the API's
+window: with an alive on time in the minute, the first re-issue asks from the margin after
+the window's true start. The first request of a streak keeps the earliest reading, which
+an alive stamped ahead does not move; `track.rearm` (a completion, an alive after the
+producer went inactive, a producer up with nothing missing) and a failure with no gap left
+clear the flag. One refusal is the cost; with an alive stamped ahead in the minute, the
+re-issues after a refusal read the window's start that alive places. The net still judges
+a recovery's start without the margin (`active.netAfter`), on the reading the clamp took. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
 alive taken showed it, moved by any step of the SDK's clock since, is no clock
 (`farClocks.clock`): the actor refuses it where it comes in, counts it and logs a warning

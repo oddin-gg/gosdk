@@ -1874,10 +1874,14 @@ func (m *machine) oldestGap(t *track) time.Time {
 // does not take back. A start inside the window keeps it, however near the edge: moved to
 // the margin, it would skip what the API still holds, and the snapshot_complete would close
 // the gap over it. With an alive delayed in transit the window's start reads early, and a
-// start within the delay of the window's true start goes out and is refused; the retry is
-// clamped once the start lies before the window as the alives of the last minute show it,
-// at the latest when the delayed alive is more than a minute old. A refusal is the cost,
-// where a start moved inside the window loses what it skips for certain.
+// start within the delay of the window's true start goes out and is refused. So once the
+// API has refused a recovery of the streak (track.refused), its re-issues read the window's
+// start on the latest clock of the minute (latestNow), the raise with it: a refusal says
+// the start likely lay before the API's window, and that reading, an alive on time among
+// the minute's, places the window's start where the API does, so the first re-issue asks
+// from inside it. One refusal is the cost, where a start moved inside the window loses what
+// it skips for certain. The first request of a streak keeps the earliest reading, which an
+// alive stamped ahead does not move forward.
 //
 // judged is the start without that margin, the gap's start clamped to the window's start:
 // what the safety net judges the recovery's start by (netAfter), so the margin makes none
@@ -1890,6 +1894,12 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 	}
 	now := m.clock.Now()
 	low := t.earliestNow(now).Add(-window)
+	if t.refused {
+		// a re-issue after the API refused the start: it likely lay before the API's
+		// window, so the window's start is read on the latest clock of the minute, the
+		// reading that errs toward where the API places it
+		low = t.latestNow(now).Add(-window)
+	}
 	edge := low.Add(edgeMargin(t))
 	after, judged = m.capped(t, oldestGap), m.capped(t, oldestGap)
 	if oldestGap.Before(low) {
@@ -1959,7 +1969,8 @@ func edgeMargin(t *track) time.Duration {
 // gaps' starts are. Not ok when the producer has no window. It reads the latest
 // producer's clock the alives of the last minute show (latestNow): the safety net's
 // window checks take it so, as it places the window's start no earlier than the
-// earliest reading (earliestNow) that a recovery's start is clamped with (after), and a
+// earliest reading (earliestNow) that a recovery's start is clamped with (after; its
+// re-issues after a refusal take this reading too), and a
 // reset is refused, never made, when the two disagree. Each side errs the safe way: the
 // clamp asks for more, the net resets less. The last alive's clock alone would not do:
 // an alive delayed in transit reads it early, and the window's start with it, so a
@@ -2255,9 +2266,14 @@ func (m *machine) failed(t *track, a *active, mono time.Duration, reason, how st
 	m.counters.failed++
 	if !m.hasGaps(t) {
 		// nothing is missing, so nothing is asked for again, and nothing failed in a row
-		t.failures = 0
+		t.failures, t.refused = 0, false
 		m.upIfNothingMissing(t)
 		return
+	}
+	if how == endedRefused {
+		// the start was likely before the API's window: the re-issues clamp on the latest
+		// clock of the minute (after)
+		t.refused = true
 	}
 	m.escalate(t, mono, fmt.Sprintf("Recovery %d of producer %d failed, %s", a.requestID, t.id, reason))
 }
@@ -3628,6 +3644,10 @@ type track struct {
 	// time before which the next is not asked for.
 	failures int
 	retryAt  time.Duration
+	// refused says the API refused a recovery of the failures in a row: their re-issues
+	// read the window's start on the latest clock of the minute, not the earliest
+	// (machine.after). It goes with the streak (rearm).
+	refused bool
 	// pausedUntil is the monotonic time up to which the samples taken are not the
 	// safety net's: a recovery of the producer was in flight until then. Zero for
 	// none; the monotonic clock never reads zero.
@@ -3638,11 +3658,12 @@ type track struct {
 	delayNotBefore time.Duration
 }
 
-// rearm forgets the failures in a row and any backoff: the next recovery goes out
-// at once.
+// rearm forgets the failures in a row, any refusal among them and any backoff: the next
+// recovery goes out at once, clamped on the earliest clock of the minute.
 func (t *track) rearm() {
 	t.failures = 0
 	t.retryAt = 0
+	t.refused = false
 }
 
 // endedOf is what is remembered of a recovery as it ends: its id and number, what a
