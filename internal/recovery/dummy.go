@@ -25,6 +25,9 @@ func (d DummyManager) OnMessageProcessingEnded(sessionID uuid.UUID, producerID i
 func (d DummyManager) OnAliveReceived(producerID int, timestamp types.MessageTimestamp, received Stamp, isSubscribed bool, enableEpoch uint64) {
 }
 
+// OnDisabledAlive ...
+func (d DummyManager) OnDisabledAlive(int, time.Time, Stamp) {}
+
 // OnRecoveryDiscarded ...
 func (d DummyManager) OnRecoveryDiscarded(ctx context.Context, session uuid.UUID, producerID int, requestID int) error {
 	return nil

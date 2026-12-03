@@ -412,8 +412,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
 - **The producer's now a point is placed at.** A checkpoint, the point a completed
   recovery moves a checkpoint to, the start of a recovery and the resume point are never
   later than the producer's clock as every alive of the last minute shows it, a clock
-  ahead of the SDK's counting as the SDK's. One alive stamped ahead moves none of them
-  forward. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
+  ahead of the SDK's counting as the SDK's. The alives of the SDK's own alive channel
+  received while the client has the producer disabled count among them: its clock runs
+  all the same, though they say nothing of its status. One alive stamped ahead moves none
+  of them forward, also the first after an enable. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
   the SDK's clock: they repeat up to that lead more than needed. An alive stamped more
   than a day behind the SDK's clock, or with no positive timestamp, shows no clock: the
   SDK ignores it and logs a WARN (the first, then one in a thousand). A producer's clock is

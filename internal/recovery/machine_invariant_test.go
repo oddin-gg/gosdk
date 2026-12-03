@@ -765,8 +765,41 @@ func (w *world) produce() {
 // producerClock is the producer's clock now: the SDK's but in a clocks run.
 func (w *world) producerClock(p int) time.Time { return w.f.now().Add(w.skew[p]) }
 
-// aliveOf is an alive of the producer on the alive channel, stamped by its clock.
+// aliveOf is an alive of the producer on the alive channel, stamped by its clock. One of a
+// disabled producer tells its clock alone (rule 13).
 func (w *world) aliveOf(p int, subscribed bool) {
+	if w.disabled[p] {
+		tr := w.f.m.byID[p]
+		before := aliveState(tr)
+		w.sendAlive(p, subscribed)
+		if after := aliveState(tr); after != before {
+			w.fail("13 a disabled producer's alive tells its clock alone", "an alive of disabled %d changed %+v to %+v", p, before, after)
+		}
+		if n := len(tr.recentOffsets); n == 0 || tr.recentOffsets[n-1].at != w.mono() {
+			w.fail("13 a disabled producer's alive tells its clock alone", "an alive of disabled %d kept no offset", p)
+		}
+		return
+	}
+	w.sendAlive(p, subscribed)
+}
+
+// aliveSnap is what an alive of the producer that counts may change.
+type aliveSnap struct {
+	hasAlive, subscribed, inactive, down, gap bool
+	lastAliveAt                               time.Duration
+	offset                                    clockOffset
+	safePoint                                 time.Time
+}
+
+func aliveState(tr *track) aliveSnap {
+	return aliveSnap{
+		hasAlive: tr.hasAlive, subscribed: tr.subscribed, inactive: tr.inactive, down: tr.down, gap: tr.gap != nil,
+		lastAliveAt: tr.lastAliveAt, offset: tr.offset, safePoint: tr.safePoint,
+	}
+}
+
+// sendAlive is the alive itself, as the machine is given it.
+func (w *world) sendAlive(p int, subscribed bool) {
 	if !w.opts.clocks {
 		if subscribed {
 			w.f.alive(p)

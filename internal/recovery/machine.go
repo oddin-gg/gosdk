@@ -898,10 +898,15 @@ func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received 
 
 // aliveOfEpoch is alive for an alive received in the producer's enable epoch epoch:
 // what it says of the producer's subscription holds only while the epoch is the
-// producer's.
+// producer's. One of a producer the client has disabled keeps its offset alone
+// (keepOffset).
 func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, received Stamp, subscribed bool, epoch uint64) {
 	t := m.known(producerID)
-	if t == nil || !m.catalog.enabled(t.id) {
+	if t == nil {
+		return
+	}
+	if !m.catalog.enabled(t.id) {
+		m.keepOffset(t, generatedAt, received)
 		return
 	}
 	if !clockSample(generatedAt, received) {
@@ -988,13 +993,21 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 // producer's now at its receipt (holdLanesAt): the alive itself, if the machine is given
 // it, is handled by alive. One the machine would
 // ignore is ignored here too, and a producer the catalog does not have is counted by
-// alive alone.
+// alive alone. One of a producer the client has disabled keeps its offset alone
+// (keepOffset): the client's starts are capped at the clock of the alives that count.
 func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stamp) {
 	if _, ok := m.catalog.producer(producerID); !ok && m.byID[producerID] == nil {
 		return
 	}
 	t := m.known(producerID)
-	if t == nil || !m.catalog.enabled(t.id) || !clockSample(generatedAt, received) {
+	if t == nil {
+		return
+	}
+	if !m.catalog.enabled(t.id) {
+		m.keepOffset(t, generatedAt, received)
+		return
+	}
+	if !clockSample(generatedAt, received) {
 		return
 	}
 	offset := measureOffset(generatedAt, received)
@@ -1009,6 +1022,32 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 		// been handled on its own
 		m.holdLanesAt(t, m.unrecoveredStart(t, received.wall.Add(-offset.notAhead(received))))
 	}
+}
+
+// offsetSeen keeps the offset an alive of the alive channel shows, and nothing else: one
+// the session received while the client had the producer disabled, whose delivery it
+// dropped (aliveSeen.clockOnly). A producer the catalog does not have is counted by alive
+// alone.
+func (m *machine) offsetSeen(producerID int, generatedAt time.Time, received Stamp) {
+	if _, ok := m.catalog.producer(producerID); !ok && m.byID[producerID] == nil {
+		return
+	}
+	if t := m.known(producerID); t != nil {
+		m.keepOffset(t, generatedAt, received)
+	}
+}
+
+// keepOffset keeps the offset an alive shows among those of the last minute that the points
+// and the window's start read (pointNow, earliestNow), whatever the client's state of the
+// producer: its clock runs all the same, and an alive stamped ahead after an enable must not
+// stand alone there. It is no alive of the producer for anything else: its status, its
+// subscription, its inactivity and the client's starts go by the alives that count, those
+// received while it was enabled. One that shows no producer's clock (clockSample) is ignored.
+func (m *machine) keepOffset(t *track, generatedAt time.Time, received Stamp) {
+	if !clockSample(generatedAt, received) {
+		return
+	}
+	t.recentOffsets = recentOffsets(t.recentOffsets, measureOffset(generatedAt, received), received.mono)
 }
 
 // unrecoveredStart is what a lane of a producer that has not recovered may hold at most once
@@ -3408,7 +3447,8 @@ type track struct {
 	// offset is the producer's clock against the SDK's, measured on the last alive.
 	offset clockOffset
 	// recentOffsets are the offsets measured on the alives of the last offsetWindow,
-	// the last one always among them, oldest first: what pointNow reads.
+	// the last one always among them, oldest first: what pointNow reads. Those received
+	// while the client had the producer disabled are among them (keepOffset).
 	recentOffsets []measuredOffset
 	// firstClock is when the SDK received the first alive of the producer it read, and
 	// firstPoint the producer's now then, as a point may be placed at it, as the offsets

@@ -57,6 +57,7 @@ func (*sessionHookRecorder) OnMessageProcessingStarted(uuid.UUID, int, recovery.
 func (*sessionHookRecorder) OnMessageProcessingEnded(uuid.UUID, int, time.Time)        {}
 func (*sessionHookRecorder) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
+func (*sessionHookRecorder) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (*sessionHookRecorder) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
 	return nil
 }

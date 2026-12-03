@@ -400,6 +400,22 @@ func (a *recoveryActor) start() { a.postEssential(factStart{}) }
 // logged: the machine would ignore it, and joined in a slot as its latest it would
 // take the place of an alive the machine needs.
 func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received Stamp, subscribed bool, epoch uint64) {
+	a.joinAlive(producerID, aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed, epoch: epoch})
+}
+
+// onAliveClock posts an alive of the SDK's alive channel that the session received while
+// the client had the producer disabled, and dropped: the producer's clock runs whatever the
+// client's state of it, so the alive tells its offset (machine.offsetSeen), and nothing of the
+// producer's status. It joins its producer's slot as onAlive's alives do, refused as they are,
+// and takes no place among the alives the machine is given.
+func (a *recoveryActor) onAliveClock(producerID int, generatedAt time.Time, received Stamp) {
+	a.joinAlive(producerID, aliveSeen{generatedAt: generatedAt, received: received, clockOnly: true})
+}
+
+// joinAlive is onAlive and onAliveClock: the alive joins its producer's slot, or one is
+// posted for it.
+func (a *recoveryActor) joinAlive(producerID int, alive aliveSeen) {
+	generatedAt, received := alive.generatedAt, alive.received
 	if !clockSample(generatedAt, received) {
 		n := a.counters.alivesRefused.Add(1)
 		// the first, then one in a thousand: a producer whose clock is off sends one every few seconds
@@ -410,7 +426,6 @@ func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received 
 		}
 		return
 	}
-	alive := aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed, epoch: epoch}
 	a.essentialMu.Lock()
 	if a.closed {
 		a.essentialMu.Unlock()
@@ -840,6 +855,10 @@ func (a *recoveryActor) handle(f fact) {
 // showed, then the alives the machine needs.
 func (a *recoveryActor) takeAlives(f *factAlives) {
 	for _, alive := range f.slot.clocks {
+		if alive.clockOnly {
+			a.machine.offsetSeen(f.producer, alive.generatedAt, alive.received)
+			continue
+		}
 		a.machine.clockSeen(f.producer, alive.generatedAt, alive.received)
 	}
 	for _, alive := range f.slot.inOrder() {

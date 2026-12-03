@@ -191,6 +191,9 @@ type aliveSeen struct {
 	subscribed  bool
 	// epoch is the producer's enable epoch when the alive was received.
 	epoch uint64
+	// clockOnly says the session received it while the client had the producer disabled,
+	// and dropped its delivery: it tells the producer's clock alone (machine.offsetSeen).
+	clockOnly bool
 }
 
 // aliveSlot is the alives of a fact not taken yet: the alives of a producer come
@@ -200,17 +203,28 @@ type aliveSeen struct {
 // the gap; and the latest. It keeps the clock each alive shows too, the last
 // maxRecentOffsets of them: the producer's now a point is placed at reads every alive
 // of the last minute (track.pointNow), and one stamped ahead must not stand alone
-// there because the alives before it were joined to it.
+// there because the alives before it were joined to it. An alive that tells its clock
+// alone (clockOnly) is among those clocks and nothing else: it takes no place among the
+// alives the machine is given.
 type aliveSlot struct {
 	latest                       aliveSeen
 	lastSubscribedBeforeFirstOff *aliveSeen
 	firstUnsubscribed            *aliveSeen
 	afterUnsubscribed            bool
 	clocks                       []aliveSeen
+	// counted says an alive that is not clockOnly joined it: latest is one.
+	counted bool
 }
 
 // add joins an alive to the slot.
 func (s *aliveSlot) add(alive aliveSeen) {
+	s.clocks = append(s.clocks, alive)
+	if len(s.clocks) > maxRecentOffsets {
+		s.clocks = slices.Delete(s.clocks, 0, len(s.clocks)-maxRecentOffsets)
+	}
+	if alive.clockOnly {
+		return
+	}
 	switch {
 	case s.firstUnsubscribed != nil:
 		s.afterUnsubscribed = true
@@ -220,14 +234,15 @@ func (s *aliveSlot) add(alive aliveSeen) {
 		s.firstUnsubscribed = &alive
 	}
 	s.latest = alive
-	s.clocks = append(s.clocks, alive)
-	if len(s.clocks) > maxRecentOffsets {
-		s.clocks = slices.Delete(s.clocks, 0, len(s.clocks)-maxRecentOffsets)
-	}
+	s.counted = true
 }
 
-// inOrder is what the machine is given, in the order the alives came.
+// inOrder is what the machine is given, in the order the alives came: nothing when every
+// alive of the slot tells its clock alone.
 func (s *aliveSlot) inOrder() []aliveSeen {
+	if !s.counted {
+		return nil
+	}
 	if s.firstUnsubscribed == nil {
 		return []aliveSeen{s.latest}
 	}

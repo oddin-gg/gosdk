@@ -656,6 +656,18 @@ func (m *Manager) OnAliveReceived(producerID int, timestamp types.MessageTimesta
 	a.onAlive(producerID, timestamp.Created, received, isSubscribed, enableEpoch)
 }
 
+// OnDisabledAlive reports an alive of the SDK's alive channel that the session received
+// while the client had the producer disabled, and dropped: generatedAt is its timestamp by
+// the producer's clock, received when the session took it. The producer's clock runs
+// whatever the client's state of it, so the alive tells the recovery its clock offset alone,
+// nothing of the producer's status: an alive stamped ahead after an enable then does not
+// stand alone among the offsets that place the producer's now.
+func (m *Manager) OnDisabledAlive(producerID int, generatedAt time.Time, received Stamp) {
+	if a := m.actor(); a != nil {
+		a.onAliveClock(producerID, generatedAt, received)
+	}
+}
+
 // OnRecoveryDiscarded tells the actor a session dropped, for a producer the client has
 // disabled, a message of the recovery requestID or its snapshot_complete: the recovery
 // does not count as delivered to the session. Like the snapshot_complete it is never

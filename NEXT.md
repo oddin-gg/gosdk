@@ -1071,7 +1071,12 @@ recovery moves a checkpoint to, a recovery's start, the resume point) is placed 
 later than `track.pointNow`: the earliest of the producer's clock as each alive of the
 last minute (`offsetWindow`) shows it, each with a clock ahead of the SDK's taken as the
 SDK's (`clockOffset.notAhead`); the alives the actor joins in one slot keep the clock
-each of them shows (`aliveSlot.clocks`, `machine.clockSeen`), each counted once. One
+each of them shows (`aliveSlot.clocks`, `machine.clockSeen`), each counted once. The alives
+of a producer the client has disabled keep their offsets there too (`machine.keepOffset`):
+the alive session drops their deliveries but tells their clock (`OnDisabledAlive`,
+`aliveSeen.clockOnly`, `machine.offsetSeen`), and one the machine handles after a disable
+keeps its offset alone; none of them counts as an alive of the producer for its status, its
+subscription, its inactivity or the cap of the client's starts at its first alive. One
 alive stamped ahead moves no point forward; the cost is a recovery that repeats up to
 the lead of a producer whose clock is steadily ahead, and one whose clock every alive of
 the last minute shows ahead by more than its stateful recovery window is asked for from
