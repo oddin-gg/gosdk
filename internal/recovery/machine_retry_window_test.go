@@ -339,3 +339,49 @@ func TestMachine_AQueueLostAfterAClampedRecoveryTimedOutAsksAgainFromWhereItAske
 	expect(t, clamped.after.Before(low), false, "the timed-out recovery's start is inside the window")
 	expectTime(t, again.after, clamped.after, "from where the timed-out recovery asked")
 }
+
+// A snapshot-complete timeout of 20 seconds: the clamped recovery times out, and its re-issue,
+// clamped to the edge moments later, is accepted, both starts inside the window. While the client
+// has the producer disabled, the first session drops the newer one and the second the older one;
+// once the producer is enabled, the second takes the newer one's marker, and it completes. The
+// recovery that asks again asks from the older start, the earliest still inside the window among
+// all the lanes' gaps, though the gap of the lane looked at first holds only the newer one.
+func TestDiscard_TheEarliestStartInsideTheWindowIsTakenFromWhicheverLanesGapHoldsIt(t *testing.T) {
+	settings := defaultSettings()
+	settings.snapshotCompleteTimeout = 20 * time.Second
+	f := newFeedWith(t, settings, 60)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(10 * time.Second)
+	f.advance(70 * time.Minute)
+	f.alive(live)
+	// the sessions take the alive too: neither is quiet, and neither is late
+	f.sessionAlive(1, live)
+	f.sessionAlive(2, live)
+	older := f.lastSnapshot(live)
+	expect(t, older.after.After(f.m.byID[live].gap.from), true, "the first recovery is clamped to the window")
+	f.accept(older)
+	for i := 0; i < 60 && f.lastSnapshot(live).requestID == older.requestID; i++ {
+		f.runWithAlives(time.Second)
+	}
+	newer := f.lastSnapshot(live)
+	expect(t, newer.requestID != older.requestID, true, "the re-issue")
+	expect(t, newer.after.After(older.after), true, "the newer start, after the older")
+	f.accept(newer)
+	f.cat.disabled[live] = true
+	f.advance(time.Second)
+	f.m.recoveryDiscarded(sid(1), live, newer.requestID)
+	f.m.recoveryDiscarded(sid(2), live, older.requestID)
+	aliveChannelOnly(f, 5*time.Second, 1, 2)
+	delete(f.cat.disabled, live)
+	f.runWithAlives(5 * time.Second)
+	f.snapshotComplete(2, live, newer.requestID)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != newer.requestID, true, "asked for again")
+	low := f.m.byID[live].earliestNow(f.stamp()).Add(-time.Hour)
+	expect(t, older.after.Before(low), false, "the older start is inside the window")
+	expectTime(t, again.after, older.after, "from the older recovery's start, held by the second lane's gap")
+}
