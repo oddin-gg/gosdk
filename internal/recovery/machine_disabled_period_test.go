@@ -138,7 +138,7 @@ func TestDisabledPeriod_DisableLongerThanTheWindowIsClampedToTheWindow(t *testin
 	expectTime(t, f.lastSnapshot(live).after, edge, "where the recovery starts: the window's start plus the edge margin")
 	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(f.lastSnapshot(live).requestID)+" of producer 2: the gap began at "+
 		from.UTC().Format(time.RFC3339Nano)+", before the producer's stateful recovery window of 60 minutes;"+
-		" asking from "+edge.UTC().Format(time.RFC3339Nano)+", the window's start plus a margin, so "+
+		" asking from "+edge.UTC().Format(time.RFC3339Nano)+", no later than the window's start plus a margin, so "+
 		edge.Sub(from).String()+" of what the producer sent is not recovered, "+low.Sub(from).String()+" of it from before the window")
 	f.complete(f.lastSnapshot(live), 1)
 	expectDown(t, f, live, false, "the live producer once the recovery completed")

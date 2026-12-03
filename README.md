@@ -441,8 +441,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   they repeat up to that lead more than needed. A known limit: with mixed clocks, one alive
   of the last minute stamped at the SDK's time places the first request's window by the
   SDK's clock, before the window's start of a producer ahead by more than its window; the
-  API refuses that request, and the re-issue reads the window's start on the latest clock of
-  the minute and asks from the margin after it. An alive stamped more
+  API refuses that request, and its re-issues, which read the window's start no more than
+  the margin later than that alive places it, are refused too until that alive is more than
+  a minute old; the next request asks from the margin after the window's start the
+  producer's clock places. Nothing is lost. An alive stamped more
   than a day behind the SDK's clock and the producer's clock as its alives showed it, or
   with no positive timestamp, shows no clock: the SDK ignores it and logs a WARN (the
   first, then one in a thousand). Three such alives in a row, each stamped later than the

@@ -1086,10 +1086,13 @@ lies after the SDK's clock; one alive stamped ahead places no such start by itse
 limit: with mixed clocks the same gate can ask from before the window: one alive of the
 minute stamped at the SDK's time keeps `earliestNow` at the SDK's clock while the others show
 the producer ahead by more than the window, so the first request asks from the window's
-start by the SDK's clock plus the margin, before the producer's window. The API refuses it, and the re-issue reads the window's start on
-the latest clock of the minute (`track.refused`, below), which places it after the SDK's
-clock, and asks from the margin after it. Nothing is lost; raising the first request's start
-on one alive stamped ahead instead could move it past the producer's clock and lose data. The
+start by the SDK's clock plus the margin, before the producer's window. The API refuses it,
+and the re-issues, which read the window's start on the latest clock of the minute but no
+more than the margin past the earliest (`track.refused`, below), are refused too until that
+alive is more than a minute old: four refusals, the last of them at the slow pace, and the
+next request asks from the margin after the window's start the producer's clock places.
+Nothing is lost; raising the first request's start, or a re-issue's beyond the margin, on one
+alive stamped ahead instead could move it past the producer's clock and lose data. The
 clamp to the window reads that same earliest clock (`machine.after`), so the last alive
 stamped ahead does not move the window's start forward: a gap inside the window is asked
 for from where it began, not from the cap. That earliest clock
