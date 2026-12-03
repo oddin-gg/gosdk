@@ -116,7 +116,7 @@ func TestDisabledPeriod_LongDisableIsRecoveredFromTheCheckpointAtTheDisableNotFr
 }
 
 // A disable longer than the producer's stateful recovery window ends as any gap that old: the
-// recovery is clamped to the window's start.
+// recovery is clamped to the window's start plus the edge margin.
 func TestDisabledPeriod_DisableLongerThanTheWindowIsClampedToTheWindow(t *testing.T) {
 	f := newFeedWith(t, defaultSettings(), 60)
 	f.open(1, all)
@@ -132,11 +132,14 @@ func TestDisabledPeriod_DisableLongerThanTheWindowIsClampedToTheWindow(t *testin
 	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "why it is down")
 	f.alive(live)
 	expectCalls(t, f, live, 2, "once enabled after a disable longer than the window")
-	expectTime(t, f.lastSnapshot(live).after, f.now().Add(-60*time.Minute), "where the recovery starts: the window's start")
+	low := f.now().Add(-60 * time.Minute)
+	edge := low.Add(edgeMargin(f.m.byID[live]))
+	from := f.m.sessions[0].lane(live).gap.from
+	expectTime(t, f.lastSnapshot(live).after, edge, "where the recovery starts: the window's start plus the edge margin")
 	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(f.lastSnapshot(live).requestID)+" of producer 2: the gap began at "+
-		f.m.sessions[0].lane(live).gap.from.UTC().Format(time.RFC3339Nano)+", before the producer's stateful recovery window of 60 minutes;"+
-		" asking from "+f.now().Add(-60*time.Minute).UTC().Format(time.RFC3339Nano)+", so "+
-		f.now().Add(-60*time.Minute).Sub(f.m.sessions[0].lane(live).gap.from).String()+" of what the producer sent cannot be recovered")
+		from.UTC().Format(time.RFC3339Nano)+", before the producer's stateful recovery window of 60 minutes;"+
+		" asking from "+edge.UTC().Format(time.RFC3339Nano)+", the window's start plus a margin, so "+
+		edge.Sub(from).String()+" of what the producer sent is not recovered, "+low.Sub(from).String()+" of it from before the window")
 	f.complete(f.lastSnapshot(live), 1)
 	expectDown(t, f, live, false, "the live producer once the recovery completed")
 }

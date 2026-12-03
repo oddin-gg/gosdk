@@ -1878,7 +1878,7 @@ func TestMachineTime_AliveStampedAheadMovesNoFirstRequestAndTheLatestClockLastsF
 	expect(t, f.isDown(pre), false, "up once the re-issue completes")
 
 	rewind := f.now().Add(-back)
-	f.m.rewind(pre, rewind)
+	f.m.rewind(pre, rewind, f.stamp())
 	f.clock.advance(time.Second)
 	f.unsubscribed(pre)
 	f.clock.advance(time.Second)
