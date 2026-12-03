@@ -419,9 +419,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   earliest clock those alives show, so one alive stamped ahead does not move the clamp
   forward either: a gap inside the window is asked for from where it began. An alive
   delayed on its way makes that clock read early by its delay, and the API refuses a start
-  before its window: a start before one minute after the window's start is asked for from
-  there, and so is the start of a producer ahead of the SDK by about its window or more. A
-  gap older than that loses up to that minute more at its edge. A producer
+  before its window: a start before one minute after the window's start (a quarter of the
+  window, for a window shorter than four minutes: 15 seconds for a window of a minute) is
+  asked for from there, and so is the start of a producer ahead of the SDK by about its
+  window or more. A gap older than that loses up to that margin more at its edge. A producer
   whose clock is steadily ahead of the SDK's gets its recoveries from the SDK's clock:
   they repeat up to that lead more than needed. An alive stamped more
   than a day behind the SDK's clock and the producer's clock as its alives showed it, or
@@ -558,13 +559,17 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   (its checkpoint of any enabled producer it receives is older than the start a
   recovery could have, or lies within eleven minutes of it: ten, at most half the
   window, since the window moves on before the recovery asked into the new queue, and
-  the one minute after the window's start where that recovery starts): the
+  the one minute after the window's start where that recovery starts, at most a quarter
+  of the window): the
   recovery could not repeat what the reset would drop, so the subscription is
   logged as lagging (one WARN) and nothing is asked, until it catches up. The
-  margin is a margin, not a proof. With a window of two minutes or less, those
-  eleven minutes (at most half the window plus one minute) reach the producer's
-  clock, so a subscription with a backlog of such a producer is not reset but
-  lags. The client's pending recovery timestamp
+  margin is a margin, not a proof. With a window of four minutes or less, those
+  eleven minutes are three quarters of the window (half of it plus a quarter), so a
+  subscription is reset only when its backlog of such a producer began within the
+  last quarter of the window before the producer's clock (15 seconds for a window of
+  a minute, 30 for two); an older one lags. So a subscription that is stale by such
+  a producer's own messages, older than the default limit of two minutes, lags.
+  The client's pending recovery timestamp
   does not count in that check, so one that stays does not keep the subscription
   lagging; but the recoveries the net asks for start at the earlier of it and the
   checkpoint, clamped to the window, and the last acceptance makes no reset when

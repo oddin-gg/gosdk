@@ -126,6 +126,64 @@ func TestMachine_StartInsideTheEdgeMarginIsAWarningThatItIsInsideTheWindow(t *te
 		", the window's start plus that margin, so 30s of what the producer sent is not recovered")
 }
 
+// A producer with a stateful window of one minute and alives on time: a session's channel
+// lost ten seconds after its last message has the recovery asked for from that message, not
+// from the producer's now. The edge margin is a quarter of the window, 15 seconds, so the
+// gap's start lies past the window's start plus the margin; a full minute would put that at
+// the producer's now, and the request would skip all the gap holds.
+func TestMachine_GapOfAOneMinuteWindowIsAskedForFromWhereItBegan(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 1)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	for range 6 {
+		f.clock.advance(10 * time.Second)
+		f.alive(pre)
+		f.alive(live)
+	}
+	gapStart := f.now()
+	f.processed(1, pre, gapStart, 0)
+	f.clock.advance(10 * time.Second)
+	f.alive(pre)
+	f.alive(live)
+	f.lost(1)
+	f.reopened(1)
+	f.alive(pre)
+	expectTime(t, f.lastSnapshot(pre).after, gapStart, "the recovery's start")
+}
+
+// A gap of a producer with a window of one minute that began inside the window by less than
+// the quarter of it, ten seconds, is asked for from the window's start plus that quarter, and
+// the warning names the margin of 15 seconds.
+func TestMachine_StartInsideTheEdgeMarginOfAOneMinuteWindowIsClampedByAQuarterOfIt(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 1)
+	from := f.now().Add(-50 * time.Second)
+	f.cat.from[pre] = from
+	f.open(1, all)
+	f.startFeed()
+	f.logs.take()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	expectTime(t, r.after, f.now().Add(-45*time.Second), "the start")
+	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(r.requestID)+" of producer 1: the gap began at "+fmtTime(from)+
+		", inside the producer's stateful recovery window of 1 minutes by less than 15s; asking from "+fmtTime(r.after)+
+		", the window's start plus that margin, so 5s of what the producer sent is not recovered")
+}
+
+// A window of four minutes takes the full windowEdgeMargin, a quarter of it: a gap that began
+// three minutes and a half ago, inside the window by 30 seconds, is asked for from the
+// window's start plus a minute.
+func TestMachine_FourMinuteWindowTakesTheFullEdgeMargin(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 4)
+	from := f.now().Add(-3*time.Minute - 30*time.Second)
+	f.cat.from[pre] = from
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	expect(t, edgeMargin(f.m.byID[pre]), windowEdgeMargin, "the edge margin")
+	expectTime(t, f.lastSnapshot(pre).after, f.now().Add(-4*time.Minute+windowEdgeMargin), "the start")
+}
+
 // RecoveryMachineTest: aRecoveryInsideTheStatefulRecoveryWindowIsNoWarning
 func TestMachine_RecoveryInsideTheStatefulRecoveryWindowIsNoWarning(t *testing.T) {
 	f := newFeed(t)

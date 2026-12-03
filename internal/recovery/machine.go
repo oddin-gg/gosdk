@@ -123,7 +123,8 @@ import (
 // A session is not reset when its checkpoint of any producer the catalog has enabled
 // lies before where that producer's recovery would start, clamped to its stateful
 // recovery window, or within resetReserve of that start (resetWindowMargin, at most half
-// the window, plus windowEdgeMargin, where the recovery after the reset starts): what
+// the window, plus edgeMargin, a minute, at most a quarter of the window, where the
+// recovery after the reset starts): what
 // the reset drops of it no recovery repeats. A client's pending rewind
 // of the producer does not count in that check, so a rewind that stays does not keep
 // the session lagging. But the recoveries the net asked for start at the earlier of
@@ -132,9 +133,10 @@ import (
 // one of them lies before the window start now plus the reserve, and they finish on
 // the queue as it is, which clears the rewind. The margin covers the
 // time from the last acceptance to the recovery asked into the new queue, during
-// which the window moves on; it is a margin, not a proof. With a window of two minutes
-// or less the reserve reaches the producer's now: such a producer's backlog keeps the
-// session from being reset. The session is lagging
+// which the window moves on; it is a margin, not a proof. With a window of four minutes
+// or less the reserve is three quarters of the window: a backlog of such a producer that
+// began before the last quarter of the window (15 seconds for a window of a minute) keeps
+// the session from being reset. The session is lagging
 // instead, with a warning of its own for the episode, and nothing is asked. The same
 // check is made when the last acceptance arrives; a reset that fails it is cancelled. Once the feed is closing the resets waiting for the API
 // are cancelled, and an acceptance handled after that makes none.
@@ -1722,7 +1724,7 @@ func (m *machine) earlierThanCheckpoints(t *track, a *active) map[uuid.UUID]stri
 		// a client's rewind earlier than the checkpoint is named wherever it lies against
 		// the recovery's start: the recovery replays it before the checkpoint, from its start
 		// or from a start clamped for an older gap (the session's late start, say) to the
-		// window's start plus windowEdgeMargin, before or after the rewind, and the check at
+		// window's start plus edgeMargin, before or after the rewind, and the check at
 		// the last acceptance looks at it as at any rewind
 		if t.rewind != nil && t.rewind.from.Before(l.checkpoint) {
 			why = "a client's rewind"
@@ -1743,7 +1745,7 @@ func fromWhere(after time.Time) string {
 }
 
 // clamped logs a recovery asked for from after, the producer's stateful recovery
-// window's start plus windowEdgeMargin, not from gapStart, where its oldest gap began:
+// window's start plus edgeMargin, not from gapStart, where its oldest gap began:
 // what the producer sent between them is not recovered. judged is the gap's start
 // clamped to the window's start alone (after): later than gapStart when the gap began
 // before the window, where the API keeps nothing; otherwise the gap began inside the
@@ -1759,7 +1761,7 @@ func (m *machine) clamped(t *track, requestID int, gapStart, judged, after time.
 	} else {
 		msg = fmt.Sprintf("Recovery %d of producer %d: the gap began at %s, inside the producer's stateful recovery window of %d minutes by less than %s;"+
 			" asking from %s, the window's start plus that margin, so %s of what the producer sent is not recovered",
-			requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(), windowEdgeMargin,
+			requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(), edgeMargin(t),
 			after.UTC().Format(time.RFC3339Nano), after.Sub(gapStart))
 	}
 	if !t.clampWarnedFrom.Equal(gapStart) {
@@ -1859,7 +1861,7 @@ func (m *machine) oldestGap(t *track) time.Time {
 
 // after is where a recovery starts: the oldest open gap, clamped to the
 // producer's stateful recovery window and capped at the producer's now, but never
-// before the window's start plus windowEdgeMargin when every alive of the last minute
+// before the window's start plus edgeMargin when every alive of the last minute
 // places that after the SDK's clock, a producer ahead of the SDK by about its window or
 // more; the zero
 // time asks for a full snapshot. The window's start is read on the earliest clock
@@ -1867,7 +1869,7 @@ func (m *machine) oldestGap(t *track) time.Time {
 // too: one alive stamped ahead, the last, say, moves neither the clamp nor the
 // raise forward by itself, so a gap inside the window is asked for from where it
 // began, and the cap holds, as it holds the points. A start before the window's start
-// plus windowEdgeMargin is clamped to that, and a raise goes there too, which the cap does
+// plus edgeMargin is clamped to that, and a raise goes there too, which the cap does
 // not take back.
 //
 // judged is the start without that margin, the gap's start clamped to the window's start:
@@ -1881,7 +1883,7 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 	}
 	now := m.clock.Now()
 	low := t.earliestNow(now).Add(-window)
-	edge := low.Add(windowEdgeMargin)
+	edge := low.Add(edgeMargin(t))
 	after, judged = m.capped(t, oldestGap), m.capped(t, oldestGap)
 	if oldestGap.Before(edge) {
 		// before the window's start, or inside it by less than the margin, which an alive
@@ -1900,15 +1902,27 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 }
 
 // windowEdgeMargin is how far after the window's start (earliestNow less the window) a
-// recovery's start goes when it is clamped or raised to that start; a start inside the
-// window by less than the margin is clamped to it as well. The earliest clock
-// the alives of the last minute show reads early by the transit of an alive that was
-// delayed, and the API refuses a start before its window: with the window's start read
-// so, every retry would be refused for as long as delayed alives keep arriving. The
-// margin keeps the start inside the window for a delay of up to a minute. A gap that
-// began inside the window past the margin is asked for from where it began; one older
-// than that loses up to the margin at its edge, past what the window already cut from it.
+// recovery's start goes at most when it is clamped or raised to that start (edgeMargin);
+// a start inside the window by less than the margin is clamped to it as well. The
+// earliest clock the alives of the last minute show reads early by the transit of an
+// alive that was delayed, and the API refuses a start before its window: with the
+// window's start read so, every retry would be refused for as long as delayed alives keep
+// arriving. The margin keeps the start inside the window for a delay of up to a minute. A
+// gap that began inside the window past the margin is asked for from where it began; one
+// older than that loses up to the margin at its edge, past what the window already cut
+// from it.
 const windowEdgeMargin = time.Minute
+
+// edgeMargin is the margin after the producer's window start that a recovery's start is
+// clamped or raised to: windowEdgeMargin, at most a quarter of the window. A full minute
+// of a short window would reach the producer's now (for a window of a minute, with alives
+// on time), and a gap that began seconds ago would be asked for from the producer's now,
+// past everything it misses, and closed by the snapshot_complete all the same; a quarter
+// keeps three quarters of the window askable, and covers a delayed alive of up to that.
+func edgeMargin(t *track) time.Duration {
+	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
+	return min(windowEdgeMargin, window/4)
+}
 
 // windowStart is the earliest start a recovery of the producer may have now: the
 // producer's now less its stateful recovery window, by the producer's clock, as the
@@ -2035,7 +2049,7 @@ func (m *machine) lastAcceptance(s *session, p *pendingReset, mono time.Duration
 }
 
 // askedFromTheWindowEdge finds, among the enabled producers the net asked for, one
-// whose recovery started (a.netAfter, as it went out, less windowEdgeMargin when it
+// whose recovery started (a.netAfter, as it went out, less edgeMargin when it
 // took that) before the producer's window start now plus the reserve (resetReserve). The check at the start of the net looks at the checkpoint
 // alone, but a recovery starts at the earlier of the client's pending rewind and the
 // checkpoint, clamped to the window then: what it replays of the rewind from before
@@ -2943,12 +2957,14 @@ func windowMargin(t *track) time.Duration {
 
 // resetReserve is how far after the producer's window start now what a reset drops must
 // start for the net to make it: windowMargin, for the window moving on before the
-// recovery after the reset, and windowEdgeMargin, since that recovery's start is clamped
-// to the window's start plus that margin (after), past what lies between. For a window of
-// two minutes or less the reserve reaches the producer's now or past it, and the net
-// resets no session with a backlog of such a producer.
+// recovery after the reset, and edgeMargin, since that recovery's start is clamped to the
+// window's start plus that margin (after), past what lies between. For a window of four
+// minutes or less that is three quarters of the window (half plus a quarter), so a
+// backlog of such a producer is reset only when it began within the last quarter of the
+// window before the producer's now: 15 seconds for a window of a minute, 30 for two, 45
+// for three, a minute for four.
 func resetReserve(t *track) time.Duration {
-	return windowMargin(t) + windowEdgeMargin
+	return windowMargin(t) + edgeMargin(t)
 }
 
 // producerOutsideWindow finds, among the producers the session receives that the
@@ -2956,7 +2972,7 @@ func resetReserve(t *track) time.Duration {
 // recovery of it would start now, clamped to its stateful recovery window, plus the
 // reserve (resetReserve): the window moves on before the recovery asked into the new
 // queue, and a checkpoint at its edge would be outside it by then, and that recovery
-// starts windowEdgeMargin after the window's start, past what lies between. A reset
+// starts edgeMargin after the window's start, past what lies between. A reset
 // replaces the whole queue, so it drops the backlog of every producer of the
 // session, and a recovery starts from the checkpoint, clamped just the same: what
 // lies before the window is out of reach. A lane with no checkpoint is asked for from
@@ -3925,7 +3941,7 @@ type active struct {
 	requestID int
 	// after is where it starts, the zero time for a full snapshot.
 	after time.Time
-	// netAfter is after without windowEdgeMargin, where a start clamped or raised to
+	// netAfter is after without edgeMargin, where a start clamped or raised to
 	// the window's start took it, the gap's start clamped to the window's start: what
 	// the safety net judges the start by
 	// (earlierThanCheckpoints, askedFromTheWindowEdge), as cautious as without the margin.
