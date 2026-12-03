@@ -1085,8 +1085,8 @@ the window's start as the earliest of them places it (`track.earliestNow`), whic
 lies after the SDK's clock; one alive stamped ahead places no such start by itself. Known
 limit: with mixed clocks the same gate can ask from before the window: one alive of the
 minute stamped at the SDK's time keeps `earliestNow` at the SDK's clock while the others show
-the producer ahead by more than the window, so the first request's start is the SDK's clock,
-before the window's start. The API refuses it, and the re-issue reads the window's start on
+the producer ahead by more than the window, so the first request asks from the window's
+start by the SDK's clock plus the margin, before the producer's window. The API refuses it, and the re-issue reads the window's start on
 the latest clock of the minute (`track.refused`, below), which places it after the SDK's
 clock, and asks from the margin after it. Nothing is lost; raising the first request's start
 on one alive stamped ahead instead could move it past the producer's clock and lose data. The
