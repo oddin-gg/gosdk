@@ -5,10 +5,10 @@ import (
 	"time"
 )
 
-// An enabled producer with nothing missing whose own condition has ended comes up, whichever
-// condition put it down and however its recovery ended while the client had it disabled; one
-// whose condition still holds stays down. The cases are the conditions that are tracked by
-// alives, which a disabled producer's are not.
+// An enabled producer whose own condition has ended comes up once the recovery of its disabled
+// period completes, whichever condition put it down and however its recovery ended while the
+// client had it disabled; one whose condition still holds stays down. The cases are the
+// conditions that are tracked by alives, which a disabled producer's are not.
 
 // unsubscribedWithItsRecoveryInFlight is the live producer, up, that says it is unsubscribed
 // and is asked for a recovery of that gap.
@@ -25,7 +25,7 @@ func unsubscribedWithItsRecoveryInFlight(t *testing.T) (*feed, snapshotRequest) 
 	return f, f.lastSnapshot(live)
 }
 
-func TestUpAfterDisabled_UnsubscribedProducerWhoseRecoveryCompletedWhileDisabledIsUpOnceSubscribedAndEnabled(t *testing.T) {
+func TestUpAfterDisabled_UnsubscribedProducerWhoseRecoveryCompletedWhileDisabledIsUpOnceSubscribedAndRecovered(t *testing.T) {
 	f, r := unsubscribedWithItsRecoveryInFlight(t)
 	f.cat.disabled[live] = true
 	f.complete(r, 1)
@@ -33,18 +33,24 @@ func TestUpAfterDisabled_UnsubscribedProducerWhoseRecoveryCompletedWhileDisabled
 	f.runWithAlives(5 * time.Second)
 	expectDown(t, f, live, true, "the live producer, disabled")
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1)
 	f.runWithAlives(15 * time.Minute)
 	expectDown(t, f, live, false, "the live producer enabled and subscribed again with nothing missing")
 }
 
 // Its subscribed alive arrived while it was disabled, which the machine does not read.
-func TestUpAfterDisabled_UnsubscribedProducerSubscribedWhileDisabledIsUpOnceEnabled(t *testing.T) {
+func TestUpAfterDisabled_UnsubscribedProducerSubscribedWhileDisabledIsUpOnceRecovered(t *testing.T) {
 	f, r := unsubscribedWithItsRecoveryInFlight(t)
 	f.cat.disabled[live] = true
 	f.alive(live)
 	f.complete(r, 1)
 	f.runWithAlives(5 * time.Second)
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1)
 	f.runWithAlives(15 * time.Minute)
 	expectDown(t, f, live, false, "the live producer enabled with nothing missing")
 }
@@ -73,18 +79,22 @@ func TestUpAfterDisabled_UnsubscribedProducerStillUnsubscribedOnceEnabledStaysDo
 	}
 }
 
-// The first subscribed alive after it was enabled is what brings it up.
-func TestUpAfterDisabled_UnsubscribedProducerIsUpAtTheTickAfterItsFirstSubscribedAlive(t *testing.T) {
+// Neither the tick nor its first subscribed alive after it was enabled brings it up: the
+// recovery of its disabled period does, once it completes.
+func TestUpAfterDisabled_UnsubscribedProducerIsUpOnceItsDisabledPeriodIsRecovered(t *testing.T) {
 	f, r := unsubscribedWithItsRecoveryInFlight(t)
 	f.cat.disabled[live] = true
 	f.complete(r, 1)
 	f.advance(5 * time.Second)
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
 	f.advance(time.Second)
 	expectDown(t, f, live, true, "the live producer before a subscribed alive")
 	f.alive(live)
 	f.advance(time.Second)
-	expectDown(t, f, live, false, "the live producer after a subscribed alive, with nothing missing")
+	expectDown(t, f, live, true, "the live producer after a subscribed alive, its disabled period not recovered")
+	f.recoverTheDisabledPeriod(live, asked, 1)
+	expectDown(t, f, live, false, "the live producer once its disabled period is recovered")
 }
 
 // silentWithItsRecoveryInFlight is the live producer, up, that fell silent, then sent an
@@ -105,7 +115,7 @@ func silentWithItsRecoveryInFlight(t *testing.T) (*feed, snapshotRequest) {
 	return f, f.lastSnapshot(live)
 }
 
-func TestUpAfterDisabled_SilentProducerDisabledBrieflyWhoseRecoveryCompletedIsUpOnceEnabled(t *testing.T) {
+func TestUpAfterDisabled_SilentProducerDisabledBrieflyWhoseRecoveryCompletedIsUpOnceRecovered(t *testing.T) {
 	f, r := silentWithItsRecoveryInFlight(t)
 	f.cat.disabled[live] = true
 	f.advance(5 * time.Second)
@@ -113,6 +123,9 @@ func TestUpAfterDisabled_SilentProducerDisabledBrieflyWhoseRecoveryCompletedIsUp
 	f.advance(5 * time.Second)
 	expectDown(t, f, live, true, "the live producer, disabled")
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1)
 	f.runWithAlives(15 * time.Minute)
 	expectDown(t, f, live, false, "the live producer enabled and sending alives with nothing missing")
 }
@@ -152,13 +165,16 @@ func spentRetriesWithTheSlowRecoveryInFlight(t *testing.T) (*feed, snapshotReque
 	return f, f.lastSnapshot(live)
 }
 
-func TestUpAfterDisabled_ProducerDownForSpentRetriesWhoseRecoveryCompletedWhileDisabledIsUpOnceEnabled(t *testing.T) {
+func TestUpAfterDisabled_ProducerDownForSpentRetriesWhoseRecoveryCompletedWhileDisabledIsUpOnceRecovered(t *testing.T) {
 	f, r := spentRetriesWithTheSlowRecoveryInFlight(t)
 	f.cat.disabled[live] = true
 	f.complete(r, 1)
 	f.runWithAlives(5 * time.Second)
 	expectDown(t, f, live, true, "the live producer, disabled")
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1)
 	f.runWithAlives(2 * time.Minute)
 	expectDown(t, f, live, false, "the live producer enabled with nothing missing")
 }
@@ -191,9 +207,9 @@ func TestUpAfterDisabled_UnsubscribedOnlyWhileDisabledIsNotUpUntilAnAliveIsRead(
 	expectDown(t, f, live, true, "the live producer whose alives say unsubscribed")
 }
 
-// Enabled again with nothing missing and subscribed all along, it is up at the tick after the
-// first alive read since: at most an alive interval and a tick after the enabling.
-func TestUpAfterDisabled_SubscribedProducerIsUpAtTheTickAfterTheFirstAliveSinceTheEnabling(t *testing.T) {
+// Enabled again and subscribed all along, it is asked for its disabled period at the first tick
+// that sees the enable, its last alive being recent, and is up once that recovery completes.
+func TestUpAfterDisabled_SubscribedProducerIsUpOnceItsDisabledPeriodIsRecovered(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
 	f.lost(1)
@@ -204,18 +220,22 @@ func TestUpAfterDisabled_SubscribedProducerIsUpAtTheTickAfterTheFirstAliveSinceT
 	f.complete(r, 1)
 	f.advance(2 * time.Second)
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
 	f.advance(time.Second)
-	expectDown(t, f, live, true, "the live producer before an alive is read since the enabling")
+	expectCalls(t, f, live, asked+1, "at the tick that sees the enable")
+	expectDown(t, f, live, true, "the live producer with the recovery of its disabled period in flight")
 	f.alive(live)
 	f.advance(time.Second)
-	expectDown(t, f, live, false, "the live producer at the tick after its alive")
+	expectDown(t, f, live, true, "the live producer at the tick after its alive, the recovery in flight")
+	f.recoverTheDisabledPeriod(live, asked, 1)
+	expectDown(t, f, live, false, "the live producer once the recovery completed")
 }
 
 // The only thing that sees the producer disabled is its recovery completing (the completion
 // cannot bring a disabled producer up), and the client enables it again before the next tick:
-// the alive from before the disabling is not the first alive since, so no tick brings the
-// producer up before an alive is read; the tick after that alive does, once.
-func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaitsForAnAlive(t *testing.T) {
+// no tick brings the producer up, nor an alive read since, before the recovery of the disabled
+// period completes; that completion does, once.
+func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaitsForTheDisabledPeriod(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
 	f.lost(1)
@@ -243,29 +263,40 @@ func TestUpAfterDisabled_CompletionSeenWhileDisabledAndEnabledBeforeTheTickWaits
 	}
 	f.alive(live)
 	f.advance(time.Second)
-	expect(t, ups(), 1, "times told up after the first alive since the enabling")
+	expect(t, ups(), 0, "times told up after the first alive since the enabling")
+	f.complete(f.lastSnapshot(live), 1)
+	f.advance(time.Second)
+	expect(t, ups(), 1, "times told up once the recovery of the disabled period completed")
 }
 
 // An alive received before the client disabled and enabled the producer again, and handled
-// after (the actor was behind), is of an earlier enable epoch: it does not let the tick bring
-// the producer up; an alive received since does.
+// after (the actor was behind), is of an earlier enable epoch: it does not let the tick bring the
+// producer up, though nothing is missing. The recovery of the disabled period completes on a
+// reading of the state that fails, which tells nothing up, and leaves the producer down with no
+// gap and no recovery in flight; once the state is read again, the tick goes by the last alive
+// alone, and that one is of the earlier epoch. An alive of the current epoch brings it up.
 func TestUpAfterDisabled_AliveReceivedBeforeADisablingAndHandledAfterItDoesNotCount(t *testing.T) {
 	f := upWith(t, all)
 	f.runWithAlives(30 * time.Second)
-	f.lost(1)
-	f.reopened(1)
-	f.alive(live)
-	r := f.lastSnapshot(live)
-	f.cat.setDisabled(live, true)
-	f.complete(r, 1)
-	f.cat.setDisabled(live, false)
 	received := f.cat.enableEpoch(live)
 	f.cat.setDisabled(live, true)
-	f.cat.setDisabled(live, false)
-	f.m.aliveOfEpoch(live, f.now(), f.now(), f.stamp(), true, received)
 	f.advance(time.Second)
-	expectDown(t, f, live, true, "the live producer after an alive of an earlier epoch")
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.alive(live)
+	d := f.lastSnapshot(live)
+	f.m.aliveOfEpoch(live, f.now(), f.now(), f.stamp(), true, received)
+	f.cat.unreadable = map[int]bool{live: true}
+	f.complete(d, 1)
+	delete(f.cat.unreadable, live)
+	if tr := f.m.byID[live]; !tr.down || tr.active != nil || f.m.hasDownGaps(tr) {
+		t.Fatalf("the live producer after the completion read nothing: down %v, a recovery in flight %v, gaps open %v",
+			tr.down, tr.active != nil, f.m.hasDownGaps(tr))
+	}
+	f.advance(time.Second)
+	expectDown(t, f, live, true, "the live producer at the tick, its last alive of an earlier epoch")
 	f.alive(live)
 	f.advance(time.Second)
-	expectDown(t, f, live, false, "the live producer after an alive of its epoch")
+	expectDown(t, f, live, false, "the live producer at the tick after an alive of its epoch")
+	expectCalls(t, f, live, 2, "recoveries: the first and the disabled period's")
 }

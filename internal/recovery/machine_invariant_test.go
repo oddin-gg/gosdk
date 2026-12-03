@@ -22,8 +22,11 @@ import (
 // messages when they settle, in the order taken; its alives as it takes them; its markers
 // ahead of the samples queued). Each run is a random sequence of deliveries on time, late
 // and replayed, alives, markers, refusals, answers that never come, timeouts, lost queues,
-// lost connections, the safety net's resets, producers disabled and enabled, ticks, and a
-// shutdown at any step or a calm end; after every step the rules below are checked.
+// lost connections, the safety net's resets, producers disabled and enabled (for long, or
+// disabled and enabled again between two ticks), ticks, and a shutdown at any step or a calm
+// end; after every step the rules below are checked. A session drops what a disabled producer
+// sends, and reports the drop of the machine's own recoveries as the session does: what it
+// dropped of the live messages is owed, from the tick after the drop, as what a queue dropped.
 //
 // Run more seeds with -invariant.seeds=N (from -invariant.from), one seed with
 // -invariant.seed=S; -invariant.verbose prints the whole step list of a failing run.
@@ -193,6 +196,9 @@ type owedItem struct {
 	seq      int
 	// lostWithQueue: the queue went, and its loss tells of it.
 	lostWithQueue bool
+	// byDisable: the session dropped it because the client had the producer disabled; the
+	// machine is told by the enable epoch, which the tick after the drop reads at the latest.
+	byDisable bool
 	// the first delivery of the producer behind it that the session took
 	yTaken  bool
 	yAt     time.Duration
@@ -270,9 +276,11 @@ type world struct {
 	requests   map[int]*requestRecord
 	eventsSeen int
 	completed  map[int]bool
-	// disabled is, by producer, whether it is disabled now, and since when it was last.
+	// disabled is, by producer, whether it is disabled now, and since when it was last;
+	// blink are the producers disabled this second and enabled again before its tick.
 	disabled     map[int]bool
 	disabledSpan map[int]span
+	blink        map[int]bool
 	connDownAt   int
 	reopenAt     map[int]int
 	resets       []resetTodo
@@ -322,7 +330,7 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 	w := &world{
 		t: t, seed: seed, rnd: rand.New(rand.NewSource(seed)), opts: opts,
 		requests: map[int]*requestRecord{}, completed: map[int]bool{},
-		disabled: map[int]bool{}, disabledSpan: map[int]span{}, reopenAt: map[int]int{},
+		disabled: map[int]bool{}, disabledSpan: map[int]span{}, blink: map[int]bool{}, reopenAt: map[int]int{},
 		lastDelayOnly: map[int]time.Duration{}, lastGenuine: map[laneKey]time.Duration{},
 		calmDelay: map[laneKey][]time.Duration{}, prevLanes: map[laneKey]laneSnap{}, broken: map[string]string{},
 		statusCount: map[int]int{}, statusAt: map[int]time.Duration{},
@@ -412,6 +420,7 @@ func (w *world) run() string {
 			for _, s := range w.sess {
 				w.consume(s)
 			}
+			w.endBlinks()
 			w.handleSamples(w.rnd.Intn(len(w.samples) + 1))
 			w.shutdown()
 			w.flush()
@@ -462,6 +471,7 @@ func (w *world) second() {
 	for _, s := range w.sess {
 		w.consume(s)
 	}
+	w.endBlinks()
 	w.takeInEvents()
 	// the actor handles the samples queued before it looks at the clock, most of the time
 	if w.rnd.Intn(8) == 0 && len(w.samples) > 0 {
@@ -471,7 +481,33 @@ func (w *world) second() {
 	}
 	w.f.clock.advance(time.Second - w.f.clock.mono%time.Second)
 	w.call(func() { w.f.m.tick() })
+	w.disabledDropsDue()
 	w.checkAfterTick()
+}
+
+// endBlinks enables again the producers disabled this second and not enabled while the
+// sessions took, before the tick: the machine sees the disable and the enable only by the
+// enable epoch.
+func (w *world) endBlinks() {
+	for _, p := range []int{pre, live} {
+		if w.blink[p] {
+			delete(w.blink, p)
+			w.enable(p)
+		}
+	}
+}
+
+// disabledDropsDue makes the live messages the sessions dropped for a disabled producer due:
+// the tick has read the enable epoch.
+func (w *world) disabledDropsDue() {
+	for _, s := range w.sess {
+		for _, o := range s.owed {
+			if o.byDisable && !o.due {
+				o.due, o.dueAt = true, w.step
+			}
+		}
+	}
+	w.checkOwed()
 }
 
 // call runs a fact through the machine and checks what must hold after every fact.
@@ -571,8 +607,14 @@ func (w *world) disruptions() {
 			w.disabledSpan[p] = span{from: w.mono(), to: time.Duration(1 << 62)}
 			w.f.cat.disabled[p] = true
 			w.note("disable %d", p)
-		case w.disabled[p] && w.rnd.Intn(60) == 0:
+		case w.disabled[p] && !w.blink[p] && w.rnd.Intn(60) == 0:
 			w.enable(p)
+		case !w.disabled[p] && w.rnd.Intn(300) == 0:
+			// disabled for what the sessions take this second, and enabled again before the tick
+			w.disabled[p], w.blink[p] = true, true
+			w.disabledSpan[p] = span{from: w.mono(), to: time.Duration(1 << 62)}
+			w.f.cat.setDisabled(p, true)
+			w.note("disable %d until the tick", p)
 		}
 		if w.connDownAt == 0 && !w.disabled[p] && w.rnd.Intn(1500) == 0 {
 			w.note("unsubscribed alive of %d", p)
@@ -614,7 +656,7 @@ func (w *world) enable(p int) {
 	sp := w.disabledSpan[p]
 	sp.to = w.mono()
 	w.disabledSpan[p] = sp
-	delete(w.f.cat.disabled, p)
+	w.f.cat.setDisabled(p, false)
 	w.note("enable %d", p)
 }
 
@@ -937,6 +979,14 @@ func (w *world) consume(s *mSession) {
 		if len(s.queue) == 0 {
 			break
 		}
+		for _, p := range []int{pre, live} {
+			if w.blink[p] && w.rnd.Intn(3) == 0 {
+				// enabled again while the sessions take: what they take next of it reaches the
+				// machine before the tick
+				delete(w.blink, p)
+				w.enable(p)
+			}
+		}
 		it := s.queue[0]
 		s.queue = s.queue[1:]
 		w.f.clock.advance(time.Millisecond)
@@ -973,7 +1023,18 @@ func (w *world) take(s *mSession, it qItem) {
 		}
 	}
 	if w.disabled[it.producer] {
-		// the session drops what a disabled producer sends
+		// the session drops what a disabled producer sends: a live message is owed, and the drop
+		// of a recovery of the machine's own is reported, its marker followed by the completion
+		switch {
+		case it.kind == kindLive:
+			w.owedSeen++
+			s.owed = append(s.owed, &owedItem{s: s, producer: it.producer, gen: it.gen, enq: it.enq, seq: it.seq, byDisable: true})
+		case it.kind == kindReplay && it.request < 900000:
+			w.call(func() { w.f.m.recoveryDiscarded(sid(s.n), it.producer, it.request) })
+		case it.kind == kindMarker && it.request < 900000:
+			w.call(func() { w.f.m.recoveryDiscarded(sid(s.n), it.producer, it.request) })
+			w.call(func() { w.f.m.snapshotComplete(sid(s.n), it.producer, it.request, stamp) })
+		}
 		return
 	}
 	pf := postedFact{s: s, item: it, taken: stamp, gen: w.f.gen(s.n)}
@@ -1112,7 +1173,7 @@ func (w *world) checkOwed() {
 	for _, s := range w.sess {
 		ms := m.session(sid(s.n))
 		for _, o := range s.owed {
-			if !o.due || w.anyDisabledSince(o.enq) {
+			if !o.due || (!o.byDisable && w.anyDisabledSince(o.enq)) {
 				continue
 			}
 			l := ms.lane(o.producer)
@@ -1121,6 +1182,8 @@ func (w *world) checkOwed() {
 			case !l.start().After(o.gen):
 			case l.gap != nil && !l.gap.from.After(o.gen):
 			case tr.gap != nil && !tr.gap.from.After(o.gen):
+			case w.disabled[o.producer] && l.disabledSet && !l.disabledFrom.After(o.gen):
+				// a disabled start covers only while the producer is disabled: its enable is a gap
 			default:
 				w.fail("1 owed or covered", "s%d lost L%d of %d (generated %s, due since step %d): no start of its lane is at or before it (start %s, late %v)",
 					s.n, o.seq, o.producer, fmtTime(o.gen), o.dueAt, fmtTime(l.start()), l.lateSet)
@@ -1146,12 +1209,17 @@ func (w *world) checkLanes() {
 				continue
 			}
 			intoGap := l.gap != nil && !l.gap.from.After(prev.lateFrom)
+			// the late start went into a gap that recovers what lateness may have dropped from no
+			// later than it (an enable takes a genuine one into the disabled period's gap): a lane
+			// late again since has a new late start, of a new spell, which may lie later and is
+			// genuine or not by that spell alone
+			intoLateGap := intoGap && l.gap.fromLate && !l.gap.lateFrom.After(prev.lateFrom)
 			switch {
-			case now.lateSet && now.lateFrom.After(prev.lateFrom):
+			case now.lateSet && now.lateFrom.After(prev.lateFrom) && !intoLateGap:
 				w.fail("4 starts only earlier", "lane %d of %s: the late start moved later, %s to %s", l.producer, s.id, fmtTime(prev.lateFrom), fmtTime(now.lateFrom))
 			case !now.lateSet && !intoGap && prev.genuine:
 				w.fail("4 starts only earlier", "lane %d of %s: a genuine late start from %s went into no gap", l.producer, s.id, fmtTime(prev.lateFrom))
-			case now.lateSet && prev.genuine && !now.genuine:
+			case now.lateSet && prev.genuine && !now.genuine && !intoLateGap:
 				w.fail("5 genuine sticky", "lane %d of %s: genuine cleared with the start kept", l.producer, s.id)
 			}
 		}
@@ -1224,8 +1292,9 @@ func (w *world) shutdown() {
 	m.publishResumePoints()
 	for _, s := range w.sess {
 		for _, o := range s.owed {
-			// one due before is rule 1's; this is about what the samples queued tell
-			if w.anyDisabledSince(o.enq) || o.due || !o.yPosted {
+			// one due before is rule 1's; this is about what the samples queued tell, and about
+			// what the sessions dropped for a disabled producer, whatever the machine had read
+			if !o.byDisable && (w.anyDisabledSince(o.enq) || o.due || !o.yPosted) {
 				continue
 			}
 			point, ok := w.f.out.lastPoint(o.producer)

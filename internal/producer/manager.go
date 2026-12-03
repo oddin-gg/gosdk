@@ -363,7 +363,10 @@ func (m *Manager) AvailableProducers(ctx context.Context) (map[int]types.Produce
 
 // AvailableProducersCached is AvailableProducers without a lazy Open: the
 // catalog as it is in memory, or ErrNotOpened before the first Open. For
-// callers that must not do I/O.
+// callers that must not do I/O. An entry whose scope the SDK does not know is
+// left out, not an error, as ActiveProducers leaves out an inactive one: no
+// interest can be judged against it, and GetProducer fails for it all the same,
+// so nothing reads its state. One such entry does not hide the others.
 func (m *Manager) AvailableProducersCached() (map[int]types.Producer, error) {
 	m.mu.RLock()
 	if m.producerMap == nil {
@@ -381,7 +384,7 @@ func (m *Manager) AvailableProducersCached() (map[int]types.Producer, error) {
 	for i, d := range ds {
 		p, err := buildProducerImpl(d)
 		if err != nil {
-			return nil, err
+			continue
 		}
 		res[ids[i]] = p
 	}

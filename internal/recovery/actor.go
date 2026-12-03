@@ -783,7 +783,7 @@ func (a *recoveryActor) handle(f fact) {
 	m := a.machine
 	switch f := f.(type) {
 	case factOpened:
-		m.sessionOpening(f.session, f.interest, f.at)
+		m.sessionOpening(f.session, f.interest, f.at, f.registered)
 	case factClosed:
 		m.sessionClosed(f.session)
 	case factStart:
@@ -825,7 +825,7 @@ func (a *recoveryActor) handle(f fact) {
 			// before the feed starts the last start the client set is the seed
 			a.catalog.seeds[f.producer] = f.to
 		default:
-			m.rewind(f.producer, f.to)
+			m.rewind(f.producer, f.to, f.at)
 		}
 	case *recoverEventCommand:
 		a.recoverEvent(f)

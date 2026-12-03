@@ -53,14 +53,19 @@ type fakeCatalog struct {
 	// hidden producers are known by id but not listed: ones the catalog had not
 	// activated when the machine was made.
 	hidden map[int]bool
-	// flipAfterRead toggles a producer after the next read of it, which still gets the
-	// old answer: armed by flipAfterNextRead.
-	flipAfterRead map[int]bool
 	// epochs are the producers' enable epochs; seen is the state each was last read
 	// in. A change made with setDisabled counts at once; one written to disabled counts
 	// when a read finds it, as a test that writes the map has the machine read it.
 	epochs map[int]uint64
 	seen   map[int]bool
+	// unreadable are the producers whose state and epoch cannot be read in one reading.
+	unreadable map[int]bool
+	// flipAfterStateRead toggles a producer after the next reading of its state and epoch,
+	// which still gets the old answer: armed by flipAfterNextStateRead.
+	flipAfterStateRead map[int]bool
+	// afterStateRead runs once after the next reading of a producer's state and epoch, which
+	// still gets the answer from before it: armed by afterNextStateRead.
+	afterStateRead map[int]func()
 }
 
 // observe counts a change of the producer's state that a read finds.
@@ -77,13 +82,66 @@ func (c *fakeCatalog) enableEpoch(id int) uint64 {
 	return c.epochs[id]
 }
 
-// flipAfterNextRead arms the toggle of the producer's enabled state after the next read
-// of it: that read gets the old answer, every later one the new.
-func (c *fakeCatalog) flipAfterNextRead(id int) {
-	if c.flipAfterRead == nil {
-		c.flipAfterRead = map[int]bool{}
+// enableState reads the state and the epoch at once.
+func (c *fakeCatalog) enableState(id int) (bool, uint64) {
+	c.observe(id)
+	if c.unreadable[id] {
+		return false, unknownEpoch
 	}
-	c.flipAfterRead[id] = true
+	enabled, epoch := !c.disabled[id], c.epochs[id]
+	if c.flipAfterStateRead[id] {
+		// a client toggles the producer right after the machine's reading of it
+		delete(c.flipAfterStateRead, id)
+		c.flip(id)
+	}
+	if run := c.afterStateRead[id]; run != nil {
+		delete(c.afterStateRead, id)
+		run()
+	}
+	return enabled, epoch
+}
+
+// afterNextStateRead runs then once right after the next reading of the producer's state and
+// epoch, before the machine acts on that reading: what the client and the clock do meanwhile.
+func (c *fakeCatalog) afterNextStateRead(id int, then func()) {
+	if c.afterStateRead == nil {
+		c.afterStateRead = map[int]func(){}
+	}
+	c.afterStateRead[id] = then
+}
+
+// flipAfterNextStateRead arms the toggle of the producer's enabled state after the next
+// reading of its state and epoch: that reading gets the old answer, every later one the new.
+func (c *fakeCatalog) flipAfterNextStateRead(id int) {
+	if c.flipAfterStateRead == nil {
+		c.flipAfterStateRead = map[int]bool{}
+	}
+	c.flipAfterStateRead[id] = true
+}
+
+// flip toggles the producer's enabled state; the change counts in its epoch when a read finds it.
+func (c *fakeCatalog) flip(id int) {
+	if c.disabled[id] {
+		delete(c.disabled, id)
+	} else {
+		c.disabled[id] = true
+	}
+}
+
+// registration reads every producer's enabled state as a session registers, as the actor's
+// catalog does (enableReadings), with no toggle armed for the machine's readings set off.
+func (c *fakeCatalog) registration() map[int]enableReading {
+	readings := map[int]enableReading{}
+	for _, p := range c.list {
+		id := p.ID()
+		c.observe(id)
+		if c.unreadable[id] {
+			readings[id] = enableReading{epoch: unknownEpoch}
+			continue
+		}
+		readings[id] = enableReading{enabled: !c.disabled[id], epoch: c.epochs[id]}
+	}
+	return readings
 }
 
 func newFakeCatalog(window int) *fakeCatalog {
@@ -112,17 +170,7 @@ func (c *fakeCatalog) producer(id int) (types.Producer, bool) {
 }
 func (c *fakeCatalog) enabled(id int) bool {
 	c.observe(id)
-	answer := !c.disabled[id]
-	if c.flipAfterRead[id] {
-		// a client toggles the producer right after the machine's first look at it
-		delete(c.flipAfterRead, id)
-		if answer {
-			c.disabled[id] = true
-		} else {
-			delete(c.disabled, id)
-		}
-	}
-	return answer
+	return !c.disabled[id]
 }
 func (c *fakeCatalog) recoveryFrom(id int) time.Time { return c.from[id] }
 
@@ -375,10 +423,16 @@ func (f *feed) open(n int, interest types.MessageInterest) {
 }
 
 // openAt opens session n with the reading of the clock the caller took before
-// binding the session's queue.
+// binding the session's queue, and the producers' enabled states read now.
 func (f *feed) openAt(n int, interest types.MessageInterest, at Stamp) {
+	f.openRegistered(n, interest, at, f.cat.registration())
+}
+
+// openRegistered opens session n with the readings of the clock and of the producers' enabled
+// states the caller took as the session registered, before it could take anything.
+func (f *feed) openRegistered(n int, interest types.MessageInterest, at Stamp, registered map[int]enableReading) {
 	f.opened = append(f.opened, n)
-	f.m.sessionOpened(sid(n), interest, at)
+	f.m.sessionOpened(sid(n), interest, at, registered)
 	// the first queue is bound, which the transport reports as it does a replacement
 	f.m.channelReopened(sid(n), f.gen(n))
 }

@@ -1170,7 +1170,7 @@ func TestDelay_LostQueueOfALateLaneKeepsTheLateStartThroughAReseed(t *testing.T)
 				f.resetDoneOf(sid(1), 1, true)
 			}
 			expect(t, l.hasLoss, true, "the loss is remembered")
-			f.m.rewind(pre, late.Add(5*time.Minute)) // a later seed, between the two
+			f.m.rewind(pre, late.Add(5*time.Minute), f.stamp()) // a later seed, between the two
 			expectTime(t, l.gap.from, late, "the gap starts where the loss began, at the late start")
 			if how == "channel lost" {
 				f.reopened(1)
@@ -1509,7 +1509,7 @@ func TestDelay_LateStartOfALaneOnTimeAgainSurvivesAReseed(t *testing.T) {
 	f.advance(10 * time.Millisecond)
 	expect(t, l.gap != nil && l.gap.fromLate, true, "the delay gap is open, with the seed gap")
 	expect(t, l.lateSet, false, "the start is used")
-	f.m.rewind(pre, late.Add(5*time.Minute)) // a later seed
+	f.m.rewind(pre, late.Add(5*time.Minute), f.stamp()) // a later seed
 	expectTime(t, l.gap.from, late, "the gap still starts where the lateness began")
 	f.m.byID[pre].retryAt = 0
 	f.advance(time.Second)

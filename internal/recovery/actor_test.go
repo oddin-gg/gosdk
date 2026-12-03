@@ -1658,7 +1658,7 @@ func TestActor_StartTheClientSetAndLeftUnhandledAtTheCloseTakesThePointBackToIt(
 		r.drainAll()
 		to = r.stamp().Wall().Add(-10 * time.Minute)
 		r.a.finishWait = finishWait
-		r.a.postEssential(factRewind{producer: liveID, to: to})
+		r.a.postEssential(factRewind{producer: liveID, to: to, at: r.stamp()})
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), to
 	}
@@ -2097,8 +2097,8 @@ func TestActor_StartSetBeforeTheFeedStartsIsTheSeedAndTheLastOfThemWins(t *testi
 	r := newActorRig(t)
 	first := r.clock.Now().Wall().Add(-20 * time.Minute)
 	last := r.clock.Now().Wall().Add(-10 * time.Minute)
-	r.a.postEssential(factRewind{producer: liveID, to: first})
-	r.a.postEssential(factRewind{producer: liveID, to: last})
+	r.a.postEssential(factRewind{producer: liveID, to: first, at: r.stamp()})
+	r.a.postEssential(factRewind{producer: liveID, to: last, at: r.stamp()})
 	r.a.postEssential(factRewind{producer: liveID, to: time.Time{}}) // the zero time does nothing
 	r.a.postEssential(factStart{})
 	r.a.postEssential(factOpened{session: sid(1), interest: types.AllMessageInterest, at: r.stamp()})
@@ -2117,7 +2117,7 @@ func TestActor_StartSetAfterTheFeedStartsIsHandledByTheMachine(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
 	to := r.clock.Now().Wall().Add(-10 * time.Minute)
-	r.a.postEssential(factRewind{producer: liveID, to: to})
+	r.a.postEssential(factRewind{producer: liveID, to: to, at: r.stamp()})
 	r.a.drain()
 	r.postAlive(liveID, true)
 	r.a.drain()
@@ -2132,7 +2132,7 @@ func TestActor_StartSetAfterTheFeedStartsIsHandledByTheMachine(t *testing.T) {
 func TestStartRelay_HoldsStartsUntilTheActorIsAttachedAndKeepsTheirOrder(t *testing.T) {
 	r := newActorRig(t)
 	h := r.record()
-	relay := &startRelay{}
+	relay := &startRelay{clock: r.clock}
 	first := r.clock.Now().Wall().Add(-20 * time.Minute)
 	second := r.clock.Now().Wall().Add(-10 * time.Minute)
 	relay.tell(liveID, first)
@@ -2142,6 +2142,8 @@ func TestStartRelay_HoldsStartsUntilTheActorIsAttachedAndKeepsTheirOrder(t *test
 		t.Fatal("the relay posted before the actor was attached")
 	}
 	relay.attach(r.a)
+	r.clock.advance(time.Second)
+	told := r.stamp()
 	relay.tell(liveID, second)
 	r.a.drain()
 	posted := h.all()
@@ -2151,6 +2153,9 @@ func TestStartRelay_HoldsStartsUntilTheActorIsAttachedAndKeepsTheirOrder(t *test
 	}
 	if len(got) != 3 || got[0].to != first || got[1].producer != preID || got[2].to != second || got[2].producer != liveID {
 		t.Fatalf("starts posted = %+v, want the two held in order and then the one told after", got)
+	}
+	if got[2].at != told {
+		t.Fatalf("the start told after was read at %v, want the clock as it was told, %v", got[2].at, told)
 	}
 }
 
@@ -2215,9 +2220,9 @@ func TestActor_EarliestOfTheStartsAndAlivesLeftUnhandledTakesThePointBack(t *tes
 	}
 	// several starts: the earliest, not the first or the last
 	point, base := run(func(r *actorRig, base time.Time) {
-		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-20 * time.Minute)})
-		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-30 * time.Minute)})
-		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-10 * time.Minute)})
+		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-20 * time.Minute), at: r.stamp()})
+		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-30 * time.Minute), at: r.stamp()})
+		r.a.postEssential(factRewind{producer: liveID, to: base.Add(-10 * time.Minute), at: r.stamp()})
 	})
 	if want := base.Add(-30 * time.Minute); !point.Equal(want) {
 		t.Fatalf("several starts left: the point = %v, want the earliest, %v", point, want)
@@ -2995,23 +3000,20 @@ func TestActor_MarkerOfAnotherClientsRequestEndsTheTimeOfTheReplayedMessageBefor
 	expect(t, l.lateSet && l.genuine, true, "0.1 s of replay excuses no 20.5 s wait")
 }
 
-// The catalog reads a producer's enable epoch as the producer manager has it, and an epoch it
-// cannot read as unknownEpoch, which no alive carries: read as 0, the first epoch, a subscribed
-// alive of a producer never disabled would match it and could bring the producer up.
-func TestActorCatalog_EnableEpochThatCannotBeReadIsUnknown(t *testing.T) {
+// The catalog reads a producer's state and enable epoch in one reading as the producer manager
+// has them, and a reading that fails as unknownEpoch: read as 0, the first epoch, it would be a
+// change for the machine to act on, or none, where it can tell nothing.
+func TestActorCatalog_EnableStateThatCannotBeReadIsUnknown(t *testing.T) {
 	r := newActorRig(t)
-	_, want, err := r.pm.ProducerEnableEpoch(t.Context(), liveID)
+	wantEnabled, want, err := r.pm.ProducerEnableEpoch(t.Context(), liveID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := r.a.catalog.enableEpoch(liveID); got != want {
-		t.Fatalf("the enable epoch of a producer the manager has = %d, want %d", got, want)
+	if enabled, got := r.a.catalog.enableState(liveID); enabled != wantEnabled || got != want {
+		t.Fatalf("the state of a producer the manager has = %v, %d, want %v, %d", enabled, got, wantEnabled, want)
 	}
 	const missing = 999
-	if _, _, err := r.pm.ProducerEnableEpoch(t.Context(), missing); err == nil {
-		t.Fatalf("the producer manager has producer %d", missing)
-	}
-	if got := r.a.catalog.enableEpoch(missing); got != unknownEpoch {
+	if _, got := r.a.catalog.enableState(missing); got != unknownEpoch {
 		t.Fatalf("the enable epoch of a producer the manager cannot read = %d, want unknownEpoch", got)
 	}
 }

@@ -86,7 +86,7 @@ func askedAtTheEdge(t *testing.T, inside, delay time.Duration) *netFeed {
 	pn := f.m.byID[pre].producerNow(f.clock.Now())
 	// the producer's now at the acceptance, less the window, plus the distance
 	rewind := pn.Add(60*time.Second + delay - 60*time.Minute + inside)
-	f.m.rewind(pre, rewind)
+	f.m.rewind(pre, rewind, f.stamp())
 	before := f.calls()
 	secs := f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	expect(t, secs, 60, "seconds to the request")
@@ -108,7 +108,7 @@ func TestNet_WindowEdgeIsReadAtTheLastAcceptanceNotAtTheRequest(t *testing.T) {
 	f.processed(1, pre, f.now().Add(-30*time.Minute), 0) // a checkpoint later than the rewind
 	pn := f.m.byID[pre].producerNow(f.clock.Now())
 	rewind := pn.Add(60*time.Second - 45*time.Minute) // 15 minutes inside the edge at the request
-	f.m.rewind(pre, rewind)
+	f.m.rewind(pre, rewind, f.stamp())
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
