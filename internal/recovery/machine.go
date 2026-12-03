@@ -1896,6 +1896,12 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		// before the window's start: from the margin after it. A start inside the window
 		// keeps it, however near the edge: moving it would skip what the API still holds
 		after, judged = m.capped(t, edge), m.capped(t, low)
+		if asked := m.oldestAsked(t); !asked.IsZero() && !asked.Before(low) {
+			// a gap that asks again for what a session dropped asks from no later than the
+			// recovery it repeats, while that start is inside the window: the edge, a moment
+			// on, lies past it
+			after = m.capped(t, earlierOf(edge, asked))
+		}
 	}
 	if edge.After(now.wall) && after.Before(edge) {
 		// a producer's clock ahead of the SDK's by about its window or more: the cap at the
@@ -1906,6 +1912,24 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		after, judged = edge, low
 	}
 	return after, judged
+}
+
+// oldestAsked is the earliest start of the recoveries that the producer's gaps, or its lanes'
+// gaps, ask for again (gap.asked); the zero time for none.
+func (m *machine) oldestAsked(t *track) time.Time {
+	var oldest time.Time
+	consider := func(g *gap) {
+		if g != nil && !g.asked.IsZero() && (oldest.IsZero() || g.asked.Before(oldest)) {
+			oldest = g.asked
+		}
+	}
+	consider(t.gap)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			consider(l.gap)
+		}
+	}
+	return oldest
 }
 
 // windowEdgeMargin is how far after the window's start (earliestNow less the window) a
@@ -2202,6 +2226,11 @@ func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 		l.lose(r.outage)
 	}
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
+	if !r.after.IsZero() && (l.gap.asked.IsZero() || r.after.Before(l.gap.asked)) {
+		// clamped to the window again a moment later, the gap's start would ask from past
+		// where the recovery it repeats asked: what lies between would never be asked for
+		l.gap.asked = r.after
+	}
 }
 
 // witnessed reports whether a session still open saw the recovery's
@@ -3964,6 +3993,11 @@ type gap struct {
 	// start, since a recovery sent into the renewed backlog could be cut from the
 	// queue with it. A gap joined with any other is not, and is asked for as it is.
 	onlyLate bool
+	// asked is where the recovery that a session dropped, and that this gap asks for again,
+	// asked from (retryWhatWasDropped), the earliest when several joined; the zero time for
+	// none. A recovery of the gap asks from no later while that start is inside the window
+	// (after).
+	asked time.Time
 }
 
 // active is a producer's recovery in flight.
