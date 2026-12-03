@@ -799,7 +799,6 @@ func (w *world) onRequest(c snapshotRequest) {
 	r := &requestRecord{id: c.requestID, producer: c.producerID, after: c.after, requestedAt: a.requestedAt, mono: w.mono()}
 	r.delayOnly = tr.gap == nil && tr.rewind == nil
 	anyLate := false
-	var lateLanes []*lane
 	var lateKeys []laneKey
 	for _, s := range w.f.m.sessions {
 		l := s.lane(c.producerID)
@@ -810,19 +809,24 @@ func (w *world) onRequest(c snapshotRequest) {
 			r.delayOnly = false
 		} else {
 			anyLate = true
-			lateLanes = append(lateLanes, l)
 			lateKeys = append(lateKeys, laneKey{s.id, c.producerID})
 		}
 	}
 	r.delayOnly = r.delayOnly && anyLate
 	if r.delayOnly {
-		for _, l := range lateLanes {
-			// late as the delay check would find it now
+		for _, s := range w.f.m.sessions {
+			l := s.lane(c.producerID)
+			if l == nil {
+				continue
+			}
+			// late as the delay check would find it now, or keeping a late start: the recovery
+			// goes to every session that receives the producer, a late one's backlog included,
+			// whether that lane has a gap of its own or not
 			mono, limit := w.mono(), w.f.m.settings.maxInactivity
 			quiet := l.taken && mono-l.lastAt > limit && w.f.m.aliveRecent(tr, mono)
-			if (l.hasAge && l.age > limit && w.f.m.offsetFresh(tr, mono)) || quiet {
-				w.fail("8 pacing", "recovery %d of a delay gap alone went out while its lane is late (age %s, quiet %v)",
-					c.requestID, l.age, quiet)
+			if (l.hasAge && l.age > limit && w.f.m.offsetFresh(tr, mono)) || quiet || l.lateSet || len(l.held) > 0 {
+				w.fail("8 pacing", "recovery %d of a delay gap alone went out while session %s is late (age %s, quiet %v, late start %v, held %d)",
+					c.requestID, s.id, l.age, quiet, l.lateSet, len(l.held))
 			}
 		}
 	}

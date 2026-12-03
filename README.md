@@ -617,7 +617,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   keeps where it was late from, the producer stays down for the processing delay, and
   it asks when the time is up, a refused one included: the next waits for the same time;
   a gap of any other cause is asked for as usual and takes it with it; a recovery that
-  goes out for another reason meanwhile covers it. A consumer that keeps falling behind therefore costs one recovery a minute
+  goes out for another reason meanwhile covers it. Such a recovery goes to every
+  subscription that receives the producer, so it also waits while any of them is still
+  late or silent: a subscription on time again waits for the others, and one recovery
+  then covers them all. A consumer that keeps falling behind therefore costs one recovery a minute
   and is never reported down as a failed recovery for it.
   A subscription is on time again only on the evidence of a message taken on its
   queue after it was last found late, within `WithMaxInactivity`, with the producer's

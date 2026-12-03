@@ -1237,10 +1237,13 @@ is achieved structurally instead:
   `track.delayNotBefore` when the recovery it sends covers a `fromLate` gap, and
   `checkDelay` opens a lane's gap (`lateAgain`) only from that time, and `maybeRequest` holds
   back (`delayHeld`) any request while every gap the producer has is such a delay-only gap
-  (`gap.onlyLate`) and the time is not up, a retry after a refusal included, or the lane of
-  one is quiet now (`machine.quiet`): a silence crosses the limit between two ticks, and a
-  request then (an alive, a completion) would go into the stalled queue before the next tick
-  takes the gap back; a gap of any other
+  (`gap.onlyLate`) and the time is not up, a retry after a refusal included, or any lane of
+  the producer is quiet now (`machine.quiet`) or keeps a late start, with a gap or without:
+  a silence crosses the limit between two ticks, and a request then (an alive, a completion)
+  would go into the stalled queue before the next tick takes the gap back; and the recovery
+  goes to every session that receives the producer, so one session on time again waits
+  while another is still late, behind whose backlog the snapshot_complete could be dropped
+  with it, and one recovery then covers both late starts; a gap of any other
   cause is not held and takes the delay gap with it. A retained late start takes an up
   producer down for the processing delay (`checkDelay`), the same predicate (`anyLateStart`)
   that keeps it down. Until then the lane
@@ -1264,7 +1267,7 @@ is achieved structurally instead:
   which its completion closes, else back in the lane's late start (`lateFound`, genuine),
   not deleted with the net's part and not a gap that a request before the next tick could
   send into the backlog of a lane late again; `delayHeld` holds a delay gap no recovery
-  claims while its lane keeps a late start beside it. `lateAgain` records the start it
+  claims while a lane of the producer keeps a late start. `lateAgain` records the start it
   uses as the lane's `lossFrom`, as a lost queue does, so a seed the client sets before
   the first recovery completed does not move it.
   The lateness of a delivery is the message's own timestamp against the producer's clock:

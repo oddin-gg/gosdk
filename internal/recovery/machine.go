@@ -1498,28 +1498,34 @@ func (m *machine) maybeRequest(t *track, mono time.Duration) {
 
 // delayHeld reports whether the only gaps the producer has are those that lateness alone
 // opened, and either the last recovery of such a gap was sent less than delayRecoveryEvery
-// ago (track.delayNotBefore) or the lane of one is late now: at most one recovery of what
-// lateness may have dropped goes out in that time, whatever became of the last, so a retry
-// after a refusal waits for it; and none goes into a lane that has taken nothing for longer
-// than the limit since the last look at the clock, or keeps a late start beside the gap,
-// which the next look takes the gap back into. A
-// gap of any other cause is asked for as soon as the ordinary rules allow, and takes the
-// delay gap with it.
+// ago (track.delayNotBefore) or a lane of the producer is late now: at most one recovery of
+// what lateness may have dropped goes out in that time, whatever became of the last, so a
+// retry after a refusal waits for it; and none goes out while a lane that receives it has
+// taken nothing for longer than the limit since the last look at the clock, or keeps a late
+// start. The recovery goes to every session that receives the producer, and would land
+// behind the backlog of a late one, whose snapshot_complete the queue's limit could drop
+// with it: a lane with a gap takes the gap back into its late start at the next look, and one
+// without waits for its own gap, which the same recovery then covers. A gap of any other
+// cause is asked for as soon as the ordinary rules allow, and takes the delay gap with it.
 func (m *machine) delayHeld(t *track, mono time.Duration) bool {
 	if t.gap != nil {
 		return false
 	}
 	delayOnly, late := false, false
 	for _, s := range m.sessions {
-		if l := s.lane(t.id); l != nil && l.gap != nil {
+		l := s.lane(t.id)
+		if l == nil {
+			continue
+		}
+		if l.gap != nil {
 			if !l.gap.onlyLate {
 				return false
 			}
 			delayOnly = true
-			// quiet now, or late again since the gap opened (a recovery that claimed it
-			// ended meanwhile): the next tick takes the gap back
-			late = late || m.quiet(t, l, mono) || l.lateSet || len(l.held) > 0
 		}
+		// quiet now, or keeping a late start: late again since its gap opened (a recovery
+		// that claimed it ended meanwhile), or still late while another lane caught up
+		late = late || m.quiet(t, l, mono) || l.lateSet || len(l.held) > 0
 	}
 	return delayOnly && (mono < t.delayNotBefore || late)
 }
