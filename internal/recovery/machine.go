@@ -463,7 +463,7 @@ func (m *machine) quietAtClose(s *session, mono time.Duration) {
 			continue
 		}
 		genuine := mono-l.lastAt-s.replayed.until(l.lastAt, mono) > m.settings.maxInactivity
-		m.lateFound(t, l, l.checkpointAt(l.lastAt), mono, genuine)
+		m.lateFound(t, s, l, l.checkpointAt(l.lastAt), mono, genuine)
 	}
 }
 
@@ -801,12 +801,23 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	// where that backlog may have lost messages; what the new queue holds says
 	// nothing of the lane yet
 	start := m.lossStart(s, l)
+	// what the queue may have held of the recoveries that start reaches back past goes with
+	// it: the recovery that asks for it again asks from no later than the earliest of them
+	// still inside the window, as for a recovery the session dropped
+	var asked starts
+	if t := m.byID[l.producer]; t != nil {
+		asked = m.heldAsked(t, s, l, start)
+	}
+	if l.lateSet {
+		asked = asked.withAll(l.lateAsked)
+	}
 	l.gap = m.openGap(l.gap, start, false, cause)
+	l.gap.asked = l.gap.asked.withAll(asked)
 	l.lose(start)
 	if l.evGen > gen {
 		return
 	}
-	l.lateSet, l.lateFrom, l.genuine = false, time.Time{}, false
+	l.lateSet, l.lateFrom, l.genuine, l.lateAsked = false, time.Time{}, false, nil
 	l.held = nil
 	// what the lane took, and how old, was of the queue that is gone: the new one has
 	// none yet, and a lane that has taken nothing counts as on time
@@ -845,6 +856,48 @@ func (m *machine) dropStart(s *session, l *lane) time.Time {
 		at = min(at, l.lastAt)
 	}
 	return earlierOf(l.checkpoint, l.checkpointAt(at))
+}
+
+// heldAsked are where the recoveries asked from whose messages the lane's queue may hold: the
+// recovery in flight and those that ended without reaching the session (ended.undelivered),
+// whose replay may cover the producer's gap as well as the lane's, and those whose completion
+// moved the lane's checkpoint while the lane keeps the jump (lane.jumps) and that started
+// after from, the start that reaches back past them. A lane keeps a jump until it has taken
+// something after it: a quiet lane starts at the checkpoint of its last take, so what its
+// queue held after that take, the replay ahead of the marker included, counts as what a
+// queue length limit or a loss may have dropped. A recovery that asks for them again asks
+// from no later than the earliest still inside the window (after): clamped to the edge as it
+// is then, it would skip the start of what that recovery sent. A start the lane did not need
+// costs a repeat of what lies between it and the edge, never a skip.
+func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) starts {
+	var asked starts
+	if a := t.active; a != nil {
+		asked = asked.with(a.after)
+	}
+	for _, e := range t.ended {
+		if e.undelivered[s.id] {
+			asked = asked.with(e.retry.after)
+		}
+	}
+	for _, j := range l.jumps {
+		for _, at := range j.asked {
+			if at.After(from) {
+				asked = asked.with(at)
+			}
+		}
+	}
+	return asked
+}
+
+// lateOverRecovery says the recovery a has ended, completed or not: a lane late meanwhile may
+// have lost what it sent to the queue's limit, with the rest of its backlog, so the late
+// start keeps where it asked from (lane.lateAsked).
+func (m *machine) lateOverRecovery(t *track, a *active) {
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.lateSet {
+			l.lateAsked = l.lateAsked.with(a.after)
+		}
+	}
 }
 
 // queueLost says the session's queue lost what it held: it misses everything
@@ -1195,7 +1248,7 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 	l.age = max(t.producerNow(taken).Sub(generatedAt), 0)
 	l.hasAge = true
 	if l.age > m.settings.maxInactivity {
-		m.seenLate(t, l, taken.mono)
+		m.seenLate(t, s, l, taken.mono)
 	}
 	if m.settings.staleLimit <= 0 {
 		return
@@ -1907,8 +1960,9 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		// keeps it, however near the edge: moving it would skip what the API still holds
 		after, judged = m.capped(t, edge), m.capped(t, low)
 		if asked, ok := m.earliestAsked(t, low); ok {
-			// a gap that asks again for what a session dropped asks from no later than the
-			// earliest of the recoveries it repeats whose start is still inside the window: the edge, a moment on, lies past it, and would skip the
+			// a gap that asks again for what a session dropped, or may have lost, asks from
+			// no later than the earliest of the recoveries it repeats whose start is still
+			// inside the window: the edge, a moment on, lies past it, and would skip the
 			// start of what that recovery sent; one that has left the window hides none
 			// of the later ones
 			after = m.capped(t, earlierOf(edge, asked))
@@ -2168,6 +2222,7 @@ func (m *machine) publishInfo(t *track, a *active, successful bool) {
 // stays until the recovery asked for after it.
 func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	t.active = nil
+	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
 	if a.dropped {
@@ -2193,7 +2248,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		}
 		if a.seen[s.id] {
 			// the snapshot is as of the request, and what came after was in the queue before it
-			l.jump(mono)
+			l.jump(mono, a.after)
 			l.checkpoint = laterOf(l.checkpoint, a.asOf)
 		}
 	}
@@ -2355,6 +2410,7 @@ const (
 // it is what the net's warning says.
 func (m *machine) ended(t *track, a *active, mono time.Duration, how string, lost bool) {
 	t.active = nil
+	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
 	t.remember(m.endedOf(t, a))
@@ -3258,7 +3314,8 @@ func (m *machine) dropPending(s *session) {
 			l.gap = g
 			continue
 		}
-		m.lateFound(t, l, g.lateFrom, l.lateAt, true)
+		l.lateAsked = l.lateAsked.withAll(g.asked)
+		m.lateFound(t, s, l, g.lateFrom, l.lateAt, true)
 	}
 }
 
@@ -3921,6 +3978,12 @@ type lane struct {
 	// asked, until the lane is on time again, on the evidence of a sample.
 	lateSet  bool
 	lateFrom time.Time
+	// lateAsked are where the recoveries asked from whose messages the lane's queue may have
+	// held while it was late, and a queue length limit may have dropped with the rest: the
+	// recoveries the late start reaches back past as it is set or moved back (heldAsked),
+	// those that end while it is kept (lateOverRecovery), and those of a gap it takes back.
+	// Every gap the late start goes into takes them (gap.asked); they are cleared with it.
+	lateAsked starts
 	// genuine says a delivery of the spell waited longer than the limit with the time the
 	// session spent on replayed messages taken out (see replayTime), or a quiet spell
 	// outlasted the limit so: the queue was behind on its own, and may have dropped what a
@@ -3959,23 +4022,29 @@ type heldLate struct {
 // at once, as if nothing it waited behind was replayed: one recovery more at most.
 const maxHeld = 4
 
-// jump is a checkpoint a completion moved, and when, on the monotonic clock.
+// jump is a checkpoint a completion moved, and when, on the monotonic clock, with where the
+// recovery that completed asked from (asked): a start that reaches back past the jump reaches
+// back past what that recovery sent, which the lane's queue may still have held then
+// (heldAsked).
 type jump struct {
-	at   time.Duration
-	from time.Time
+	at    time.Duration
+	from  time.Time
+	asked starts
 }
 
 // maxJumps bounds the jumps a lane keeps while its session settles nothing. Beyond it the
-// two oldest are joined, the earlier checkpoint with the later time: a delivery taken
-// between them starts further back, which repeats what it had finished, and never skips
-// what it had not.
+// two oldest are joined, the earlier checkpoint with the later time and the starts of both:
+// a delivery taken between them starts further back, which repeats what it had finished,
+// and never skips what it had not.
 const maxJumps = 8
 
-// jump says a completion at at moves the lane's checkpoint on from where it is now.
-func (l *lane) jump(at time.Duration) {
-	l.jumps = append(l.jumps, jump{at: at, from: l.checkpoint})
+// jump says a completion at at, of a recovery that asked from asked, moves the lane's
+// checkpoint on from where it is now.
+func (l *lane) jump(at time.Duration, asked time.Time) {
+	l.jumps = append(l.jumps, jump{at: at, from: l.checkpoint, asked: starts(nil).with(asked)})
 	if len(l.jumps) > maxJumps {
 		l.jumps[1].from = l.jumps[0].from
+		l.jumps[1].asked = l.jumps[1].asked.withAll(l.jumps[0].asked)
 		l.jumps = slices.Delete(l.jumps, 0, 1)
 	}
 }
@@ -4018,8 +4087,9 @@ type gap struct {
 	// start, since a recovery sent into the renewed backlog could be cut from the
 	// queue with it. A gap joined with any other is not, and is asked for as it is.
 	onlyLate bool
-	// asked are where the recoveries asked from whose messages the session dropped, and
-	// that this gap asks for again (retryWhatWasDropped), each on its own. A recovery of the
+	// asked are where the recoveries asked from whose messages the session dropped or lost,
+	// or its queue may have dropped while it was late, and that this gap asks for again
+	// (retryWhatWasDropped, heldAsked, lane.lateAsked), each on its own. A recovery of the
 	// gap asks from no later than the earliest of them still inside the window (after):
 	// clamped to the window's edge as it is then, it would skip the start of what that
 	// recovery sent.

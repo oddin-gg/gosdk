@@ -159,3 +159,183 @@ func TestDiscard_TwoLanesThatDroppedDifferentRecoveriesAskAgainFromTheEarliestSt
 	expect(t, again.requestID != newer.requestID, true, "asked for again")
 	expectTime(t, again.after, newer.after, "from the newer recovery's start, the earliest of both lanes still inside the window")
 }
+
+// clampedThenQuiet has the clamped recovery complete on the session's marker, and the session
+// then take nothing of the live producer for half a minute while the alive channel says it
+// sends: the lane is quiet, so late from the checkpoint of its last take, which was before the
+// completion, and so before the clamped recovery's start. A queue length limit may have dropped
+// what the queue held meanwhile, the replay ahead of the marker with it.
+func clampedThenQuiet(t *testing.T) (*feed, snapshotRequest) {
+	t.Helper()
+	f, clamped := clampedFeed(t, 1)
+	f.complete(clamped, 1)
+	expect(t, f.inFlight(live), 0, "the clamped recovery completed")
+	aliveChannelOnly(f, 30*time.Second, 1)
+	l := laneOf(f, 1, live)
+	expect(t, l.lateSet, true, "the session is late")
+	expect(t, l.lateFrom.Before(clamped.after), true, "late from before where the clamped recovery's messages began")
+	return f, clamped
+}
+
+// The session is on time again: the delay recovery asks from where the clamped recovery asked,
+// still inside the window, not from the edge as it is then, which would skip the first half
+// minute of what the clamped one sent.
+func TestDelay_ALaneLateOverAClampedRecoveryAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedThenQuiet(t)
+	f.clock.advance(time.Millisecond)
+	f.live(1, live, 0)
+	expect(t, len(laneOf(f, 1, live).jumps), 0, "the completion's jump is forgotten")
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the delay recovery")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// The session's queue is lost while it is still late: the loss's gap takes the late start, and
+// the recovery of the loss asks from where the clamped recovery asked, not from the edge.
+func TestMachine_AQueueLostWhileLateOverAClampedRecoveryAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedThenQuiet(t)
+	f.lost(1)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// The session takes a message of the clamped recovery's replay and its marker, and its queue
+// is lost ten seconds after the completion, the lane having taken nothing of the producer
+// since: not quiet for long enough to be late yet, its loss's gap starts at the checkpoint of
+// its last take, before the completion (dropStart), where a queue length limit may have
+// dropped what followed, the rest of the replay ahead of the marker with it. The recovery of
+// the loss asks from where the clamped one asked, not from the edge ten seconds on.
+func TestMachine_AQueueLostAfterAClampedRecoveryCompletedAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	f.processed(1, live, clamped.after, clamped.requestID)
+	f.clock.advance(100 * time.Millisecond)
+	f.snapshotComplete(1, live, clamped.requestID)
+	expect(t, f.inFlight(live), 0, "the clamped recovery completed")
+	aliveChannelOnly(f, 10*time.Second, 1)
+	l := laneOf(f, 1, live)
+	expect(t, l.lateSet, false, "the session is not late")
+	f.lost(1)
+	expect(t, l.gap.from.Before(clamped.after), true, "the loss's gap reaches back past the clamped recovery's start")
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// The session's queue is lost while the clamped recovery is in flight, accepted, and the queue
+// may hold part of what it sent: the recovery given up for the loss asks again, once the queue
+// is back ten seconds later, from where the clamped one asked, not from the edge as it is then.
+func TestMachine_AQueueLostWhileAClampedRecoveryIsInFlightAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	f.runWithAlives(10 * time.Second)
+	f.lost(1)
+	aliveChannelOnly(f, 10*time.Second)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// lateThroughAClampedRecovery has the session late, from a checkpoint the live producer's
+// silence of seventy minutes then leaves outside the window, when the producer is back. The
+// clamped recovery of its gap completes on the session's marker, after a message of its replay
+// the session took: its backlog held that replay, which the queue's limit may have dropped in
+// part. Ten seconds on, the lane has taken nothing since, and is not quiet yet.
+func lateThroughAClampedRecovery(t *testing.T) (*feed, snapshotRequest, *lane) {
+	t.Helper()
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.runWithAlives(10 * time.Second)
+	f.live(1, live, time.Minute)
+	f.advance(10 * time.Millisecond)
+	l := laneOf(f, 1, live)
+	expect(t, l.lateSet, true, "the session is late")
+	f.advance(70 * time.Minute)
+	f.alive(live)
+	clamped := f.lastSnapshot(live)
+	expect(t, clamped.after.After(l.lateFrom), true, "the recovery is clamped past the late start")
+	f.accept(clamped)
+	f.processed(1, live, clamped.after, clamped.requestID)
+	f.clock.advance(100 * time.Millisecond)
+	f.snapshotComplete(1, live, clamped.requestID)
+	expect(t, f.inFlight(live), 0, "the clamped recovery completed")
+	f.advance(10 * time.Second)
+	return f, clamped, l
+}
+
+// The session's next take, on time, ends the lateness and forgets the completion's jump: the
+// late start keeps where the clamped recovery asked, and the delay recovery asks from there,
+// not from the edge as it is then.
+func TestDelay_ALaneLateWhileAClampedRecoveryCompletesAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped, l := lateThroughAClampedRecovery(t)
+	f.live(1, live, 0)
+	expect(t, len(l.jumps), 0, "the completion's jump is forgotten")
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the delay recovery")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// The session's next take is late still: it ends no lateness, and forgets the completion's
+// jump all the same. The session's queue is then lost: the loss's gap takes the late start
+// with where the clamped recovery asked, and the recovery of the loss asks from there, not
+// from the edge.
+func TestMachine_AQueueLostWhileStillLateAfterAClampedRecoveryCompletedAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped, l := lateThroughAClampedRecovery(t)
+	f.live(1, live, time.Minute)
+	expect(t, len(l.jumps), 0, "the completion's jump is forgotten")
+	expect(t, l.lateSet, true, "the session is late still")
+	f.lost(1)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// The clamped recovery, accepted, times out with nothing of it heard, and the session's queue,
+// which may still hold what it sent, is lost before the re-issue: the recovery of the loss
+// asks from where the timed-out one asked, still inside the window, not from the edge as it
+// is then.
+func TestMachine_AQueueLostAfterAClampedRecoveryTimedOutAsksAgainFromWhereItAsked(t *testing.T) {
+	settings := defaultSettings()
+	settings.snapshotCompleteTimeout = 30 * time.Second
+	f := newFeedWith(t, settings, 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.runWithAlives(10 * time.Second)
+	f.advance(70 * time.Minute)
+	f.alive(live)
+	// the session takes the alive too: it is not quiet, and on time
+	f.sessionAlive(1, live)
+	clamped := f.lastSnapshot(live)
+	expect(t, clamped.after.After(f.m.byID[live].gap.from), true, "the recovery is clamped to the window")
+	f.accept(clamped)
+	for i := 0; i < 60 && f.inFlight(live) > 0; i++ {
+		f.runWithAlives(time.Second)
+	}
+	expect(t, f.inFlight(live), 0, "the clamped recovery timed out")
+	expect(t, len(f.snapshots(live)), 2, "not asked for again yet")
+	l := laneOf(f, 1, live)
+	expect(t, l.lateSet || l.gap != nil, false, "the session has no start of its own before the loss")
+	f.lost(1)
+	f.runWithAlives(10 * time.Second)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	low := f.m.byID[live].earliestNow(f.stamp()).Add(-time.Hour)
+	expect(t, clamped.after.Before(low), false, "the timed-out recovery's start is inside the window")
+	expectTime(t, again.after, clamped.after, "from where the timed-out recovery asked")
+}
