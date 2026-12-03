@@ -3347,6 +3347,18 @@ func (m *machine) enabledAgain(t *track) {
 		l.disabledSet, l.disabledFrom = false, time.Time{}
 		l.gap = m.openGap(l.gap, from, false, causeEnabledAgain)
 		l.lose(from)
+		if l.lateSet && l.genuine {
+			// a genuine late start kept through the disable joins the gap, which starts no later
+			// than it already (disabledStart): its recovery covers what the lateness may have
+			// dropped too, and counts as the producer's recovery of it (request). A lane late
+			// again after the enable takes a new late start, as any
+			lateFrom := l.lateFrom
+			if l.gap.fromLate {
+				lateFrom = earlierOf(lateFrom, l.gap.lateFrom)
+			}
+			l.gap.fromLate, l.gap.lateFrom = true, lateFrom
+			l.lateSet, l.lateFrom, l.genuine = false, time.Time{}, false
+		}
 		lanes++
 	}
 	if lanes == 0 {

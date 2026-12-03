@@ -509,7 +509,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   a producer often costs one recovery per enable, under the usual limits. Its silence
   counts from the enable: the alives it sent while disabled were dropped. So does a
   subscription's: one that has taken nothing since the enable is not late for the
-  deliveries it dropped, though a late start it had before the disable stays. A start the
+  deliveries it dropped. Where a subscription was late from before the disable joins
+  the gap of the disabled period, which starts no later than it: the one recovery covers
+  both, and counts as the producer's recovery of what a late subscription's queue may
+  have dropped, so a subscription late again after the enable has that recovery asked for
+  no sooner than the usual interval after it. A start the
   client sets before the producer's first recovery completed, also one set before the SDK
   has seen a disable and an enable, never moves a subscription's gap past its disabled
   start, and one ahead of the producer's clock is capped at the producer's time when the
