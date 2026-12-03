@@ -3,6 +3,8 @@ package recovery
 import (
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // The check at the last acceptance of a reset of the net: a recovery the net asked for
@@ -446,4 +448,41 @@ func TestNet_RewindAfterTheRecoverysStartButBeforeTheCheckpointIsCheckedAtTheWin
 	f.accept(f.lastSnapshot(live))
 	expect(t, len(f.out.resets), 0, "resets")
 	expect(t, f.logCount("(a client's rewind) that a recovery after the reset"), 1, "warnings naming the rewind")
+}
+
+// The net judges a recovery's start without the edge margin (netAfter), wherever it asks
+// why a recovery starts before a session's checkpoint: a checkpoint between that start and
+// the margin after it lies after the start the net judges, so the recovery starts before it,
+// for an earlier gap of the producer; and the session's late start between them, kept or
+// taken into its gap, does not account for that start, which lies before it. A late start at
+// the start the net judges does.
+func TestNet_EarlierThanCheckpointsJudgesTheStartWithoutTheEdgeMargin(t *testing.T) {
+	f := upWith(t, all)
+	tr, l := f.m.byID[pre], f.m.session(sid(1)).lane(pre)
+	judged := f.now().Add(-time.Hour)
+	inside := judged.Add(windowEdgeMargin / 2)
+	a := &active{after: judged.Add(windowEdgeMargin), netAfter: judged, awaited: map[uuid.UUID]bool{sid(1): true}}
+	why := func() string {
+		t.Helper()
+		got, ok := f.m.earlierThanCheckpoints(tr, a)[sid(1)]
+		if !ok {
+			t.Fatalf("the recovery is not taken as starting before the session's checkpoint")
+		}
+		return got
+	}
+
+	l.checkpoint = inside
+	expect(t, why(), "an earlier gap of the producer", "a checkpoint inside the margin")
+
+	l.checkpoint = judged.Add(2 * windowEdgeMargin)
+	l.lateSet, l.lateFrom = true, inside
+	expect(t, why(), "an earlier gap of the producer", "a late start inside the margin")
+	l.lateFrom = judged
+	expect(t, why(), whyFirstFoundLate, "a late start at the start the net judges")
+
+	l.lateSet, l.lateFrom = false, time.Time{}
+	l.gap = &gap{from: inside, fromLate: true, lateFrom: inside}
+	expect(t, why(), "an earlier gap of the producer", "a gap of a late start inside the margin")
+	l.gap.from, l.gap.lateFrom = judged, judged
+	expect(t, why(), whyFirstFoundLate, "a gap of a late start at the start the net judges")
 }
