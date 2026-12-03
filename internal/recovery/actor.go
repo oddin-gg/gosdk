@@ -89,6 +89,8 @@ type recoveryActor struct {
 	// it. Guarded by essentialMu.
 	openAlives map[int]*factAlives
 	otherSeq   uint64
+	// far judges whether each alive of the alive channel shows the producer's clock.
+	far farClocks
 
 	// issued are the request ids the actor has asked for: a snapshot_complete of
 	// any other is of a request this feed never made (another instance's, which
@@ -166,7 +168,7 @@ type actorCounters struct {
 	unhandledAtClose  atomic.Uint64
 	factsHandledTotal atomic.Uint64
 	// alivesRefused counts the alives of the alive channel that show no producer's
-	// clock (clockSample).
+	// clock (farClocks.clock).
 	alivesRefused atomic.Uint64
 }
 
@@ -396,9 +398,10 @@ func (a *recoveryActor) start() { a.postEssential(factStart{}) }
 // their order; the alives of different producers, which touch no common state, may
 // be handled in another order than they were posted.
 //
-// An alive that shows no producer's clock (clockSample) is refused here, counted and
-// logged: the machine would ignore it, and joined in a slot as its latest it would
-// take the place of an alive the machine needs.
+// An alive that shows no producer's clock (farClocks.clock) is refused here, counted and
+// logged: as the producer's clock it would put the producer's now that far back, and
+// joined in a slot as its latest it would take the place of an alive the machine needs.
+// The machine takes the alives handed over for clocks.
 func (a *recoveryActor) onAlive(producerID int, generatedAt time.Time, received Stamp, subscribed bool, epoch uint64) {
 	a.joinAlive(producerID, aliveSeen{generatedAt: generatedAt, received: received, subscribed: subscribed, epoch: epoch})
 }
@@ -416,7 +419,7 @@ func (a *recoveryActor) onAliveClock(producerID int, generatedAt time.Time, rece
 // posted for it.
 func (a *recoveryActor) joinAlive(producerID int, alive aliveSeen) {
 	generatedAt, received := alive.generatedAt, alive.received
-	if !clockSample(generatedAt, received) {
+	if !a.far.clock(producerID, generatedAt, received) {
 		n := a.counters.alivesRefused.Add(1)
 		// the first, then one in a thousand: a producer whose clock is off sends one every few seconds
 		if n == 1 || n%1000 == 0 {

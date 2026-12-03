@@ -1082,10 +1082,19 @@ the lead of a producer whose clock is steadily ahead, and one whose clock every 
 the last minute shows ahead by more than its stateful recovery window is asked for from
 the window's start as the earliest of them places it (`track.earliestNow`), which then
 lies after the SDK's clock; one alive stamped ahead places no such start by itself. An alive with no positive timestamp, or stamped more than a
-day behind the SDK's clock (`farBehind`), is no clock (`clockSample`): the actor refuses
-it where it comes in, counts it and logs a warning (the first, then one in a thousand),
-so it enters no offset, joins no slot and moves nothing; a producer whose every alive is
-refused so is silent to the SDK. Ages, lateness, the safety net and
+day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
+alive taken showed it, moved by any step of the SDK's clock since, is no clock
+(`farClocks.clock`): the actor refuses it where it comes in, counts it and logs a warning
+(the first, then one in a thousand), so it enters no offset, joins no slot and moves
+nothing. Three such alives in a row (`farRun`), each stamped later than the one before by the
+time between their receipts within five seconds (`farRunJitter`), are the producer's clock
+from the third on, so an SDK whose clock is more than a day ahead of a producer's, from the
+start or after a step, does not keep it down for good; a far stamp on its own, one that stays
+put or one that jumps is still refused. The alive channel follows the clocks of 64 producers
+at most (`farClocksKept`); a further one is judged by `clockSample` alone, and one whose every
+alive is refused is silent to the SDK. The machine takes the alives the actor hands over for
+clocks; `machine.alive`, the entry the tests drive without the actor, judges them by a gate of
+its own. Ages, lateness, the safety net and
 the order of messages against a request read `producerNow`, the last alive's offset, as
 before. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is

@@ -206,6 +206,10 @@ type machine struct {
 	// the producer awaited its channel, in the order they were asked for. Each
 	// has its request id already, which no other request takes.
 	deferred []deferredEvent
+
+	// far judges the clock of the alives handed to alive, the entry that no gate of the
+	// alive channel has judged, as the actor's judges those it hands to aliveOfEpoch.
+	far farClocks
 }
 
 // machineCounters count what happened, for tests and logs.
@@ -880,10 +884,11 @@ func (m *machine) notSeen(s *session, mono time.Duration) {
 // measures the producer's clock offset and alive interval; subscribed, it is the
 // point everything before was sent; unsubscribed, the producer has stopped
 // sending since the last one that was. One that shows no producer's clock
-// (clockSample), with no positive timestamp or stamped more than farBehind
-// behind the SDK's clock, is ignored: as the producer's clock it would put the
-// producer's now that far back, and every recovery and resume point capped at it
-// with it.
+// (farClocks.clock), with no positive timestamp, or stamped more than farBehind
+// behind the SDK's clock and the producer's but for a run of them that moves on
+// with the time, is ignored: as the producer's clock it would put the producer's
+// now that far back, and every recovery and resume point capped at it with it.
+// The actor judges the alives it hands to aliveOfEpoch so, as they come in.
 //
 // markAt is what the safe point is taken from: generatedAt, or the producer's now
 // at receipt when the alive is stamped ahead of it, and no later than pointNow at
@@ -893,6 +898,9 @@ func (m *machine) notSeen(s *session, mono time.Duration) {
 // published, the monotonic one measures the alive interval and orders it against
 // the recovery's acceptance.
 func (m *machine) alive(producerID int, generatedAt, markAt time.Time, received Stamp, subscribed bool) {
+	if !m.far.clock(producerID, generatedAt, received) {
+		return
+	}
 	m.aliveOfEpoch(producerID, generatedAt, markAt, received, subscribed, m.catalog.enableEpoch(producerID))
 }
 
@@ -909,7 +917,7 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		m.keepOffset(t, generatedAt, received)
 		return
 	}
-	if !clockSample(generatedAt, received) {
+	if !validStamp(generatedAt) {
 		return
 	}
 	m.downForWhatIsMissing(t)
@@ -1007,7 +1015,7 @@ func (m *machine) clockSeen(producerID int, generatedAt time.Time, received Stam
 		m.keepOffset(t, generatedAt, received)
 		return
 	}
-	if !clockSample(generatedAt, received) {
+	if !validStamp(generatedAt) {
 		return
 	}
 	offset := measureOffset(generatedAt, received)
@@ -1042,9 +1050,9 @@ func (m *machine) offsetSeen(producerID int, generatedAt time.Time, received Sta
 // producer: its clock runs all the same, and an alive stamped ahead after an enable must not
 // stand alone there. It is no alive of the producer for anything else: its status, its
 // subscription, its inactivity and the client's starts go by the alives that count, those
-// received while it was enabled. One that shows no producer's clock (clockSample) is ignored.
+// received while it was enabled. One with no positive timestamp is ignored.
 func (m *machine) keepOffset(t *track, generatedAt time.Time, received Stamp) {
-	if !clockSample(generatedAt, received) {
+	if !validStamp(generatedAt) {
 		return
 	}
 	t.recentOffsets = recentOffsets(t.recentOffsets, measureOffset(generatedAt, received), received.mono)
@@ -3360,10 +3368,11 @@ func validStamp(at time.Time) bool { return at.UnixMilli() > 0 }
 const farBehind = 24 * time.Hour
 
 // clockSample reports whether an alive generated at generatedAt and received at
-// received shows the producer's clock: its stamp is a time (validStamp), and no more
-// than farBehind behind the SDK's clock at its receipt. One that does not is no
-// clock sample: it enters no offset, so the points ignore it, and it moves nothing
-// else.
+// received shows the producer's clock by the SDK's clock alone: its stamp is a time
+// (validStamp), and no more than farBehind behind the SDK's clock at its receipt. One
+// that is more than that behind is judged against the producer's clock as its alives
+// showed it, and a run of them that moves on with the time (farClocks.clock); one that
+// is no clock enters no offset, so the points ignore it, and it moves nothing else.
 func clockSample(generatedAt time.Time, received Stamp) bool {
 	return validStamp(generatedAt) && received.wall.Sub(generatedAt) <= farBehind
 }
@@ -3567,11 +3576,11 @@ func (t *track) producerNow(at Stamp) time.Time {
 // (clockOffset.notAhead). So an alive stamped ahead moves no point forward by
 // itself, the alives before it hold it, and a producer's clock that runs ahead of
 // the SDK's places no point there: the SDK's clock is the one it trusts for that.
-// An alive stamped more than farBehind behind the SDK's clock is no clock sample
-// (clockSample) and never among them: a bad value, it would rest the points there
-// for the whole of offsetWindow. Ages and lateness are judged by producerNow, the producer's clock as
-// its last alive shows it, not by this: they compare two readings of that one
-// clock. Before the first alive it is the SDK's wall clock.
+// An alive stamped more than farBehind behind the SDK's clock and the producer's is no
+// clock (farClocks.clock), but for a run of them that moves on with the time, and never
+// among them: a bad value, it would rest the points there for the whole of offsetWindow.
+// Ages and lateness are judged by producerNow, the producer's clock as its last alive
+// shows it, not by this: they compare two readings of that one clock. Before the first alive it is the SDK's wall clock.
 func (t *track) pointNow(at Stamp) time.Time {
 	if !t.hasAlive {
 		return at.wall
