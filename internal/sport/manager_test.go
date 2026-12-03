@@ -107,7 +107,7 @@ func newSportManager(t *testing.T, srv *httptest.Server) *Manager {
 		Timeout: 2 * time.Second,
 	})
 	cm := cache.NewManager(t.Context(), apiClient, cfg, log.New(nil), nil)
-	ef := factory.NewEntityFactory(cm)
+	ef := factory.NewEntityFactory(cm, true)
 	return NewManager(ef, apiClient, cm, cfg)
 }
 

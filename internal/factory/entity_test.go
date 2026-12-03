@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,7 +157,7 @@ func newEntityFactory(t *testing.T, srv *httptest.Server) *EntityFactory {
 		Timeout: 2 * time.Second,
 	})
 	cm := cache.NewManager(t.Context(), apiClient, cfg, log.New(nil), nil)
-	return NewEntityFactory(cm)
+	return NewEntityFactory(cm, true)
 }
 
 // --- BuildSport / BuildSports ---
@@ -372,5 +373,126 @@ func TestNewEntityFactory(t *testing.T) {
 	defer srv.Close()
 	if f := newEntityFactory(t, srv); f == nil {
 		t.Fatal("NewEntityFactory returned nil")
+	}
+}
+
+// --- match roster profiles ---
+
+// playerCountingServer wraps entityFixtureServer, counts player-profile
+// requests and answers them with playerStatus unless it is 200.
+func playerCountingServer(t *testing.T, playerStatus int) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	inner := entityFixtureServer(t)
+	t.Cleanup(inner.Close)
+	var hits atomic.Int64
+	outer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/players/") {
+			hits.Add(1)
+			if playerStatus != http.StatusOK {
+				w.WriteHeader(playerStatus)
+				return
+			}
+		}
+		inner.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(outer.Close)
+	return outer, &hits
+}
+
+func assertRosterIDsOnly(t *testing.T, side string, c types.Competitor) {
+	t.Helper()
+	if len(c.PlayerIDs) != 1 || c.PlayerIDs[0].ToString() != "od:player:300" {
+		t.Errorf("%s PlayerIDs = %v, want [od:player:300]", side, c.PlayerIDs)
+	}
+	if len(c.Players) != 0 {
+		t.Errorf("%s Players = %v, want none", side, c.Players)
+	}
+}
+
+func TestEntityFactory_BuildMatch_RosterProfilesOff(t *testing.T) {
+	srv, hits := playerCountingServer(t, http.StatusOK)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false)
+
+	urn, _ := types.ParseURN("od:match:99")
+	m, err := f.BuildMatch(t.Context(), *urn, []types.Locale{types.EnLocale}, nil)
+	if err != nil {
+		t.Fatalf("BuildMatch: %v", err)
+	}
+	if len(m.Competitors) != 2 || m.HomeCompetitor == nil || m.AwayCompetitor == nil {
+		t.Fatalf("Match competitors = %d home=%v away=%v, want 2 with both sides", len(m.Competitors), m.HomeCompetitor, m.AwayCompetitor)
+	}
+	for _, c := range m.Competitors {
+		assertRosterIDsOnly(t, c.ID.ToString(), c)
+	}
+	assertRosterIDsOnly(t, "home", m.HomeCompetitor.Competitor)
+	assertRosterIDsOnly(t, "away", m.AwayCompetitor.Competitor)
+	if got := hits.Load(); got != 0 {
+		t.Errorf("player profile requests = %d, want 0", got)
+	}
+}
+
+func TestEntityFactory_BuildMatch_RosterProfilesOn(t *testing.T) {
+	srv, hits := playerCountingServer(t, http.StatusOK)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, true)
+
+	urn, _ := types.ParseURN("od:match:99")
+	m, err := f.BuildMatch(t.Context(), *urn, []types.Locale{types.EnLocale}, nil)
+	if err != nil {
+		t.Fatalf("BuildMatch: %v", err)
+	}
+	if m.HomeCompetitor == nil {
+		t.Fatal("HomeCompetitor = nil")
+	}
+	if got := m.HomeCompetitor.PlayersFor(types.EnLocale); len(got) != 1 || got[0].ID != "od:player:300" {
+		t.Errorf("home Players(en) = %v, want the resolved roster", got)
+	}
+	if len(m.HomeCompetitor.PlayerIDs) != 1 {
+		t.Errorf("home PlayerIDs = %v, want 1 id", m.HomeCompetitor.PlayerIDs)
+	}
+	if hits.Load() == 0 {
+		t.Error("player profile requests = 0, want the roster resolved")
+	}
+}
+
+func TestEntityFactory_BuildMatch_RosterProfilesOffIgnoresPlayerFailures(t *testing.T) {
+	srv, _ := playerCountingServer(t, http.StatusInternalServerError)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false)
+
+	urn, _ := types.ParseURN("od:match:99")
+	m, err := f.BuildMatch(t.Context(), *urn, []types.Locale{types.EnLocale}, nil)
+	if err != nil {
+		t.Fatalf("BuildMatch: %v", err)
+	}
+	if len(m.Competitors) != 2 {
+		t.Errorf("Match competitors = %d, want 2", len(m.Competitors))
+	}
+}
+
+func TestEntityFactory_BuildCompetitorWithoutPlayerProfiles(t *testing.T) {
+	srv, hits := playerCountingServer(t, http.StatusOK)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, true)
+
+	urn, _ := types.ParseURN("od:competitor:50")
+	c, err := f.BuildCompetitorWithoutPlayerProfiles(t.Context(), *urn, []types.Locale{types.EnLocale})
+	if err != nil {
+		t.Fatalf("BuildCompetitorWithoutPlayerProfiles: %v", err)
+	}
+	assertRosterIDsOnly(t, "competitor", *c)
+	if got := hits.Load(); got != 0 {
+		t.Errorf("player profile requests = %d, want 0", got)
+	}
+}
+
+func TestEntityFactory_BuildCompetitorWithPlayerProfiles(t *testing.T) {
+	srv, _ := playerCountingServer(t, http.StatusOK)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false)
+
+	urn, _ := types.ParseURN("od:competitor:50")
+	c, err := f.BuildCompetitorWithPlayerProfiles(t.Context(), *urn, []types.Locale{types.EnLocale})
+	if err != nil {
+		t.Fatalf("BuildCompetitorWithPlayerProfiles: %v", err)
+	}
+	if got := c.PlayersFor(types.EnLocale); len(got) != 1 || got[0].ID != "od:player:300" {
+		t.Errorf("Players(en) = %v, want the resolved roster", got)
 	}
 }

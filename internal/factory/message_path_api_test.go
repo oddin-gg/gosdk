@@ -264,7 +264,7 @@ func newTimedMessagePathRig(t *testing.T, tm rigTiming) *messagePathRig {
 		Timeout: 10 * time.Second,
 	})
 	cm := cache.NewManager(t.Context(), apiClient, cfg, log.New(nil), nil)
-	ef := NewEntityFactory(cm)
+	ef := NewEntityFactory(cm, true)
 	pm := producer.NewManager(cfg, apiClient, log.New(nil))
 	if err := pm.Open(t.Context()); err != nil {
 		t.Fatalf("producer manager Open: %v", err)

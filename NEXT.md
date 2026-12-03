@@ -183,6 +183,7 @@ func (*Client) MatchesFor(ctx context.Context, t time.Time, locales ...types.Loc
 func (*Client) LiveMatches(ctx context.Context, locales ...types.Locale) ([]types.Match, error)
 func (*Client) ListMatches(ctx context.Context, start, limit int, locales ...types.Locale) ([]types.Match, error)
 func (*Client) Competitor(ctx context.Context, id types.URN, locales ...types.Locale) (types.Competitor, error)
+func (*Client) CompetitorWithoutPlayerProfiles(ctx context.Context, id types.URN, locales ...types.Locale) (types.Competitor, error)
 func (*Client) Player(ctx context.Context, id types.URN, locales ...types.Locale) (types.Player, error)
 func (*Client) FixtureChanges(ctx context.Context, after time.Time, locales ...types.Locale) ([]types.FixtureChange, error)
 

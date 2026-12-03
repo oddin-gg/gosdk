@@ -8,6 +8,10 @@ package types
 // construction. Names and Abbreviations cover every locale that was
 // loaded; Players is keyed by locale.
 //
+// PlayerIDs is the roster, set whether or not Players is resolved. Players is empty on
+// match snapshots built with gosdk.WithMatchRosterProfiles(false) and on
+// Client.CompetitorWithoutPlayerProfiles.
+//
 // v2.28 reshape: IconPath migrated from *string to Optional[string].
 //
 // v2.x reshape: locale-keyed Name / Abbreviation accessors migrated
@@ -21,6 +25,7 @@ type Competitor struct {
 	Abbreviations map[Locale]string
 	IconPath      Optional[string]
 	Underage      UnderageStatus
+	PlayerIDs     []URN
 	Players       map[Locale][]Player
 }
 

@@ -94,7 +94,7 @@ func TestCompetitorSnapshot_RosterFanOut(t *testing.T) {
 
 	entry := rosterEntry(players, locales...)
 	start := time.Now()
-	c, err := entry.snapshot(t.Context(), nil, factory, locales)
+	resolved, err := resolvePlayers(t.Context(), factory, entry.snapshot(nil).PlayerIDs, locales)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
@@ -114,7 +114,7 @@ func TestCompetitorSnapshot_RosterFanOut(t *testing.T) {
 
 	// Every bucket slot in order, with the bucket's locale.
 	for _, l := range locales {
-		bucket := c.Players[l]
+		bucket := resolved[l]
 		if len(bucket) != players {
 			t.Fatalf("Players[%s] = %d entries, want %d", l, len(bucket), players)
 		}
@@ -162,7 +162,7 @@ func TestCompetitorSnapshot_FirstFailureCancelsSiblings(t *testing.T) {
 
 	entry := rosterEntry(players, locales...)
 	start := time.Now()
-	_, err := entry.snapshot(t.Context(), nil, factory, locales)
+	_, err := resolvePlayers(t.Context(), factory, entry.snapshot(nil).PlayerIDs, locales)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("snapshot = nil error, want the player failure")
