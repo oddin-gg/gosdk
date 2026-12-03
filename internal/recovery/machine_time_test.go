@@ -1079,10 +1079,9 @@ func TestMachineClock_RecoveryAskedForAfterAStepStartsAWindowBackFromTheProducer
 	for _, step := range []time.Duration{30 * time.Second, -30 * time.Second} {
 		f := newFeed(t)
 		window := 3 * 24 * time.Hour
-		// the client's start is inside the producer's stateful window, past windowEdgeMargin, by
-		// two seconds, and inside the margin by the time the second request goes out five
-		// seconds on
-		from := f.now().Add(-window + windowEdgeMargin + 2*time.Second)
+		// the client's start is inside the producer's stateful window by two seconds, and
+		// before it by the time the second request goes out five seconds on
+		from := f.now().Add(-window + 2*time.Second)
 		f.cat.from[pre] = from
 		f.open(1, all)
 		f.startFeed()
@@ -1789,34 +1788,63 @@ func TestMachineTime_DelayedAliveMovesNoRecoveryStartBeforeTheWindow(t *testing.
 	}
 }
 
-// A producer on time with a recovery window of an hour, a client's start 60 minutes 15
-// seconds back, the queue not bound, an alive delayed in transit by 30 seconds and then one on
-// time: the earliest reading places the window's start 60 minutes 30 seconds back, before the
-// client's start, which lies before the window's true start all the same. The start lies
-// before the window's start that reading places plus windowEdgeMargin, and is asked for from
-// there, inside the window, not from where it began, which the API refuses.
-func TestMachineTime_StartInsideTheEdgeMarginOfADelayedAlivesWindowIsAskedFromTheMargin(t *testing.T) {
+// A producer on time with a recovery window of an hour, a client's start 60 minutes 5 seconds
+// back, the queue not bound, an alive delayed in transit by 30 seconds and then one on time:
+// the earliest reading places the window's start 60 minutes 30 seconds back, before the
+// client's start, which lies before the window's true start all the same. The clamp decides
+// on the window's start that reading places, without the margin, so the start is kept and
+// asked for from where it began; the API refuses it. The re-issues keep it while it lies
+// inside that reading's window, and are refused too; one asked once it lies before it, at the
+// latest when the delayed alive is more than a minute old, goes from the margin after the
+// window's start, inside the true window, and is accepted. A refusal and a retry are the
+// cost; a start inside the window moved to the margin would skip what the API still holds.
+func TestMachineTime_StartInsideTheEdgeMarginOfADelayedAlivesWindowIsKeptAndRetried(t *testing.T) {
 	const delay = 30 * time.Second
 	f := newFeedWith(t, defaultSettings(), 60)
-	start := f.now().Add(-(60*time.Minute + 15*time.Second))
+	// 60 minutes 5 seconds back when the first recovery goes out, a second on
+	start := f.now().Add(-(60*time.Minute + 4*time.Second))
 	f.cat.from[pre] = start
 	f.open(1, all)
 	f.startFeed()
 	f.lost(1)
 	f.aliveOffBy(pre, -delay, true)
+	delayedAt := f.now()
 	f.clock.advance(time.Second)
 	f.alive(pre)
 	f.reopened(1)
 	expect(t, len(f.snapshots(pre)), 1, "recoveries once the queue is bound")
 	low := f.now().Add(-delay - time.Hour)
 	expect(t, start.Before(low), false, "the start lies inside the window by the earliest reading")
-	trueStart := f.now().Add(-time.Hour)
-	got := f.lastSnapshot(pre).after
-	if got.Before(trueStart) {
-		t.Fatalf("the recovery starts at %s, before the window's start %s", got, trueStart)
-	}
-	expectTime(t, got, low.Add(windowEdgeMargin), "the recovery's start")
+	first := f.lastSnapshot(pre)
+	expectTime(t, first.after, start, "the first recovery's start, the client's start")
 	expectTime(t, f.m.byID[pre].active.netAfter, start, "the start the net judges, the client's start")
+	expect(t, first.after.Before(f.now().Add(-time.Hour)), true, "the first recovery starts before the window's true start")
+
+	// the API refuses every start before the window's true start, and accepts the first after it
+	r := first
+	for _, b := range backoffs {
+		f.refuse(r)
+		asked := len(f.snapshots(pre))
+		f.clock.advance(b - time.Second)
+		f.alive(pre)
+		f.advance(time.Second)
+		expect(t, len(f.snapshots(pre)), asked+1, "asked for again")
+		r = f.lastSnapshot(pre)
+		if !r.after.Before(f.now().Add(-time.Hour)) {
+			break
+		}
+		expectTime(t, r.after, start, "a refused re-issue's start, the client's start")
+	}
+	trueStart := f.now().Add(-time.Hour)
+	if r.after.Before(trueStart) {
+		t.Fatalf("the last re-issue starts at %s, before the window's start %s", r.after, trueStart)
+	}
+	expect(t, f.now().Sub(delayedAt) <= offsetWindow+backoffs[len(backoffs)-1], true,
+		"asked for from inside the window by the time the delayed alive has left the minute")
+	low = f.m.byID[pre].earliestNow(f.clock.Now()).Add(-time.Hour)
+	expect(t, start.Before(low), true, "the start lies before the window by the earliest reading now")
+	expectTime(t, r.after, low.Add(windowEdgeMargin), "the accepted re-issue's start")
+	f.accept(r)
 }
 
 // One alive stamped more than a day behind the SDK's clock between alives on time is no
@@ -1927,4 +1955,29 @@ func TestMachineTime_ProducerAheadByAboutItsWindowWithADelayedAliveIsAskedFromTh
 	}
 	expectTime(t, got, low.Add(windowEdgeMargin), "the recovery's start")
 	expectTime(t, f.m.byID[pre].active.netAfter, low, "the start the net judges, without the margin")
+}
+
+// A producer's clock steadily 59 minutes 30 seconds ahead of the SDK's, a window of an hour,
+// and a client's start ten seconds back: the window's start lies 30 seconds before the SDK's
+// clock, and the start inside the window by 20 seconds, which the clamp keeps. The margin
+// after the window's start lies after the SDK's clock, so the raise for a producer ahead by
+// about its window takes the start there, and the warning says the start lay inside the
+// window, not before it.
+func TestMachineTime_RaiseOfAStartInsideTheEdgeMarginIsAWarningThatItIsInsideTheWindow(t *testing.T) {
+	const ahead = 59*time.Minute + 30*time.Second
+	f := newFeedWith(t, defaultSettings(), 60)
+	from := f.now().Add(-10 * time.Second)
+	f.cat.from[pre] = from
+	f.open(1, all)
+	f.startFeed()
+	f.logs.take()
+	f.aliveOffBy(pre, ahead, true)
+	r := f.lastSnapshot(pre)
+	low := f.now().Add(ahead - time.Hour)
+	expect(t, from.Before(low), false, "the start lies inside the window")
+	expectTime(t, r.after, low.Add(windowEdgeMargin), "the recovery's start")
+	expectTime(t, f.m.byID[pre].active.netAfter, low, "the start the net judges, without the margin")
+	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(r.requestID)+" of producer 1: the gap began at "+fmtTime(from)+
+		", inside the producer's stateful recovery window of 60 minutes by less than 1m0s; asking from "+fmtTime(r.after)+
+		", the window's start plus that margin, so 40s of what the producer sent is not recovered")
 }

@@ -1406,7 +1406,8 @@ func TestNet_BacklogInsideTheRecoveryWindowIsResetAsBefore(t *testing.T) {
 }
 
 // The net's reserve from the window's edge is resetWindowMargin, ten minutes, plus
-// windowEdgeMargin, one, where the recovery after the reset starts: a checkpoint less than
+// windowEdgeMargin, one, where the recovery after the reset starts once the window has
+// passed the checkpoint: a checkpoint less than
 // eleven minutes inside the window lags, one that far or farther is reset.
 func TestNet_CheckpointNearTheWindowEdgeIsResetOnlyFromTheMarginOn(t *testing.T) {
 	const window = 60 * time.Minute

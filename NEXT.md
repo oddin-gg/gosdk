@@ -1086,12 +1086,18 @@ clamp to the window reads that same earliest clock (`machine.after`), so the las
 stamped ahead moves the window's start no further forward than the raise does: a gap
 inside the window is asked for from where it began, not from the cap. That earliest clock
 reads early by the transit of an alive that was delayed, and the API refuses a start
-before its window, so retries would keep failing while delayed alives keep arriving: a
-start before the window's start plus `edgeMargin` (`windowEdgeMargin`, one minute, at most a quarter of the window) is clamped to that,
-and a raise for a producer ahead by about its window or more goes there too, which the cap
-at the SDK's clock does not take back. A gap that began inside the window past the margin
-is not clamped and keeps its start; one older than that loses up to the margin at its
-edge. An alive with no positive timestamp, or stamped more than a
+before its window, so retries clamped to the window's start read so would keep failing
+while delayed alives keep arriving: a start before the window's start is clamped to the
+window's start plus `edgeMargin` (`windowEdgeMargin`, one minute, at most a quarter of the
+window), and a raise for a producer ahead by about its window or more goes there too, which
+the cap at the SDK's clock does not take back. The clamp decides on the window's start, not
+on the margin after it: a gap that began inside the window keeps its start, however near
+the edge, since moving it would skip what the API still holds and the snapshot_complete
+would close the gap over it; one older than the window loses up to the margin at its edge.
+Known limit: a start within the delay of an alive delayed in transit of the window's true
+start goes out unclamped and is refused; the retry is clamped once the start lies before
+the window as the alives of the last minute show it, at the latest when the delayed alive
+is more than a minute old. A refusal and a retry, not a loss. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
 alive taken showed it, moved by any step of the SDK's clock since, is no clock
 (`farClocks.clock`): the actor refuses it where it comes in, counts it and logs a warning
@@ -1120,8 +1126,9 @@ checks less cautious; and both window checks (`producerOutsideWindow`,
 recovery after a reset starts there. A client's rewind earlier than the session's
 checkpoint at the request is named over the session's own late start, before or after
 the start as it went out (`active.after`), so the late start's exemption at the last
-acceptance never covers a rewind the recovery replays. A start the margin alone moved,
-inside the window, is warned as such, not as one before the window. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+acceptance never covers a rewind the recovery replays. A start inside the window that the
+raise for a producer ahead moved to the margin is warned as such, not as one before the
+window. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
 recovery of the producer is asked for, an alive that places the producer's clock at the

@@ -417,12 +417,15 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   all the same, though they say nothing of its status. One alive stamped ahead moves none
   of them forward, also the first after an enable. The stateful recovery window a recovery's start is clamped to is placed by the
   earliest clock those alives show, so one alive stamped ahead does not move the clamp
-  forward either: a gap inside the window is asked for from where it began. An alive
-  delayed on its way makes that clock read early by its delay, and the API refuses a start
-  before its window: a start before one minute after the window's start (a quarter of the
-  window, for a window shorter than four minutes: 15 seconds for a window of a minute) is
-  asked for from there, and so is the start of a producer ahead of the SDK by about its
-  window or more. A gap older than that loses up to that margin more at its edge. A producer
+  forward either: a gap inside the window is asked for from where it began, however near
+  the window's start. A start before the window's start is asked for from one minute after
+  it (a quarter of the window, for a window shorter than four minutes: 15 seconds for a
+  window of a minute), and so is the start of a producer ahead of the SDK by about its
+  window or more: an alive delayed on its way makes that clock read early by its delay, and
+  the API refuses a start before its window. A gap older than the window loses up to that
+  margin more at its edge. A start within such a delay of the window's start can be refused
+  once: the retry asks from the margin once the start lies before the window as the alives
+  show it, at the latest when the delayed alive is more than a minute old. A producer
   whose clock is steadily ahead of the SDK's gets its recoveries from the SDK's clock:
   they repeat up to that lead more than needed. An alive stamped more
   than a day behind the SDK's clock and the producer's clock as its alives showed it, or
@@ -441,7 +444,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   asking for more, the net by resetting less, and where the two readings disagree a reset
   is refused, not made. The net judges a recovery's start without
   that minute, as cautiously as it would without it, and keeps that minute clear past its
-  own margin to the window's edge, since the recovery after a reset starts there.
+  own margin to the window's edge, since the recovery after a reset starts there once the
+  window has passed the checkpoint.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
   is the seed of a producer's first recovery, and the zero time clears it (a full
   snapshot). After `Connect` the zero time does nothing: what was set before it stays

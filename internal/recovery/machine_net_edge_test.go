@@ -316,10 +316,10 @@ func (n *netFeed) staleWithLiveAged(liveAge, limit time.Duration) bool {
 // A sibling producer with a window of one minute, on time, whose backlog in the session
 // began 20 seconds ago, as the prematch producer starts the net. The net reserves its own
 // margin, half the window, for the window moving on before the recovery after the reset, and
-// the edge margin, a quarter of it, since that recovery starts no earlier than the window's
-// start plus that: 45 seconds, so a backlog must have begun within the last 15 seconds. This
-// one began before, and a recovery after the reset sent more than 25 seconds later would not
-// repeat all the reset drops: the net refuses it, and the session lags.
+// the edge margin, a quarter of it, since that recovery, once the window has passed its start,
+// is asked for from the window's start plus that: 45 seconds, so a backlog must have begun
+// within the last 15 seconds. This one began before: the net refuses it, and the session
+// lags.
 func TestNet_SiblingWithAOneMinuteWindowIsNotResetForABacklogTheEdgeMarginWouldSkip(t *testing.T) {
 	f := upNetNeverLate(t, 60)
 	f.setWindow(live, 1)
@@ -351,10 +351,11 @@ func TestNet_SiblingWithAOneMinuteWindowIsResetForABacklogInsideTheLastQuarterOf
 
 // A sibling producer with a window of two minutes, its backlog in the session fresh when
 // the prematch producer starts the net, and 59.9 seconds old once the last recovery is
-// accepted: the net's own margin (half the window, a minute) passes it, but a recovery
-// after the reset sent more than 30 seconds later starts at the window's start plus the
-// edge margin, a quarter of the window, past what the reset drops. The reserve, a minute and
-// a half, passes the fresh backlog at the net's start, and refuses it at the last acceptance.
+// accepted: the net's own margin (half the window, a minute) passes it, but not the reserve,
+// which keeps the edge margin, a quarter of the window, clear past it, as a recovery after
+// the reset whose start the window has passed goes there, past what the reset drops. The
+// reserve, a minute and a half, passes the fresh backlog at the net's start, and refuses it
+// at the last acceptance.
 func TestNet_SiblingWithATwoMinuteWindowIsNotResetForABacklogTheEdgeMarginWouldSkip(t *testing.T) {
 	f := upNetNeverLate(t, 60)
 	f.setWindow(live, 2)
@@ -373,9 +374,9 @@ func TestNet_SiblingWithATwoMinuteWindowIsNotResetForABacklogTheEdgeMarginWouldS
 // before the last acceptance delayed in transit by 40 seconds: the session's backlog of it
 // began 75 seconds before. By the last alive's clock the window's start lies 40 seconds
 // early, and the backlog 10 seconds past the reserve of two minutes and a quarter; once that
-// alive has left the minute, alives on time place the window's start where it is, and a
-// recovery after the reset sent within the net's own margin would be clamped past the
-// backlog's first seconds, which the reset drops. The net reads the latest clock the alives
+// alive has left the minute, alives on time place the window's start where it is, and the
+// backlog inside the reserve, less far from the window's edge than the net keeps for a
+// recovery after the reset. The net reads the latest clock the alives
 // of the last minute show (latestNow), on time: the backlog lies 30 seconds inside the
 // reserve, and the reset is not made.
 func TestNet_DelayedLastAliveOfAThreeMinuteWindowMakesNoResetTheOnTimeAlivesRefuse(t *testing.T) {
