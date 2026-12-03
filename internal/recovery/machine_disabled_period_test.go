@@ -1845,3 +1845,46 @@ func TestDisabledPeriod_AProducerLearnedLateAndEnabledBeforeItsFirstAlivePublish
 	}
 	restartSkipsNothing(t, f.closeAndResume(), droppedFrom)
 }
+
+// A window of an hour and one session: the clamped recovery fails on the snapshot-complete
+// timeout, and its re-issue, clamped to the edge minutes later, is accepted. The client disables
+// the producer once the older start has left the window and the newer one has not, the session
+// drops what it still holds of both and reports each, and the client enables the producer ten
+// seconds later. The recovery of the disabled period asks from the newer recovery's start, the
+// earliest start still inside the window that the lane may have held, not from the edge as it
+// is then, which would skip what the newer one sent before it.
+func TestDisabledPeriod_DisableWhileALaneMayHoldTwoRecoveriesAsksFromTheEarliestStartStillInsideTheWindow(t *testing.T) {
+	f, older := clampedFeed(t, 1)
+	newer := clampedTwice(t, f, older)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.m.recoveryDiscarded(sid(1), live, older.requestID)
+	f.m.recoveryDiscarded(sid(1), live, newer.requestID)
+	f.withAlivesOf(10*time.Second, pre)
+	f.cat.setDisabled(live, false)
+	f.runWithAlives(10 * time.Second)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != newer.requestID, true, "the recovery of the disabled period")
+	expectTime(t, again.after, newer.after, "from the newer recovery's start, the earliest the lane may hold still inside the window")
+}
+
+// The session is late, quiet for half a minute after the clamped recovery completed on its
+// marker (clampedThenQuiet), when the client disables the producer, and enables it ten seconds
+// later. The genuine late start joins the enable's gap with where the clamped recovery asked,
+// whose replay the queue's limit may have dropped: the recovery of the disabled period asks
+// from there, not from the edge as it is then.
+func TestDisabledPeriod_ALateStartThatJoinsTheEnablesGapAsksFromWhereTheRecoveryItReachesBackPastAsked(t *testing.T) {
+	f, clamped := clampedThenQuiet(t)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(10*time.Second, pre)
+	l := laneOf(f, 1, live)
+	expect(t, l.lateSet && l.genuine, true, "the session is late, genuinely, at the enable")
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expect(t, l.lateSet, false, "the late start joined the enable's gap")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the disabled period")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}

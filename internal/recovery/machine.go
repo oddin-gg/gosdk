@@ -3357,7 +3357,11 @@ func (m *machine) enabledAgain(t *track) {
 				lateFrom = earlierOf(lateFrom, l.gap.lateFrom)
 			}
 			l.gap.fromLate, l.gap.lateFrom = true, lateFrom
-			l.lateSet, l.lateFrom, l.genuine = false, time.Time{}, false
+			// with where the recoveries it reaches back past asked from, whose messages the
+			// queue's limit may have dropped (lane.lateAsked): the recovery of the gap asks
+			// from no later than the earliest still inside the window
+			l.gap.asked = l.gap.asked.withAll(l.lateAsked)
+			l.lateSet, l.lateFrom, l.genuine, l.lateAsked = false, time.Time{}, false, nil
 		}
 		lanes++
 	}
