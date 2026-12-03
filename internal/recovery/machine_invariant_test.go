@@ -1209,12 +1209,17 @@ func (w *world) checkLanes() {
 				continue
 			}
 			intoGap := l.gap != nil && !l.gap.from.After(prev.lateFrom)
+			// the late start went into a gap that recovers what lateness may have dropped from no
+			// later than it (an enable takes a genuine one into the disabled period's gap): a lane
+			// late again since has a new late start, of a new spell, which may lie later and is
+			// genuine or not by that spell alone
+			intoLateGap := intoGap && l.gap.fromLate && !l.gap.lateFrom.After(prev.lateFrom)
 			switch {
-			case now.lateSet && now.lateFrom.After(prev.lateFrom):
+			case now.lateSet && now.lateFrom.After(prev.lateFrom) && !intoLateGap:
 				w.fail("4 starts only earlier", "lane %d of %s: the late start moved later, %s to %s", l.producer, s.id, fmtTime(prev.lateFrom), fmtTime(now.lateFrom))
 			case !now.lateSet && !intoGap && prev.genuine:
 				w.fail("4 starts only earlier", "lane %d of %s: a genuine late start from %s went into no gap", l.producer, s.id, fmtTime(prev.lateFrom))
-			case now.lateSet && prev.genuine && !now.genuine:
+			case now.lateSet && prev.genuine && !now.genuine && !intoLateGap:
 				w.fail("5 genuine sticky", "lane %d of %s: genuine cleared with the start kept", l.producer, s.id)
 			}
 		}

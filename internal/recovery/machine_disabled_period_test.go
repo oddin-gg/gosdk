@@ -922,6 +922,86 @@ func TestDisabledPeriod_ALateStartSetBeforeALongDisableIsKept(t *testing.T) {
 	expectTime(t, f.lastSnapshot(live).after, cp, "where the recovery starts: where the session was late from")
 }
 
+// lateThroughADisable is the disabled-period feed with the session found late, genuinely, from
+// its checkpoint cp, then the live producer disabled and enabled again: the recovery of the
+// disabled period is asked for and returned, the one before it counted in asked.
+func lateThroughADisable(t *testing.T) (f *feed, cp time.Time, asked int, r snapshotRequest) {
+	t.Helper()
+	f, cp = disabledPeriodFeed(t)
+	f.clock.advance(28 * time.Second)
+	f.alive(live)
+	// generated after the checkpoint, and taken 25 s later: late, with no replay in its wait
+	f.live(1, live, 25*time.Second)
+	if l := f.m.session(sid(1)).lane(live); !l.lateSet || !l.genuine || !l.lateFrom.Equal(cp) {
+		t.Fatal("the lane is not genuinely late from the checkpoint before the late message")
+	}
+	asked = len(f.snapshots(live))
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expectCalls(t, f, live, asked+1, "once enabled")
+	return f, cp, asked, f.lastSnapshot(live)
+}
+
+// A session's genuine late start kept through a disable joins the gap the enable opens: the
+// earlier start wins, one recovery from it covers both, and it counts as the producer's
+// recovery of what lateness may have dropped. On time after it, the session asks for nothing
+// more. Kept beside the gap, the late start was asked for again by a second recovery from the
+// same start, ten seconds after the first completed.
+func TestDisabledPeriod_AGenuineLateStartKeptThroughADisableJoinsTheEnablesGap(t *testing.T) {
+	f, cp, asked, r := lateThroughADisable(t)
+	expectTime(t, r.after, cp, "where the recovery starts: where the session was late from")
+	f.complete(r, 1)
+	for range 6 {
+		f.clock.advance(10 * time.Second)
+		f.alive(live)
+		f.live(1, live, 0)
+		f.m.tick()
+	}
+	expectCalls(t, f, live, asked+1, "a minute on, the session on time: the one recovery covered the late start")
+	expectDown(t, f, live, false, "the live producer")
+}
+
+// A session late after the enable takes a new late start, as any: the recovery of the disabled
+// period covered the one kept through the disable, and counted as the producer's delay
+// recovery, so the new one's recovery waits for delayRecoveryEvery from it once the session is
+// on time, and starts where the session was found late after the enable.
+func TestDisabledPeriod_ALaneStillLateAfterTheEnableKeepsANewLateStartAndWaitsForTheInterval(t *testing.T) {
+	f, cp, asked, r := lateThroughADisable(t)
+	sentAt := f.m.mono()
+	f.clock.advance(time.Second)
+	f.alive(live)
+	newLate, _ := f.checkpoint(1, live)
+	f.live(1, live, 25*time.Second)
+	if l := f.m.session(sid(1)).lane(live); !l.lateSet || !newLate.After(cp) {
+		t.Fatalf("the lane is not late again after the enable from its checkpoint %s", fmtTime(newLate))
+	}
+	f.complete(r, 1)
+	expectCalls(t, f, live, asked+1, "once the recovery of the disabled period completed")
+	notBefore := sentAt + delayRecoveryEvery*f.m.settings.maxInactivity
+	for f.m.mono() < notBefore-time.Second {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.alive(live)
+			f.live(1, live, 0)
+		}
+		f.m.tick()
+		expectCalls(t, f, live, asked+1, "on time again before the interval from the recovery of the disabled period")
+	}
+	expectDown(t, f, live, true, "the live producer, the new late start kept")
+	for range 15 {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.alive(live)
+			f.live(1, live, 0)
+		}
+		f.m.tick()
+	}
+	expectCalls(t, f, live, asked+2, "once the interval is up")
+	expectTime(t, f.lastSnapshot(live).after, newLate, "the delay recovery's start: where the session was late from after the enable")
+}
+
 // A session registers while the producer, recovered before, has no other session; its open is
 // queued behind an alive. The client disables the producer, the session drops a live message,
 // and the client enables it again, all before the alive is handled: that alive reads the enable
