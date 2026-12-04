@@ -233,18 +233,19 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 // current queue: older than the maximum inactivity when the session took it, by the
 // producer's clock, it is late (judge). It runs before the delivery moves the lane's
 // checkpoint, and whatever newer sample has been judged, so that the start is what the
-// session had finished before it, and no on-time alive taken meanwhile hides it.
-func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp) {
+// session had finished before it, and no on-time alive taken meanwhile hides it. jumped is read
+// before the delivery's take and settle (lane.jumpedBy).
+func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp, jumped priorJumps) {
 	if !m.offsetFresh(t, m.mono()) {
 		return
 	}
-	m.judge(s, l, t, t.producerNow(taken).Sub(generatedAt), taken.mono)
+	m.judge(s, l, t, t.producerNow(taken).Sub(generatedAt), taken.mono, jumped)
 }
 
 // holdLate keeps a late alive held behind a message not reported yet, to be judged once the
 // session reports something taken after it (settle). Beyond maxHeld the oldest is judged at
 // once, with the replay time known then: possibly less than there was.
-func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp) {
+func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp, jumped priorJumps) {
 	if !m.offsetFresh(t, m.mono()) {
 		return
 	}
@@ -252,11 +253,11 @@ func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time,
 	if age <= m.settings.maxInactivity {
 		return
 	}
-	l.held = append(l.held, heldLate{at: taken.mono, age: age})
+	l.held = append(l.held, heldLate{at: taken.mono, age: age, jumped: jumped})
 	if len(l.held) > maxHeld {
 		h := l.held[0]
 		l.held = l.held[1:]
-		m.judge(s, l, t, h.age, h.at)
+		m.judge(s, l, t, h.age, h.at, h.jumped)
 	}
 }
 
@@ -265,14 +266,17 @@ func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time,
 // had when it was taken, completions since accounted for (checkpointAt). It is genuine when
 // the wait, less the time the session spent on replayed messages in it, is still longer
 // than the limit: the queue was behind on its own. Every delivery counts, of whichever
-// producer's replay it waited behind; nothing it is judged by is taken back later.
-func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration) {
+// producer's replay it waited behind; nothing it is judged by is taken back later. A delivery
+// that is the first the lane took after a completion is late from the checkpoint the lane had
+// before it, and keeps where the completion asked from (jumped).
+func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, jumped priorJumps) {
 	limit := m.settings.maxInactivity
 	if age <= limit {
 		return
 	}
 	genuine := age-s.replayed.within(at-age, at) > limit
-	m.lateFound(t, s, l, l.checkpointAt(at), at, genuine)
+	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(at)), at, genuine)
+	l.lateAsked = l.lateAsked.withAll(jumped.asked)
 }
 
 // sampleAtClose is a sample the actor still held as it closed, not handled: a late live
@@ -304,7 +308,9 @@ func (m *machine) sampleAtClose(f fact) {
 		return
 	}
 	if t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
-		m.lateFound(t, s, l, l.checkpointAt(taken.mono), taken.mono, true)
+		jumped := l.jumpedBy(taken.mono)
+		m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
+		l.lateAsked = l.lateAsked.withAll(jumped.asked)
 	}
 }
 

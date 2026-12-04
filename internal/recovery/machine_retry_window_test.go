@@ -473,3 +473,83 @@ func TestMachine_AGapInsideTheWindowKeepsItsStartBesideAGapOlderThanTheWindow(t 
 	expect(t, inside.Before(low.Add(windowEdgeMargin)), true, "session 1's gap began inside the margin after the window's start")
 	expectTime(t, f.lastSnapshot(pre).after, inside, "from where session 1's gap began")
 }
+
+// clampedAfterALoss has a session on time, but whose checkpoint of the live producer stays an
+// hour and a half old (its queue delivers the producer's alives, which move no checkpoint), lose
+// its queue: the recovery of the loss is clamped to the window, and completes on the session's
+// marker. The lane then has taken nothing of the live producer yet, and is not quiet.
+func clampedAfterALoss(t *testing.T) (*feed, snapshotRequest, *lane) {
+	t.Helper()
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	for range 540 {
+		f.advance(10 * time.Second)
+		f.alive(pre)
+		f.alive(live)
+		f.sessionAlive(1, pre)
+		f.m.sessionAlive(sid(1), f.gen(1), live, f.now(), f.now(), f.stamp(), false, false)
+	}
+	f.lost(1)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	clamped := f.lastSnapshot(live)
+	l := laneOf(f, 1, live)
+	expect(t, l.gap != nil && clamped.after.After(l.gap.from), true, "the recovery of the loss is clamped to the window")
+	f.complete(clamped, 1)
+	expect(t, f.inFlight(live), 0, "the clamped recovery completed")
+	expect(t, len(l.jumps), 1, "the lane keeps the completion's jump")
+	f.advance(10 * time.Second)
+	expect(t, l.lateSet, false, "the lane is not late")
+	return f, clamped, l
+}
+
+// The first thing the session takes of the live producer after the clamped completion is a
+// message older than the maximum inactivity: the first evidence of its lateness. A queue length
+// limit may have dropped what its queue held ahead of it, the replay of the clamped recovery
+// with it, so the delay recovery after the session is on time again asks from where the
+// clamped one asked, as when the lane is found quiet instead (see
+// TestDelay_ALaneLateOverAClampedRecoveryAsksAgainFromWhereItAsked).
+func TestDelay_FirstLateLiveAfterAClampedCompletionAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped, l := clampedAfterALoss(t)
+	f.live(1, live, 25*time.Second)
+	expect(t, l.lateSet, true, "the first late delivery sets the late start")
+	f.clock.advance(time.Millisecond)
+	f.live(1, live, 0)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the delay recovery")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// As above, the first late sample an alive that its queue delivered.
+func TestDelay_FirstLateAliveAfterAClampedCompletionAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped, l := clampedAfterALoss(t)
+	at := f.now().Add(-25 * time.Second)
+	f.m.sessionAlive(sid(1), f.gen(1), live, at, at, f.stamp(), true, false)
+	expect(t, l.lateSet, true, "the first late alive sets the late start")
+	f.clock.advance(time.Millisecond)
+	f.live(1, live, 0)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the delay recovery")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// As above, the first late sample an alive that was handed to the client and not settled: it is
+// judged once the next delivery is reported, and that delivery forgets the completion's jump
+// first.
+func TestDelay_FirstLateHeldAliveAfterAClampedCompletionAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped, l := clampedAfterALoss(t)
+	at := f.now().Add(-25 * time.Second)
+	f.m.sessionAlive(sid(1), f.gen(1), live, at, at, f.stamp(), true, true)
+	expect(t, l.lateSet, false, "the alive is held, not judged yet")
+	f.clock.advance(time.Millisecond)
+	f.live(1, live, 0)
+	expect(t, l.lateSet, true, "the next delivery's report judges it")
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the delay recovery")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}

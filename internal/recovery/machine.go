@@ -1146,6 +1146,9 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 	if l == nil {
 		return
 	}
+	// before the take moves lastAt and the settle forgets the completions' jumps: the delivery
+	// may be the first the lane takes after one, which a late start it sets reads (observeLate)
+	jumped := l.jumpedBy(taken.mono)
 	current := m.current(s, gen)
 	if current {
 		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
@@ -1166,7 +1169,7 @@ func (m *machine) processed(id uuid.UUID, gen uint64, producerID int, generatedA
 		// before the checkpoint moves: what the queue may have lost lies after the
 		// checkpoint the session had before this delivery
 		if current {
-			m.observeLate(s, l, t, generatedAt, taken)
+			m.observeLate(s, l, t, generatedAt, taken, jumped)
 		}
 		l.checkpoint = laterOf(l.checkpoint, markAt)
 		if current {
@@ -1196,6 +1199,7 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 	if l == nil {
 		return
 	}
+	jumped := l.jumpedBy(taken.mono)
 	if !held {
 		m.settle(s, taken.mono)
 	}
@@ -1209,9 +1213,9 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 	case current && held:
 		// a message taken before it may be a replayed one not reported yet: it is judged
 		// once the session reports something taken after it
-		m.holdLate(s, l, t, generatedAt, taken)
+		m.holdLate(s, l, t, generatedAt, taken, jumped)
 	case current:
-		m.observeLate(s, l, t, generatedAt, taken)
+		m.observeLate(s, l, t, generatedAt, taken, jumped)
 	}
 	if subscribed && !held {
 		l.checkpoint = laterOf(l.checkpoint, markAt)
@@ -1463,7 +1467,7 @@ func (m *machine) settle(s *session, taken time.Duration) {
 			for len(l.held) > 0 && l.held[0].at < taken {
 				h := l.held[0]
 				l.held = l.held[1:]
-				m.judge(s, l, t, h.age, h.at)
+				m.judge(s, l, t, h.age, h.at, h.jumped)
 			}
 		}
 		if len(l.held) == 0 {
@@ -2236,7 +2240,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		}
 		if a.seen[s.id] {
 			// the snapshot is as of the request, and what came after was in the queue before it
-			l.jump(mono, a.after)
+			l.jump(mono, a.after, a.after.After(a.netAfter))
 			l.checkpoint = laterOf(l.checkpoint, a.asOf)
 		}
 	}
@@ -4001,9 +4005,11 @@ type lane struct {
 }
 
 // heldLate is a late alive not judged yet: when the session took it, on the monotonic
-// clock, and how old it was then.
+// clock, and how old it was then, with the jumps it was the first take after (lane.jumpedBy):
+// an earlier delivery's settle may forget them before it is judged.
 type heldLate struct {
 	at, age time.Duration
+	jumped  priorJumps
 }
 
 // maxHeld bounds the late alives a lane keeps for judging. Beyond it the oldest is judged
@@ -4013,11 +4019,14 @@ const maxHeld = 4
 // jump is a checkpoint a completion moved, and when, on the monotonic clock, with where the
 // recovery that completed asked from (asked): a start that reaches back past the jump reaches
 // back past what that recovery sent, which the lane's queue may still have held then
-// (heldAsked).
+// (heldAsked). clamped says the recovery asked from after the gap it covered began, the
+// window's start and a margin (active.netAfter): what the producer sent between is not
+// recovered, and what the recovery sent is all the lane has of that time.
 type jump struct {
-	at    time.Duration
-	from  time.Time
-	asked starts
+	at      time.Duration
+	from    time.Time
+	asked   starts
+	clamped bool
 }
 
 // maxJumps bounds the jumps a lane keeps while its session settles nothing. Beyond it the
@@ -4028,13 +4037,59 @@ const maxJumps = 8
 
 // jump says a completion at at, of a recovery that asked from asked, moves the lane's
 // checkpoint on from where it is now.
-func (l *lane) jump(at time.Duration, asked time.Time) {
-	l.jumps = append(l.jumps, jump{at: at, from: l.checkpoint, asked: starts(nil).with(asked)})
+func (l *lane) jump(at time.Duration, asked time.Time, clamped bool) {
+	l.jumps = append(l.jumps, jump{at: at, from: l.checkpoint, asked: starts(nil).with(asked), clamped: clamped})
 	if len(l.jumps) > maxJumps {
 		l.jumps[1].from = l.jumps[0].from
 		l.jumps[1].asked = l.jumps[1].asked.withAll(l.jumps[0].asked)
+		l.jumps[1].clamped = l.jumps[1].clamped || l.jumps[0].clamped
 		l.jumps = slices.Delete(l.jumps, 0, 1)
 	}
+}
+
+// priorJumps is what the clamped recoveries whose completions' jumps the lane keeps, and that a
+// delivery was the first take after, say of where it began: where they asked from, and the
+// checkpoint the lane had before them. The replay of such a recovery lay in the queue ahead of
+// the delivery, and a queue length limit may have dropped it with the rest, what it asked from
+// and the clamp left outside the window being all the lane has of that time: a delivery that
+// is late is late from the checkpoint before the completion then, not from the one the
+// completion moved, which would skip the replay.
+type priorJumps struct {
+	set   bool
+	from  time.Time
+	asked starts
+}
+
+// jumpedBy reads the jumps of the clamped completions handled by the time of a delivery the
+// lane took at taken, on the monotonic clock, that the lane has taken nothing after: the ones
+// after its last take. It reads them before the take, which moves lastAt, and before the
+// settle, which forgets them once the lane has taken something after them. A lane with no
+// checkpoint before a completion had nothing to start from, and the starts of a recovery that
+// were no later than that checkpoint skipped nothing (heldAsked keeps the starts after the
+// checkpoint alike). A recovery that was not clamped started where the gap it covered began:
+// the checkpoint it moved the lane to is the start.
+func (l *lane) jumpedBy(taken time.Duration) priorJumps {
+	var r priorJumps
+	for _, j := range l.jumps {
+		if !j.clamped || j.at > taken || (l.taken && j.at <= l.lastAt) {
+			continue
+		}
+		for _, at := range j.asked {
+			if !at.After(j.from) {
+				continue
+			}
+			r.asked = r.asked.with(at)
+			if j.from.IsZero() {
+				continue
+			}
+			if r.set {
+				r.from = earlierOf(r.from, j.from)
+			} else {
+				r.from, r.set = j.from, true
+			}
+		}
+	}
+	return r
 }
 
 // checkpointAt is the checkpoint the lane had when it took a delivery at taken, on the
@@ -4300,4 +4355,13 @@ func (m *machine) current(s *session, gen uint64) bool {
 // no reset is replacing it.
 func (m *machine) bound(s *session) bool {
 	return !s.lost && s.underway == 0
+}
+
+// startOf is the late start of a delivery whose checkpoint was found to be at: the earlier of
+// it and the checkpoint the lane had before the completions it is the first take after.
+func (j priorJumps) startOf(at time.Time) time.Time {
+	if j.set {
+		return earlierOf(at, j.from)
+	}
+	return at
 }
