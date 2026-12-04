@@ -486,6 +486,9 @@ func (m *machine) start() {
 	for _, t := range m.tracks {
 		// nothing before the start counts: a change not read yet is placed no earlier
 		t.readAt, t.readAtSet = at, true
+		if m.settings.initialSnapshot > 0 {
+			t.coldStart = at.Wall().Add(-m.settings.initialSnapshot)
+		}
 	}
 }
 
@@ -3037,7 +3040,8 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 // opened after its last session closed still takes it back). Each is capped at
 // the producer's now, so a client that persists it never resumes from the
 // producer's future. A producer disabled before its first alive publishes a full
-// snapshot until that alive, whatever the client's start (disabledBeforeFirstAlive).
+// snapshot until that alive, whatever the client's start, or, with an initial snapshot
+// interval, the start a cold start asks from (disabledBeforeFirstAlive, coldStart).
 func (m *machine) publishResumePoints() {
 	if !m.started {
 		return
@@ -3055,8 +3059,12 @@ func (m *machine) publishResumePoints() {
 		}
 		if t.disabledUnclocked && !t.hasAlive {
 			// a disable not placed on the producer's clock yet: no point is safe but a full
-			// snapshot (disabledBeforeFirstAlive)
-			point = time.Time{}
+			// snapshot (disabledBeforeFirstAlive). With an initial snapshot interval the
+			// zero time is no full snapshot to a restart but a cold start, which asks the
+			// interval back from its own now, after what was dropped in the first part of it:
+			// the start a cold start asked from at the feed's start is published instead,
+			// or the point itself where that is earlier (coldStart)
+			point = earlierOf(point, t.coldStart)
 		}
 		point = m.capped(t, point)
 		moved := t.published == nil || !point.Equal(*t.published)
@@ -4222,6 +4230,10 @@ type track struct {
 	disabledUnclocked bool
 	disabledAt        Stamp
 	disabledAtSet     bool
+	// coldStart is the start a cold start asks from, taken at the feed's start: the initial
+	// snapshot interval counted back from it; the zero time, a full snapshot, with no interval.
+	// What is published before the first alive of a producer disabled before it (disabledBeforeFirstAlive).
+	coldStart time.Time
 	// published is the resume point last published, nil for none.
 	published *time.Time
 

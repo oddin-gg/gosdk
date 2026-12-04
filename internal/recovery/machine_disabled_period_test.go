@@ -1888,3 +1888,34 @@ func TestDisabledPeriod_ALateStartThatJoinsTheEnablesGapAsksFromWhereTheRecovery
 	expect(t, again.requestID != clamped.requestID, true, "the recovery of the disabled period")
 	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
 }
+
+// A producer disabled before its first alive, with an initial snapshot interval of five
+// minutes: the point published for a restart is the zero time, but a restart with none reads
+// it as a cold start, which asks only the interval back, so a restart ten minutes after the
+// disable skips what the producer sent in the first five.
+func TestDisabledPeriod_ARestartFromThePointPublishedForADisableBeforeTheFirstAliveSkipsNothingWithAnInitialSnapshotInterval(t *testing.T) {
+	withInterval := func(s *recoverySettings) { s.initialSnapshot = 5 * time.Minute }
+	f := withSettings(t, withInterval)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(2 * time.Second)
+	droppedFrom := f.now()
+	f.cat.setDisabled(live, true)
+	f.advance(30 * time.Second)
+	f.m.beginClosing()
+	f.m.publishResumePoints()
+	f.close(1)
+	point, _ := f.out.lastPoint(live)
+
+	restart := withSettings(t, withInterval)
+	restart.clock.advance(10 * time.Minute)
+	restart.cat.from[live] = point
+	restart.open(1, all)
+	restart.startFeed()
+	restart.alive(live)
+	expectCalls(t, restart, live, 1, "the restart's first recovery")
+	if after := restart.lastSnapshot(live).after; !after.IsZero() && after.After(droppedFrom) {
+		t.Fatalf("the restart's recovery from %s, the published point %s: what was dropped after %s is skipped",
+			fmtTime(after), fmtTime(point), fmtTime(droppedFrom))
+	}
+}
