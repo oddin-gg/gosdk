@@ -82,3 +82,68 @@ func TestActor_AliveOfADisabledProducerTellsItsClockAlone(t *testing.T) {
 	expect(t, len(tr.recentOffsets), 3, "offsets kept")
 	expectTime(t, tr.pointNow(r.stamp()), r.stamp().Wall().Add(-10*time.Minute), "the producer's now for the points")
 }
+
+// Prematch is up after its first recovery with its last two alives stamped four days ahead, two
+// minutes apart, so the offsets of the last minute say its clock is four days ahead. The
+// client disables the producer, an on-time alive comes while it is disabled and tells its clock
+// alone, and the client enables it. A fact the actor took before that alive, a tick say, is
+// handled after the enable, and reads it: the disable's recovery is asked for there, before the
+// on-time alive's offset is told (it is in the fact behind), so the window the stateful recovery
+// is clamped to is read on the offsets of the alives stamped ahead and starts days ahead of the
+// producer's clock, after what the producer sent during the disable.
+func TestActor_AnAliveOnTimeDuringADisableCorrectsTheWindowBeforeTheRecoveryOfTheDisabledTimeIsAsked(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	m := r.a.machine
+	epoch := func() uint64 {
+		_, e, err := r.pm.ProducerEnableEpoch(t.Context(), preID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	now := r.stamp()
+	r.a.onAlive(preID, now.Wall(), now, true, epoch())
+	r.drainAll()
+	tr := m.byID[preID]
+	if tr.active == nil {
+		t.Fatal("the first recovery was not asked for")
+	}
+	m.answered(tr.active.requestID, nil)
+	m.snapshotComplete(sid(1), preID, tr.active.requestID, r.stamp())
+	for range 2 {
+		r.clock.advance(2 * time.Minute)
+		ahead := r.stamp()
+		r.a.onAlive(preID, ahead.Wall().Add(4*24*time.Hour), ahead, true, epoch())
+		r.drainAll()
+	}
+	if tr.active != nil {
+		t.Fatal("a recovery is in flight before the disable")
+	}
+
+	disabledAt := r.clock.Now().Wall()
+	if err := r.pm.SetProducerState(t.Context(), preID, false); err != nil {
+		t.Fatal(err)
+	}
+	// the fact the actor takes after the enable, posted before the alive of the disabled time
+	r.a.postEssential(factTick{})
+	r.clock.advance(time.Second)
+	whileDisabled := r.stamp()
+	r.a.onAliveClock(preID, whileDisabled.Wall(), whileDisabled)
+	r.clock.advance(time.Second)
+	if err := r.pm.SetProducerState(t.Context(), preID, true); err != nil {
+		t.Fatal(err)
+	}
+	r.clock.advance(time.Second)
+	afterEnable := r.stamp()
+	r.a.onAlive(preID, afterEnable.Wall(), afterEnable, true, epoch())
+	r.drainAll()
+
+	if tr.active == nil {
+		t.Fatal("the recovery of the disabled time was not asked for")
+	}
+	if after := tr.active.after; after.After(disabledAt) {
+		t.Fatalf("the recovery of the disabled time asks from %s, after the disable at %s: what the producer sent during it is skipped",
+			fmtTime(after), fmtTime(disabledAt))
+	}
+}
