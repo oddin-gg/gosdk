@@ -493,7 +493,7 @@ func TestDiscard_CoveredProducerGapOlderThanTheWindowIsKeptExactlyByTheSessionTh
 	f.alive(live)
 	r := f.lastSnapshot(live)
 	floor, _ := f.m.windowStart(f.m.byID[live])
-	expectTime(t, r.after, floor, "where the request starts")
+	expectTime(t, r.after, floor.Add(windowEdgeMargin), "where the request starts")
 	expect(t, r.after.After(old), true, "the request starts after the older gap")
 	f.accept(r)
 	f.snapshotComplete(1, live, r.requestID)

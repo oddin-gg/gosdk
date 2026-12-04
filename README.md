@@ -415,8 +415,30 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   ahead of the SDK's counting as the SDK's. The alives of the SDK's own alive channel
   received while the client has the producer disabled count among them: its clock runs
   all the same, though they say nothing of its status. One alive stamped ahead moves none
-  of them forward, also the first after an enable. A producer whose clock is steadily ahead of the SDK's gets its recoveries from
-  the SDK's clock: they repeat up to that lead more than needed. An alive stamped more
+  of them forward, also the first after an enable. The stateful recovery window a
+  recovery's start is clamped to is placed by the earliest clock those alives show, so one
+  alive stamped ahead does not move the clamp forward either: a gap inside the window is
+  asked for from where it began, however near the window's start, also for a producer
+  ahead of the SDK by about its window. A start before the window's start is asked for from
+  one minute after it (a quarter of the window, for a window shorter than four minutes: 15
+  seconds for a window of a minute), also when that lies after the SDK's clock, for a
+  producer ahead of the SDK by about its window or more: an alive delayed on its way makes
+  that clock read early by its delay, and the API refuses a start before its window. A gap
+  older than the window loses up to that margin more at its edge, but never what another
+  gap needs: a recovery that also covers a gap that began inside the window asks from no
+  later than that gap's start, and a gap that asks again for what a subscription dropped
+  while the producer was disabled, lost with its queue, or may have lost to a queue length
+  limit while it was late, recoveries' messages among it, asks from no later than the
+  earliest start of those recoveries still inside the window (one that has left the window
+  hides none of the later ones); that repeats what lies between that start and the margin.
+  A start within such a delay of the window's start can be refused once: once a recovery
+  has failed (any failure of the request counts, a 503 or a lost connection among them),
+  its re-issues read the window's start on the latest clock those alives show, which an
+  alive on time places where the API does, but no more than the margin later than the
+  earliest clock, and ask from the margin after it. The clamp goes back to the earliest
+  clock once a recovery completes, or the failures in a row end otherwise. A producer
+  whose clock is steadily ahead of the SDK's gets its recoveries from the SDK's clock:
+  they repeat up to that lead more than needed. An alive stamped more
   than a day behind the SDK's clock and the producer's clock as its alives showed it, or
   with no positive timestamp, shows no clock: the SDK ignores it and logs a WARN (the
   first, then one in a thousand). Three such alives in a row, each stamped later than the
@@ -427,7 +449,14 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   alone. A producer's clock is
   trusted to run steadily, ahead of the SDK's or behind it: one that steps back or jumps
   forward is not handled, as the feed is trusted to stamp its messages. A subscription's
-  lateness and the safety net still read the producer's clock as its last alive shows it.
+  lateness still reads the producer's clock as its last alive shows it. The safety net's
+  window checks read the latest clock the alives of the last minute show, so an alive
+  delayed on its way does not move the window's start back for them: the clamp errs by
+  asking for more, the net by resetting less, and where the two readings disagree a reset
+  is refused, not made. The net judges a recovery's start without
+  that minute, as cautiously as it would without it, and keeps that minute clear past its
+  own margin to the window's edge, since the recovery after a reset starts there once the
+  window has passed the checkpoint.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
   is the seed of a producer's first recovery, and the zero time clears it (a full
   snapshot). After `Connect` the zero time does nothing: what was set before it stays
@@ -545,18 +574,27 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   counted and warned, whichever of these ended the reset. It does not reset a
   subscription whose backlog reaches past the producer's stateful recovery window
   (its checkpoint of any enabled producer it receives is older than the start a
-  recovery could have, or lies within ten minutes of it, at most half the window,
-  since the window moves on before the recovery asked into the new queue): the
+  recovery could have, or lies within eleven minutes of it: ten, at most half the
+  window, since the window moves on before the recovery asked into the new queue, and
+  the one minute after the window's start where that recovery starts, at most a quarter
+  of the window): the
   recovery could not repeat what the reset would drop, so the subscription is
   logged as lagging (one WARN) and nothing is asked, until it catches up. The
-  margin is a margin, not a proof. The client's pending recovery timestamp
+  margin is a margin, not a proof. With a window of four minutes or less, those
+  eleven minutes are three quarters of the window (half of it plus a quarter), so a
+  subscription is reset only when its backlog of such a producer began within the
+  last quarter of the window before the producer's clock (15 seconds for a window of
+  a minute, 30 for two); an older one lags. So a subscription that is stale by such
+  a producer's own messages, older than the default limit of two minutes, lags.
+  The client's pending recovery timestamp
   does not count in that check, so one that stays does not keep the subscription
   lagging; but the recoveries the net asks for start at the earlier of it and the
   checkpoint, clamped to the window, and the last acceptance makes no reset when
-  the start of one of them lies within ten minutes of the window's start (at most
-  half the window), since what it replays before the checkpoint would be lost with
-  the queue. That holds only for a recovery that started before the subscription's
-  checkpoint when it was asked for, for the timestamp or another gap of the producer:
+  the start of one of them lies within those eleven minutes of the window's start,
+  since what it replays before the checkpoint would be lost with the queue. That
+  holds only for a recovery that started before the subscription's checkpoint when it
+  was asked for, for the timestamp or another gap of the producer (a timestamp
+  before the checkpoint counts wherever it lies against the recovery's start):
   one from the checkpoint covers what came after it, and what the subscription
   consumed while the API answered costs duplicates at most; one that started where
   the subscription was first found late is reset all the same, since what the queue's

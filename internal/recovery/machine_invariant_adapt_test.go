@@ -12,7 +12,10 @@ func laneGenuine(l *lane) bool { return l.genuine }
 func sessionStateSize(s *session) int {
 	n := len(s.replayed.episodes) + len(s.replayed.marks)
 	for _, l := range s.lanes {
-		n += len(l.held) + len(l.jumps)
+		n += len(l.held) + len(l.jumps) + len(l.lateAsked)
+		if l.gap != nil {
+			n += len(l.gap.asked)
+		}
 	}
 	return n
 }

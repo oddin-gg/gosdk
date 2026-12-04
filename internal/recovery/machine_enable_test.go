@@ -429,6 +429,7 @@ func TestReportedCancel_LastAcceptanceChecksNameADisabledAskedProducer(t *testin
 			// a recovery that started before the session's checkpoint, as a client's rewind does
 			a := f.m.session(sid(1)).pending.asked[pre]
 			a.after = f.now().Add(-3 * 24 * time.Hour)
+			a.netAfter = a.after
 			a.earlier = map[uuid.UUID]string{sid(1): "a client's rewind"}
 		}},
 	}

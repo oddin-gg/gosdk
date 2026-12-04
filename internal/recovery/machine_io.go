@@ -49,7 +49,7 @@ const (
 	// acceptance of the last recovery to the recovery asked into the new queue (the
 	// channel is closed and bound again, a producer that was in backoff asks later),
 	// during which the window moves on. It is a margin, not a proof; capped at half
-	// the producer's window.
+	// the producer's window. The net reserves edgeMargin past it (resetReserve).
 	resetWindowMargin = 10 * time.Minute
 )
 
