@@ -1296,16 +1296,16 @@ func TestSettingsOf_DeadlineForASnapshotCompleteIsNeverAboveTheMaximumRecoveryTi
 // window back from now; none asks for the full history.
 func TestManager_InitialSnapshotTimeNarrowsTheFirstRecovery(t *testing.T) {
 	r := newRig(t)
-	r.mgr.initialSnapshotTime = time.Hour
+	r.mgr.initialSnapshotTime = 30 * time.Minute // inside the producers' window of an hour
 	r.open()
 	s1 := uuid.New()
 	r.openSession(s1, types.AllMessageInterest)
 	before := r.clock.Now().Wall()
 	r.alive(liveID)
 	got := r.waitSnapshots(1)[0]
-	want := before.Add(-time.Hour).UnixMilli()
+	want := before.Add(-30 * time.Minute).UnixMilli()
 	if d := got.afterMillis - want; d < -2000 || d > 2000 {
-		t.Fatalf("first recovery after %d, want about now less an hour (%d)", got.afterMillis, want)
+		t.Fatalf("first recovery after %d, want about now less 30 minutes (%d)", got.afterMillis, want)
 	}
 }
 

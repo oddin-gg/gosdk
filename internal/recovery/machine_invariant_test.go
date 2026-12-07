@@ -36,6 +36,7 @@ var (
 	invariantSurvey  = flag.Bool("invariant.survey", false, "go on past a violation and list every rule each run breaks")
 	invariantEager   = flag.Bool("invariant.eager", false, "with -invariant.seed: the run with the eager safety net")
 	invariantClocks  = flag.Bool("invariant.clocks", false, "with -invariant.seed: the run with the producers' clocks off the SDK's")
+	invariantShort   = flag.Bool("invariant.short", false, "with -invariant.seed: the run with a stateful window of a few minutes")
 )
 
 // fixedSeeds run in CI.
@@ -47,15 +48,16 @@ var fixedSeeds = func() []int64 {
 	return seeds
 }()
 
-// Each seed runs four times: with the safety net as configured by default, and with an
+// Each seed runs eight times: with the safety net as configured by default, and with an
 // eager one (a stale limit of 40 s for a window of 20 s) that resets often, so that its
 // preflight recoveries meet refusals, lost channels and late lanes; each with the producers'
 // clocks the SDK's, and with each producer's clock off from the SDK's by a steady offset
-// (worldOptions.clocks).
+// (worldOptions.clocks); and each with the producers' stateful recovery window of three days,
+// which no gap outlives, and of a few minutes, which gaps outlive (worldOptions.shortWindow).
 func TestInvariant_RandomRuns(t *testing.T) {
 	switch {
 	case *invariantSeed != 0:
-		runSeed(t, *invariantSeed, worldOptions{eagerNet: *invariantEager, clocks: *invariantClocks})
+		runSeed(t, *invariantSeed, worldOptions{eagerNet: *invariantEager, clocks: *invariantClocks, shortWindow: *invariantShort})
 	default:
 		for _, seed := range fixedSeeds {
 			runSeedVariants(t, seed)
@@ -68,9 +70,11 @@ func TestInvariant_RandomRuns(t *testing.T) {
 
 func runSeedVariants(t *testing.T, seed int64) {
 	t.Helper()
-	for _, clocks := range []bool{false, true} {
-		runSeed(t, seed, worldOptions{clocks: clocks})
-		runSeed(t, seed, worldOptions{eagerNet: true, clocks: clocks})
+	for _, short := range []bool{false, true} {
+		for _, clocks := range []bool{false, true} {
+			runSeed(t, seed, worldOptions{clocks: clocks, shortWindow: short})
+			runSeed(t, seed, worldOptions{eagerNet: true, clocks: clocks, shortWindow: short})
+		}
 	}
 }
 
@@ -113,6 +117,9 @@ func runSeed(t *testing.T, seed int64, opts worldOptions) {
 	if opts.clocks {
 		name += " clocks"
 	}
+	if opts.shortWindow {
+		name += " short window"
+	}
 	t.Run(name, func(t *testing.T) { runWorld(t, seed, opts) })
 }
 
@@ -126,7 +133,8 @@ func runWorld(t *testing.T, seed int64, opts worldOptions) {
 			rules = append(rules, r)
 		}
 		slices.Sort(rules)
-		t.Logf("seed %d: %d messages owed, %d covered by a completed recovery", seed, w.owedSeen, w.owedCovered)
+		t.Logf("seed %d: %d messages owed, %d covered by a completed recovery, %d left out by one as outside the window",
+			seed, w.owedSeen, w.owedCovered, w.owedOutsideWindow)
 		if *invariantVerbose {
 			t.Log(w.stepList())
 		}
@@ -149,6 +157,14 @@ type worldOptions struct {
 	// either way; its own random source draws them, so the other runs of a seed are what
 	// they were without it.
 	clocks bool
+	// shortWindow runs the producers with a stateful recovery window of a few minutes (one,
+	// two, three or five), drawn by a random source of its own, so that the silences of the
+	// API, its refusals and the slow retries leave gaps older than the window: the clamp of a
+	// recovery's start to the window, the edge margin and the retry from where a recovery the
+	// session may hold asked are reached. In a clocks run one producer in three is ahead of the
+	// SDK by about its window, where a start before the window is asked for from the margin
+	// after the window's start, after the SDK's clock.
+	shortWindow bool
 }
 
 // ---- the model
@@ -250,6 +266,11 @@ type requestRecord struct {
 	requestedAt time.Time
 	delayOnly   bool
 	mono        time.Duration
+	// low is the start of the API's stateful window as the request went out, by the
+	// producer's clock; edgeRule says the oldest gap it covers began before it, so that it may
+	// skip the edge margin after low too.
+	low      time.Time
+	edgeRule bool
 }
 
 type world struct {
@@ -300,6 +321,15 @@ type world struct {
 	// skew is, by producer, how far its clock is ahead of the SDK's in a clocks run (behind
 	// for a negative one), drawn from a random source of its own.
 	skew map[int]time.Duration
+	// window is the producers' stateful recovery window.
+	window time.Duration
+	// lostReplays are, by session, the recoveries whose replay, all of it or a part, went
+	// with a lost queue or was sent while the session's queue was not bound, by request id:
+	// the session misses what they sent from their start (rule 16).
+	lostReplays map[*mSession]map[int]*requestRecord
+	// owedOutsideWindow counts the owed messages a completed recovery left out because they
+	// lay before the window, or in the edge margin after it for a gap older than the window.
+	owedOutsideWindow int
 }
 
 type resetTodo struct {
@@ -326,12 +356,26 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 		lastDelayOnly: map[int]time.Duration{}, lastGenuine: map[laneKey]time.Duration{},
 		calmDelay: map[laneKey][]time.Duration{}, prevLanes: map[laneKey]laneSnap{}, broken: map[string]string{},
 		statusCount: map[int]int{}, statusAt: map[int]time.Duration{},
-		skew: map[int]time.Duration{},
+		skew: map[int]time.Duration{}, lostReplays: map[*mSession]map[int]*requestRecord{},
+		window: statefulWindow * time.Minute,
 	}
 	if opts.clocks {
 		clockRnd := rand.New(rand.NewSource(seed ^ 0x5eed))
 		for _, p := range []int{pre, live} {
 			w.skew[p] = time.Duration(clockRnd.Intn(81)-40) * time.Second
+		}
+	}
+	if opts.shortWindow {
+		// a random source of its own, so the other runs of a seed are what they were without it
+		windowRnd := rand.New(rand.NewSource(seed ^ 0x3a11))
+		w.window = time.Duration([]int{1, 2, 3, 5}[windowRnd.Intn(4)]) * time.Minute
+		for _, p := range []int{pre, live} {
+			if opts.clocks && windowRnd.Intn(3) == 0 {
+				// ahead of the SDK by about the window: from the window less the margin to the
+				// window and half a minute more
+				margin := modelEdgeMargin(w.window)
+				w.skew[p] = w.window - margin + time.Duration(windowRnd.Int63n(int64(margin+30*time.Second)))
+			}
 		}
 	}
 	if w.opts.steps == 0 {
@@ -341,7 +385,7 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 	if opts.eagerNet {
 		settings.staleLimit, settings.staleWindow = 40*time.Second, 20*time.Second
 	}
-	w.f = newFeedWith(t, settings, statefulWindow)
+	w.f = newFeedWith(t, settings, int(w.window/time.Minute))
 	w.f.out.onRequest = w.onRequest
 	w.f.out.onReset = func(id uuid.UUID, number uint64) {
 		for _, s := range w.sess {
@@ -523,17 +567,35 @@ func (w *world) seeCompletions() {
 		if r == nil {
 			continue
 		}
+		margin := modelEdgeMargin(w.window)
 		for _, s := range w.sess {
 			if !s.markers[id] {
 				continue
 			}
 			s.owed = slices.DeleteFunc(s.owed, func(o *owedItem) bool {
-				covered := o.producer == r.producer && !o.gen.Before(r.after) && !o.gen.After(r.requestedAt)
-				if covered {
-					w.owedCovered++
+				if o.producer != r.producer || o.gen.After(r.requestedAt) {
+					return false
 				}
-				return covered
+				if !o.gen.Before(r.after) {
+					w.owedCovered++
+					return true
+				}
+				// before the recovery's start: lost to the window when it lay before the window's
+				// start, or in the margin after it for a gap older than the window; any other one
+				// stays owed, and rule 1 finds it once its lane's start has passed it
+				if o.gen.Before(r.low) || (r.edgeRule && o.gen.Before(r.low.Add(margin))) {
+					w.owedOutsideWindow++
+					return true
+				}
+				return false
 			})
+			// what the session lost of the replays of the producer is reached, or rule 16 found
+			// at this recovery's request that it starts past it
+			for xid, x := range w.lostReplays[s] {
+				if x.producer == r.producer {
+					delete(w.lostReplays[s], xid)
+				}
+			}
 		}
 	}
 }
@@ -639,6 +701,9 @@ func (w *world) loseQueue(s *mSession, why string) {
 		if it.kind == kindLive && !w.disabledSince(it.producer, it.enq) {
 			s.owed = append(s.owed, &owedItem{s: s, producer: it.producer, gen: it.gen, enq: it.enq, seq: it.seq, lostWithQueue: true, due: true, dueAt: w.step})
 			lost++
+		}
+		if it.kind == kindReplay && !w.disabledSince(it.producer, it.enq) {
+			w.loseReplay(s, it.request)
 		}
 		w.leaveQueue(s, it)
 	}
@@ -876,7 +941,7 @@ func (w *world) onRequest(c snapshotRequest) {
 		}
 	}
 	w.requests[c.requestID] = r
-	w.checkPoints(c.producerID, "the recovery "+strconv.Itoa(c.requestID), c.after)
+	w.checkRequestStart(c, r, tr, a)
 	var sessions []*mSession
 	for _, s := range w.sess {
 		if a.awaited[sid(s.n)] {
@@ -885,6 +950,110 @@ func (w *world) onRequest(c snapshotRequest) {
 	}
 	w.note("request %d of %d from %s (delay only %v)", c.requestID, c.producerID, fmtTime(c.after), r.delayOnly)
 	w.answers = append(w.answers, pendingAnswer{at: w.step + w.rnd.Intn(3), id: c.requestID, producer: c.producerID, fate: w.fate(), sessions: sessions})
+}
+
+// modelEdgeMargin is how far past the window's start a recovery of a gap older than the
+// window may start: a minute, at most a quarter of the window.
+func modelEdgeMargin(window time.Duration) time.Duration { return min(time.Minute, window/4) }
+
+// checkRequestStart checks where a recovery starts against the API's stateful window as the
+// producer's clock places it as the request goes out (the alives of the model are on time,
+// so the machine's readings of that clock are exact):
+//
+//   - rule 12, no point ahead: the start lies after neither the producer's clock nor the SDK's,
+//     but for a producer ahead of the SDK by about its window or more, whose start before the
+//     window may lie up to the margin after the window's start, which is after the SDK's clock;
+//   - rule 15, no start before the window: the API refuses one;
+//   - rule 14, no skip inside the window: the start lies after neither the start of a gap it
+//     covers that began inside the window, nor a start inside the window of a recovery that a
+//     gap it covers asks for again (gap.asked); the edge margin applies to a gap that began
+//     before the window alone;
+//   - rule 16, no skip of a lost replay: the start lies after no start inside the window of a
+//     recovery whose replay a session lost with its queue, or was sent while the session's
+//     queue was not bound, that no completed recovery has reached the session since, and that
+//     lies at or after the start of the session's gap the request covers: the machine must
+//     have kept that start for the gap, whatever path lost the replay. One that started before
+//     the gap repeated what the session had taken live then (the model's replays carry no
+//     messages of their own: a session's live messages are what rule 1 counts).
+func (w *world) checkRequestStart(c snapshotRequest, r *requestRecord, tr *track, a *active) {
+	m := w.f.m
+	// a completion that made the machine ask for this recovery, handled in the same fact, is
+	// in the log already: what it reached counts
+	w.seeCompletions()
+	sdkNow, producerNow := w.f.now(), w.producerClock(c.producerID)
+	r.low = producerNow.Add(-w.window)
+	margin := modelEdgeMargin(w.window)
+	oldest := m.oldestGap(tr)
+	r.edgeRule = !oldest.IsZero() && oldest.Before(r.low)
+	if c.after.IsZero() {
+		return
+	}
+	what := "the recovery " + strconv.Itoa(c.requestID)
+	if edge := r.low.Add(margin); edge.After(sdkNow) {
+		// a producer ahead by about its window: capped at the SDK's clock, a start before the
+		// window would stay before it
+		if c.after.After(earlierOf(producerNow, edge)) {
+			w.fail("12 no point ahead", "%s of %d, %s, is after the producer's clock and the margin after its window's start, %s", what, c.producerID, fmtTime(c.after), fmtTime(edge))
+		}
+	} else {
+		w.checkPoints(c.producerID, what, c.after)
+	}
+	if c.after.Before(r.low) {
+		w.fail("15 no start before the window", "%s of %d starts at %s, before the window's start %s", what, c.producerID, fmtTime(c.after), fmtTime(r.low))
+	}
+	inside := func(g *gap, whose string) {
+		if g == nil || g.seq > a.covers {
+			return
+		}
+		if !g.from.Before(r.low) && c.after.After(g.from) {
+			w.fail("14 no skip inside the window", "%s of %d starts at %s, past the start %s of %s, inside the window from %s",
+				what, c.producerID, fmtTime(c.after), fmtTime(g.from), whose, fmtTime(r.low))
+		}
+		for _, at := range g.asked {
+			// one before the gap's own start asked for what the session had: no need of it
+			if !at.Before(r.low) && !at.Before(g.from) && c.after.After(at) {
+				w.fail("14 no skip inside the window", "%s of %d starts at %s, past %s, where a recovery %s asks for again started, inside the window from %s",
+					what, c.producerID, fmtTime(c.after), fmtTime(at), whose, fmtTime(r.low))
+			}
+		}
+	}
+	inside(tr.gap, "the producer's gap")
+	inside(tr.rewind, "the client's rewind")
+	for _, s := range m.sessions {
+		if l := s.lane(c.producerID); l != nil {
+			inside(l.gap, "the gap of session "+s.id.String())
+		}
+	}
+	for _, s := range w.sess {
+		ms := m.session(sid(s.n))
+		if !a.awaited[sid(s.n)] || ms == nil {
+			continue
+		}
+		l := ms.lane(c.producerID)
+		if l == nil || l.gap == nil || l.gap.seq > a.covers {
+			continue
+		}
+		for _, x := range w.lostReplays[s] {
+			// a replay that started before the lane's gap repeated what the session had taken
+			// live before that gap began: no need of it
+			if x.producer == c.producerID && !x.after.IsZero() && !x.after.Before(r.low) && !x.after.Before(l.gap.from) && c.after.After(x.after) {
+				w.fail("16 no skip of a lost replay", "%s of %d starts at %s, past %s, where recovery %d started, whose replay session %d lost, inside the window from %s",
+					what, c.producerID, fmtTime(c.after), fmtTime(x.after), x.id, s.n, fmtTime(r.low))
+			}
+		}
+	}
+}
+
+// loseReplay notes that the session lost what the recovery sent, or a part of it.
+func (w *world) loseReplay(s *mSession, id int) {
+	x := w.requests[id]
+	if x == nil {
+		return
+	}
+	if w.lostReplays[s] == nil {
+		w.lostReplays[s] = map[int]*requestRecord{}
+	}
+	w.lostReplays[s][id] = x
 }
 
 // takeInEvents gives the event recoveries the machine sent their fates.
@@ -944,6 +1113,10 @@ func (w *world) api() {
 			w.call(func() { w.f.m.answered(a.id, nil) })
 			n := w.rnd.Intn(5)
 			for _, s := range a.sessions {
+				if !s.bound && n > 0 && !w.disabled[a.producer] {
+					// what it sends goes nowhere
+					w.loseReplay(s, a.id)
+				}
 				for range n {
 					w.enqueue(s, qItem{kind: kindReplay, producer: a.producer, gen: w.f.now().Add(-time.Hour), request: a.id})
 				}
@@ -1143,7 +1316,10 @@ func (w *world) markDue(s *mSession) {
 // ---- what must hold
 
 // checkOwed: every live message a queue dropped is covered by a completed recovery, or a
-// start the machine keeps for its lane is at or before it, once it is due.
+// start the machine keeps for its lane is at or before it, once it is due. A completed
+// recovery leaves out what lay before the window's start as it was asked for, and, for a gap
+// older than the window, what lay in the edge margin after it (seeCompletions): the API holds
+// nothing of the first, and the second is the documented cost of such a gap.
 func (w *world) checkOwed() {
 	m := w.f.m
 	for _, s := range w.sess {

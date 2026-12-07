@@ -294,7 +294,7 @@ func TestNet_WindowCheckReadsTheStartTheResetsLossUses(t *testing.T) {
 	l := laneOf(f.feed, 1, pre)
 	edge, _ := f.m.windowStart(f.m.byID[pre])
 	// a completion after its last take moved the checkpoint on from inside the margin
-	l.jump(f.m.mono() + time.Second)
+	l.jump(f.m.mono()+time.Second, time.Time{}, false)
 	l.jumps[len(l.jumps)-1].from = edge.Add(time.Minute)
 	f.clock.advance(2 * time.Second)
 	expect(t, l.start().After(edge.Add(resetWindowMargin)), true, "the lane's start is well inside the window")

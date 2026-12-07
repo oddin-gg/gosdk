@@ -1301,7 +1301,7 @@ func TestNet_LateStartInsideTheMarginOfTheWindowEdgeDoesNotStopTheReset(t *testi
 			expect(t, f.calls() > asked, true, "a recovery after the reset")
 			want := late
 			if edgeNow, _ := f.m.windowStart(f.m.byID[pre]); edgeNow.After(want) {
-				want = edgeNow
+				want = edgeNow.Add(windowEdgeMargin)
 			}
 			expectTime(t, f.lastSnapshot(pre).after, want, "the recovery after the reset starts at the late start, clamped to the window")
 		})

@@ -839,7 +839,7 @@ This means a slow or stalled consumer applies backpressure all the way to the br
 
 - `WithAMQPPrefetch(n int)` — broker-side prefetch. Default 1000, accepted range 0..65535 (AMQP carries the count as uint16).
 - `WithSubscriptionBuffer(n int)` — internal channel buffer. Default 256, max 2^20.
-- `WithStaleMessageLimit(d)` / `WithStaleMessageWindow(d)` — the safety net's thresholds: a subscription whose live messages stay older than the limit (default 2 min, > 10 s, ≤ 24 h) for the window (default 1 min, ≥ 1 s, ≤ 24 h) has its AMQP channel replaced once the recoveries asked for first, one for every enabled producer it receives, are accepted. The net starts only when every one of those producers can be asked for now: one that is silent, in backoff, mid-recovery, has a gap open or is held back by another subscription's missing queue holds it back, and a recovery of the net's that ends before the reset cancels it. Only a refusal, a timeout, a disabled producer and the checks at the last acceptance count as failures of the net's (counter and one warning with the reason); a recovery given up, the subscription's own `snapshot_complete` and a lost queue or connection cancel without counting, the loss without the backoff too. A disabled producer among those asked is the reason reported, with the count, on every path that cancels with the backoff. A reset drops up to `WithAMQPPrefetch` prefetched messages, which the recovery repeats. A subscription whose backlog (its checkpoint of an enabled producer) reaches past the producer's stateful recovery window, or within ten minutes of its edge (at most half the window), is not reset (the recovery could not repeat what the reset would drop) but logged as lagging. The client's pending recovery timestamp is not part of that check; but the last acceptance makes no reset when the start of a recovery the net asked for (the earlier of that timestamp and the checkpoint, clamped) lies within ten minutes of the window's start, and the recoveries finish on the existing queue.
+- `WithStaleMessageLimit(d)` / `WithStaleMessageWindow(d)` — the safety net's thresholds: a subscription whose live messages stay older than the limit (default 2 min, > 10 s, ≤ 24 h) for the window (default 1 min, ≥ 1 s, ≤ 24 h) has its AMQP channel replaced once the recoveries asked for first, one for every enabled producer it receives, are accepted. The net starts only when every one of those producers can be asked for now: one that is silent, in backoff, mid-recovery, has a gap open or is held back by another subscription's missing queue holds it back, and a recovery of the net's that ends before the reset cancels it. Only a refusal, a timeout, a disabled producer and the checks at the last acceptance count as failures of the net's (counter and one warning with the reason); a recovery given up, the subscription's own `snapshot_complete` and a lost queue or connection cancel without counting, the loss without the backoff too. A disabled producer among those asked is the reason reported, with the count, on every path that cancels with the backoff. A reset drops up to `WithAMQPPrefetch` prefetched messages, which the recovery repeats. A subscription whose backlog (its checkpoint of an enabled producer) reaches past the producer's stateful recovery window, or within eleven minutes of its edge (ten, at most half the window, plus the one minute after the window's start where the recovery after the reset starts, at most a quarter of the window; with a window of four minutes or less that is three quarters of the window, and a backlog of such a producer is reset only when it began within the last quarter of the window before the producer's clock, 15 seconds for a window of a minute), is not reset (the recovery could not repeat what the reset would drop) but logged as lagging. The client's pending recovery timestamp is not part of that check; but the last acceptance makes no reset when the start of a recovery the net asked for (the earlier of that timestamp and the checkpoint, clamped) lies within those eleven minutes of the window's start, and the recoveries finish on the existing queue.
 - A session drops every delivery of a producer the client has disabled and acks it, so a recovery's messages and its `snapshot_complete` that arrive then never reach the client. The session tells the recovery actor, once per request for the messages (the ones that carry a request id; a live message says nothing) and always for the `snapshot_complete`, which is followed by the completion as usual; the recovery then does not count as delivered to that session, and this is acted on when the machine handles the report, not when the recovery ends: the session's lane gets, at once, a gap that starts at the earliest of where the recovery started (a full snapshot, the zero time, is the earliest), where the producer's own gap started if the recovery covered it, and where the session's own gap started, merged with the one it had (the reset's mark and where a loss began are kept, a pending reset's mark is cleared), with a number later than anything the recovery covers; the session is taken out of the recovery, which no longer waits for its `snapshot_complete` (its own marker, a duplicate or a lost channel then change nothing for it, a reset of its own that asked for the recovery is cancelled, and when it was the last one awaited the recovery ends as when the last one closes, counting no failure); the checkpoint does not move; an enabled producer is put down for the gap (a producer disabled at the report is put down once it is enabled: at its next alive, before any request of it, or at the first tick, so it is never asked for again while it says it is up) and asked for again once it can be (no failure, no backoff), up when that one completes; with several sessions only those that dropped it keep a gap. A report handled after the recovery already ended without reaching the session (its channel lost, its deadline, a refusal) leaves the same gap: the recovery keeps, after it ends, where a session that dropped it asks again from and which sessions it had not reached, until a later recovery of the producer reaches that session (its `snapshot_complete`), which gave it the same state as of a later time; a report after that changes nothing. A recovery or event recovery that a session was taken out of is remembered however it ends, so what it still has on its way puts off the deadline of the one asked after it. The producer's own gap, when the dropped recovery covered it, is a loss of the session's lane from then on: a start the client sets for a producer that has not recovered yet never moves the gap past it. An event recovery ends for that session at once: the sessions still awaited go on, and with none left it ends as failed. A report counts only from a session still open that has not yet supplied its `snapshot_complete` for that request, also while the session's reset is under way: its gap then goes back to where the dropped recovery began, and the reset's gap merges with it. The recovery actor queues a report only for a request of that producer it still remembers, in flight or ended, and only one per session and request (a request that was never asked for, is forgotten or is another producer's is dropped at admission); the session remembers the last eight request ids it reported per producer. A producer that is down when its gap ends while the client has it disabled (a session closed, a request refused, or a completion the machine handles after the client disabled it) is left as it is then; once the client enables it again, the tick after the first alive received since then that says subscribed brings it up, if nothing is missing (no gap open, no recovery in flight, a recovery that completed before, no session processing it late); an alive that says unsubscribed keeps it down. The producer manager counts each change of a producer's enabled state (its enable epoch); an alive carries the epoch the session read in one reading with the enabled check that let it through, and the tick's bring-up counts only an alive of the producer's current epoch, so a disabling nobody in the machine saw still voids the alives before it. After a disable shorter than the producer inactivity limit (20 seconds by default), a producer enabled again waits about an alive interval and a tick; after a longer one the tick goes down for "no alive for too long" and asks for a recovery from its last subscribed alive. A recovery that completes brings the producer up as before, whatever the alive that asked for it said. A tick of the recovery actor first handles the essential facts already queued when it fired, and only those, so a deadline is not judged before a report of dropped messages that was waiting; a close signalled meanwhile stops that drain, and the tick is then not handled.
 - The "slow consumer" situation emits a `slog.Warn` once per detection window if the buffer stays full for >5s — observability, not action.
 
@@ -1081,7 +1081,52 @@ alive stamped ahead moves no point forward; the cost is a recovery that repeats 
 the lead of a producer whose clock is steadily ahead, and one whose clock every alive of
 the last minute shows ahead by more than its stateful recovery window is asked for from
 the window's start as the earliest of them places it (`track.earliestNow`), which then
-lies after the SDK's clock; one alive stamped ahead places no such start by itself. An alive with no positive timestamp, or stamped more than a
+lies after the SDK's clock; one alive stamped ahead places no such start by itself. The
+clamp to the window reads that same earliest clock (`machine.after`), so the last alive
+stamped ahead does not move the window's start forward: a gap inside the window is asked
+for from where it began, not from the cap. That earliest clock
+reads early by the transit of an alive that was delayed, and the API refuses a start
+before its window, so retries clamped to the window's start read so would keep failing
+while delayed alives keep arriving: a start before the window's start is clamped to the
+window's start plus `edgeMargin` (`windowEdgeMargin`, one minute, at most a quarter of the
+window), which is not capped: it lies before the producer's now as the cap places it, but
+for a producer ahead by about its window or more, where the cap at the SDK's clock would
+ask from before the window. The clamp decides on the oldest gap's start against the window's
+start, not on the margin after it: a gap that began inside the window keeps its start,
+however near the edge, a producer ahead by about its window included, since moving it would
+skip what the API still holds and the snapshot_complete would close the gap over it; one
+older than the window loses up to the margin at its edge, and no more than that: the
+clamped start goes no later than the earliest start inside the window, by the reading the
+clamp takes, of the producer's gap, the client's rewind and the lanes' gaps, and of the
+recoveries a lane's gap asks for again (`machine.earliestInWindow`). A gap that asks again
+for the messages of recoveries a lane may have held keeps where each of them asked from
+(`gap.asked`, a set of `starts`, at most `maxStarts`, 8; a lane's gap alone has them): the
+edge, a moment on, would skip the start of what that recovery sent, and an earlier start
+that has left the window hides none of the later ones. The starts a lane may hold (`machine.heldAsked`) are those of the
+recovery in flight, of the recoveries that ended without reaching the session
+(`ended.undelivered`), and of the completions whose jump the lane keeps and that the start
+reaches back past (`jump.asked`). A dropped recovery's gap takes its start
+(`retryWhatWasDropped`); a lost queue's gap the starts the lane may hold and the late start's;
+a late start (`lane.lateAsked`) the starts the lane may hold as it is set or moved back, and
+the start of every recovery that ends while it is kept (`machine.lateOverRecovery`), and gives
+them to the gap it goes into (the delay gap, a lost queue's, the net's, and back from a gap it
+takes back). A start the lane did not need costs a repeat, never a skip.
+A start within the delay of an alive delayed in transit of the window's true start goes
+out unclamped and is refused. A refusal says the start was likely too early, so once a
+recovery of the producer's failures in a row has failed at the request (`track.refused`, set
+in `machine.failed`; any error of the request call counts, a 503, a 429 or a network error
+among them, as the error is not parsed), its re-issues read the window's start on the
+latest clock of the minute (`track.latestNow`), the reading that errs toward the API's
+window, but no more than `edgeMargin` later than the earliest reading: with an alive on time
+in the minute and one delayed by up to the margin, the first re-issue asks from the margin
+after the window's true start. The first request of a streak keeps the earliest reading,
+which an alive stamped ahead does not move; `track.rearm` (a completion, an alive after the
+producer went inactive, a producer up with nothing missing) and a failure with no gap left
+clear the flag. One refusal is the cost; with an alive stamped ahead in the minute, the
+re-issues after a failure read the window's start up to the margin later than the earliest
+clock places it, whatever that alive's lead: a gap inside the window by less than twice
+the margin loses up to that much, one older than it up to the margin more. The net still judges
+a recovery's start without the margin (`active.netAfter`), on the reading the clamp took. An alive with no positive timestamp, or stamped more than a
 day behind the SDK's clock (`farBehind`, `clockSample`) and the producer's clock as the last
 alive taken showed it, moved by any step of the SDK's clock since, is no clock
 (`farClocks.clock`): the actor refuses it where it comes in, counts it and logs a warning
@@ -1094,9 +1139,23 @@ put or one that jumps is still refused. The alive channel follows the clocks of 
 at most (`farClocksKept`); a further one is judged by `clockSample` alone, and one whose every
 alive is refused is silent to the SDK. The machine takes the alives the actor hands over for
 clocks; `machine.alive`, the entry the tests drive without the actor, judges them by a gate of
-its own. Ages, lateness, the safety net and
+its own. Ages, lateness and
 the order of messages against a request read `producerNow`, the last alive's offset, as
-before. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
+before. The net's window checks (`windowStart`) read the latest clock the alives of the
+last minute show (`track.latestNow`, the counterpart of `earliestNow`): the last alive's
+alone, delayed in transit, would read the window's start early and pass a reset whose
+follow-up, clamped once on-time alives place the start where it is, skips the first
+seconds after the checkpoint. So each side errs the safe way, the clamp by asking for
+more, the net by resetting less; it places the window's start no earlier than the clamp
+does, and where the two readings disagree a reset is refused, never made.
+The net judges a recovery's start without the margin (`active.netAfter`, read by
+`earlierThanCheckpoints` and `askedFromTheWindowEdge`), so the margin makes none of its
+checks less cautious; and both window checks (`producerOutsideWindow`,
+`askedFromTheWindowEdge`) reserve the margin past their own (`resetReserve`), as the
+recovery after a reset starts there. A client's rewind earlier than the session's
+checkpoint at the request is named over the session's own late start, before or after
+the start as it went out (`active.after`), so the late start's exemption at the last
+acceptance never covers a rewind the recovery replays. A lane takes the client's start capped at `pointNow` (`seed`), and what the lanes
 hold after `pointNow` is lowered to it at the producer's first alive, when its clock is
 known (`holdLanesAt`), so a start in the producer's future is never kept; until the first
 recovery of the producer is asked for, an alive that places the producer's clock at the
@@ -1290,10 +1349,10 @@ is achieved structurally instead:
   as everywhere else in the machine; at most one such recovery follows each completion
   plus the window (about one a minute), and one inside the window waits for the backoff.
 - **The asked-start check at the last acceptance.** A recovery the net asked for whose
-  start (`a.after`) lies within the margin of the window's edge at the last acceptance
+  start (`a.netAfter`) lies within the reserve (`resetReserve`) of the window's edge at the last acceptance
   cancels the reset, but only one that started before the session's checkpoint when it
   was asked for (`a.earlier`, recorded per awaiting session by `earlierThanCheckpoints`:
-  a client's rewind, or an earlier gap of the producer). One from the checkpoint covers
+  a client's rewind earlier than the checkpoint, or an earlier gap of the producer). One from the checkpoint covers
   what came after it; one from where the session was first found late is reset all the
   same, as the window check at the start leaves the late start out. The recoveries that
   then finish clear the client's timestamp once they complete; a recovery that fails or is given up keeps it.
