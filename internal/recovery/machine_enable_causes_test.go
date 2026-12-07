@@ -300,3 +300,31 @@ func TestUpAfterDisabled_AliveReceivedBeforeADisablingAndHandledAfterItDoesNotCo
 	expectDown(t, f, live, false, "the live producer at the tick after an alive of its epoch")
 	expectCalls(t, f, live, 2, "recoveries: the first and the disabled period's")
 }
+
+// An unsubscribed alive received before the client disabled and enabled the producer twice,
+// and handled after (the actor was behind), opens the producer's gap from its last subscribed
+// alive all the same: the enable epoch tells a subscribed alive of an earlier epoch from one of
+// this, and no number of changes since makes an unsubscribed one count for less. The recovery
+// asks from that alive, before the session's checkpoint, which the disabled periods' gaps start
+// from.
+func TestDisabledPeriod_AnUnsubscribedAliveReceivedBeforeSeveralChangesAndHandledAfterThemOpensTheGapFromTheLastSubscribedAlive(t *testing.T) {
+	f, cp := disabledPeriodFeed(t)
+	safe := f.m.byID[live].safePoint
+	expect(t, cp.After(safe), true, "the checkpoint is past the last subscribed alive")
+	received := f.cat.enableEpoch(live)
+	for range 2 {
+		f.cat.setDisabled(live, true)
+		f.clock.advance(time.Second)
+		f.cat.setDisabled(live, false)
+		f.clock.advance(time.Second)
+	}
+	expect(t, f.cat.enableEpoch(live), received+4, "enable epoch changes since the alive")
+	f.m.aliveOfEpoch(live, f.now(), f.now(), f.stamp(), false, received)
+	g := f.m.byID[live].gap
+	if g == nil {
+		t.Fatal("the unsubscribed alive opened no gap of the producer's")
+	}
+	expectTime(t, g.from, safe, "the producer's gap starts at the last subscribed alive")
+	expectCalls(t, f, live, 2, "recoveries: the first and the one of the gaps")
+	expectTime(t, f.lastSnapshot(live).after, safe, "the recovery starts at the last subscribed alive")
+}
