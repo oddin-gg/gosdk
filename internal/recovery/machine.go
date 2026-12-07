@@ -1148,8 +1148,14 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		// back to the producer's clock at the reading it was placed at, as this alive and
 		// those before it place it
 		m.clockLanes(t)
+	}
+	if !t.everRecovered {
 		// and nothing a lane holds is after the producer's clock at a disable read before
-		// this producer's first alive: what the sessions dropped came after it
+		// this producer's first alive: what the sessions dropped came after it. Unlike the
+		// starts above, a recovery in flight does not end it: the first alive may have placed
+		// the disable at the SDK's clock and asked at once, and the alive that shows the
+		// producer's clock moves it back before the start that was asked from, the gap with
+		// it (uncover), for the recovery that follows to ask for what lies between
 		m.clockDisable(t)
 	}
 	markAt = earlierOf(markAt, point)
@@ -1890,10 +1896,12 @@ func (m *machine) holdLanesAt(t *track, point time.Time) {
 		}
 		lower(&l.checkpoint)
 		if l.gap != nil {
+			from := l.gap.from
 			lower(&l.gap.from)
 			if l.gap.fromLate {
 				lower(&l.gap.lateFrom)
 			}
+			m.uncover(t, l.gap, from)
 		}
 		if l.hasLoss {
 			lower(&l.lossFrom)
@@ -1901,6 +1909,16 @@ func (m *machine) holdLanesAt(t *track, point time.Time) {
 		if l.lateSet {
 			lower(&l.lateFrom)
 		}
+	}
+}
+
+// uncover renumbers the gap whose start went back from was, when it is now before where the
+// recovery in flight asked from: the recovery covers what lies after its start, not what the
+// gap now reaches back to, so the gap outlives it and the next recovery asks for the rest.
+func (m *machine) uncover(t *track, g *gap, was time.Time) {
+	if a := t.active; a != nil && g.seq <= a.covers && g.from.Before(was) && g.from.Before(a.after) {
+		m.gapSeq++
+		g.seq = m.gapSeq
 	}
 }
 
