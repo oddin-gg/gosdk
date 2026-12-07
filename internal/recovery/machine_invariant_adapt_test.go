@@ -25,12 +25,23 @@ func sessionStateSize(s *session) int {
 // sessions' closures), each followed by a look at the lanes that have turned quiet, with
 // the resume points published after each, as the actor publishes them.
 func closeWithSamplesQueued(m *machine, facts []fact, closing []func()) {
+	var stale []fact
 	for _, f := range facts {
-		m.sampleAtClose(f)
+		if m.sampleAtClose(f) {
+			stale = append(stale, f)
+		}
 	}
 	m.publishResumePoints()
 	for _, fn := range closing {
 		fn()
+		// the samples that met a stale clock offset are read again, as the actor does
+		again := stale
+		stale = nil
+		for _, f := range again {
+			if m.sampleAtClose(f) {
+				stale = append(stale, f)
+			}
+		}
 		m.publishResumePoints()
 		m.quietLanesAtClose()
 		m.publishResumePoints()

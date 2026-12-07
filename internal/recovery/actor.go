@@ -83,6 +83,9 @@ type recoveryActor struct {
 	// signalled, before it handled them: the close reads them with those still queued.
 	// Only the actor's goroutine touches it.
 	takenAtClose []fact
+	// staleAtClose are the samples read at the close that met a stale clock offset of their
+	// producer: read again after each essential fact the close handles, an alive among them.
+	staleAtClose []fact
 
 	// openAlives is, per producer, the last alives fact queued for it, and otherSeq
 	// counts the essential facts that are not alives: an alive joins its producer's
@@ -968,6 +971,9 @@ func (a *recoveryActor) publishResumePoints(f fact) {
 // open its lanes' gaps. The requests nobody has answered yet are refused, the machine is
 // closed, and nothing posted after is taken.
 //
+// A sample that meets a stale clock offset of its producer is read again after each fact
+// handled, a fresh alive among them (rereadStaleSamplesAtClose).
+//
 // Every way out of the close passes the looks: with all the facts handled, the last look
 // follows the last fact; with facts left, the ones handled were each followed by one, and an
 // alive left takes the point back as handling it and the look after it would have; with the
@@ -1048,6 +1054,7 @@ func (a *recoveryActor) finishEssential(pending []fact) []fact {
 		}
 		a.handle(f)
 		pending[i] = nil
+		a.rereadStaleSamplesAtClose()
 		a.guard(func() {
 			a.machine.quietLanesAtClose()
 			a.machine.publishResumePoints()
@@ -1066,6 +1073,7 @@ func (a *recoveryActor) closeMachine() {
 		(<-a.commands).reply <- recoverEventReply{err: ErrManagerClosed}
 	}
 	a.readSamplesAtClose()
+	a.rereadStaleSamplesAtClose()
 	a.essentialMu.Lock()
 	clear(a.openAlives)
 	a.essentialMu.Unlock()
@@ -1084,14 +1092,34 @@ func (a *recoveryActor) closeMachine() {
 // takes a resume point back (machine.sampleAtClose), and publishes the points.
 func (a *recoveryActor) readSamplesAtClose() {
 	for _, f := range a.takenAtClose {
-		a.guard(func() { a.machine.sampleAtClose(f) })
+		a.readSampleAtClose(f)
 	}
 	a.takenAtClose = nil
 	for len(a.samples) > 0 {
-		f := <-a.samples
-		a.guard(func() { a.machine.sampleAtClose(f) })
+		a.readSampleAtClose(<-a.samples)
 	}
 	a.guard(a.machine.publishResumePoints)
+}
+
+// readSampleAtClose reads a sample for a late delivery, and keeps it for another look when its
+// producer's clock offset is stale (machine.sampleAtClose).
+func (a *recoveryActor) readSampleAtClose(f fact) {
+	a.guard(func() {
+		if a.machine.sampleAtClose(f) {
+			a.staleAtClose = append(a.staleAtClose, f)
+		}
+	})
+}
+
+// rereadStaleSamplesAtClose reads again the samples that met a stale clock offset: a fresh
+// alive handled since makes it fresh, and the sample, queued ahead of the alive, is judged by
+// it.
+func (a *recoveryActor) rereadStaleSamplesAtClose() {
+	stale := a.staleAtClose
+	a.staleAtClose = nil
+	for _, f := range stale {
+		a.readSampleAtClose(f)
+	}
 }
 
 // guard runs fn, counting a panic as a failed fact instead of ending the actor.
