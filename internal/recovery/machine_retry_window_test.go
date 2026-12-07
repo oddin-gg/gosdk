@@ -553,3 +553,53 @@ func TestDelay_FirstLateHeldAliveAfterAClampedCompletionAsksAgainFromWhereItAske
 	expect(t, again.requestID != clamped.requestID, true, "the delay recovery")
 	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
 }
+
+// onTimeLive has session n take an on-time live message of the producer every second for
+// total, the producers' alives on the alive channel as they come: the lane is on time, so
+// nothing but a loss opens its gap.
+func onTimeLive(f *feed, total time.Duration, n int) {
+	for range int(total / time.Second) {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.alive(pre)
+			f.alive(live)
+			f.sessionAlive(n, pre)
+		}
+		f.live(n, live, 0)
+		f.m.tick()
+	}
+}
+
+// The session's queue is lost while the clamped recovery is in flight, accepted, and the
+// session is on time, so its lane has no gap of its own before the loss: the recovery given up
+// for the loss asks again, once the queue is back ten seconds later, from where the clamped one
+// asked, not from the edge as it is then.
+func TestMachine_AQueueLostOnTimeWhileAClampedRecoveryIsInFlightAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	onTimeLive(f, 10*time.Second, 1)
+	f.lost(1)
+	aliveChannelOnly(f, 10*time.Second)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// The connection is lost while the clamped recovery is in flight, accepted, and the session
+// is on time: the recovery is given up before the lanes lose their queues, and asks again,
+// once the connection is back ten seconds later, from where the clamped one asked, not from
+// the edge as it is then.
+func TestMachine_TheConnectionLostWhileAClampedRecoveryIsInFlightAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	onTimeLive(f, 10*time.Second, 1)
+	f.connectionDown()
+	aliveChannelOnly(f, 10*time.Second)
+	f.m.connectionUp()
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
