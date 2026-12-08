@@ -653,6 +653,7 @@ func TestEndpointOf(t *testing.T) {
 		"/descriptions/en/markets/1/variants/od:dyn:1":       apipolicy.EndpointVariant,
 		"/descriptions/en/match_status":                      apipolicy.EndpointStatic,
 		"/descriptions/void_reasons":                         apipolicy.EndpointStatic,
+		"/descriptions/heroes":                               apipolicy.EndpointStatic,
 		"/sports/en/sports":                                  apipolicy.EndpointStatic,
 		"/sports/en/sports/od:sport:1/tournaments":           apipolicy.EndpointStatic,
 		"/descriptions/producers":                            apipolicy.EndpointOther,

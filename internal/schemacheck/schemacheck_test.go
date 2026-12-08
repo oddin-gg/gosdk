@@ -42,6 +42,7 @@ var restRoots = map[string]reflect.Type{
 	"fixture_changes":           reflect.TypeFor[apiXML.FixtureChangesResponse](),
 	"fixtures_fixture":          reflect.TypeFor[apiXML.FixtureResponse](),
 	"market_descriptions":       reflect.TypeFor[apiXML.MarketDescriptionResponse](),
+	"heroes":                    reflect.TypeFor[apiXML.HeroesResponse](),
 	"match_status_descriptions": reflect.TypeFor[apiXML.MatchStatusDescriptionResponse](),
 	"match_summary":             reflect.TypeFor[apiXML.MatchSummaryResponse](),
 	"player_profile":            reflect.TypeFor[apiXML.PlayerProfile](),

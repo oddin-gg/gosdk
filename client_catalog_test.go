@@ -243,6 +243,8 @@ func catalogFixtureServer(t *testing.T) *httptest.Server {
 			_, _ = io.WriteString(w, matchStatusDescBody)
 		case strings.HasSuffix(path, "/void_reasons"):
 			_, _ = io.WriteString(w, voidReasonsBody)
+		case strings.HasSuffix(path, "/descriptions/heroes"):
+			_, _ = io.WriteString(w, heroesBody)
 		default:
 			t.Logf("catalogFixtureServer: unhandled %s %s", r.Method, path)
 			http.NotFound(w, r)

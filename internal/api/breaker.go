@@ -164,6 +164,7 @@ func endpointOf(path string) apipolicy.Endpoint {
 		return apipolicy.EndpointVariant
 	case len(p) == 3 && p[0] == "descriptions" && p[2] == "match_status",
 		len(p) == 2 && p[0] == "descriptions" && p[1] == "void_reasons",
+		len(p) == 2 && p[0] == "descriptions" && p[1] == "heroes",
 		len(p) == 3 && p[0] == "sports" && p[2] == "sports",
 		len(p) == 5 && p[0] == "sports" && p[2] == "sports" && p[4] == "tournaments":
 		return apipolicy.EndpointStatic

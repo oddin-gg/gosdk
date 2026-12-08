@@ -208,6 +208,12 @@ func (*Client) MarketDescriptions(ctx context.Context, locales ...types.Locale) 
 func (*Client) MarketDescription(ctx context.Context, id int, variant types.Optional[string], locales ...types.Locale) (*types.MarketDescription, error)
 func (*Client) MarketVoidReasons(ctx context.Context) ([]types.MarketVoidReason, error)
 
+// Dota 2 hero catalog (GET /descriptions/heroes): one global list, no locale.
+// Cached, refreshed at most hourly; a failed or empty refresh keeps the old list.
+func (*Client) Heroes(ctx context.Context) ([]types.Hero, error)
+// Lookup by the key a market specifier carries (hero=pudge); nil, nil when unknown.
+func (*Client) Hero(ctx context.Context, key string) (*types.Hero, error)
+
 // Replay (kept verbatim — surface drives the underlying API the same way as Java/.NET)
 func (*Client) Replay() *Replay
 
