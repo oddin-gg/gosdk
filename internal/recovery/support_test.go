@@ -371,6 +371,8 @@ type rig struct {
 
 	mu       sync.Mutex
 	messages []types.RecoveryMessage
+	// marks are the collector's barriers not reached yet, oldest first (collect).
+	marks []chan struct{}
 	// collected is closed once the collector has taken the last message of the stream.
 	collected chan struct{}
 }
@@ -413,7 +415,13 @@ func (r *rig) open() {
 		defer close(r.collected)
 		for m := range out {
 			r.mu.Lock()
-			r.messages = append(r.messages, m)
+			if m == (types.RecoveryMessage{}) {
+				// a barrier of collect: the manager streams no empty message
+				close(r.marks[0])
+				r.marks = r.marks[1:]
+			} else {
+				r.messages = append(r.messages, m)
+			}
 			r.mu.Unlock()
 		}
 	}()
@@ -430,6 +438,25 @@ func (r *rig) closeAndCollect() {
 	case <-r.collected:
 	case <-time.After(5 * time.Second):
 		r.t.Fatal("the stream was not closed")
+	}
+}
+
+// collect waits until the actor has taken everything posted before it (sync) and the
+// collector has taken everything the manager streamed before that: an empty message, which
+// the manager never streams, goes onto the stream after them, as the actor's go, and the
+// collector reports it. What streamed holds then is everything streamed so far.
+func (r *rig) collect() {
+	r.t.Helper()
+	r.sync()
+	done := make(chan struct{})
+	r.mu.Lock()
+	r.marks = append(r.marks, done)
+	r.mu.Unlock()
+	r.mgr.emitRecoveryMessage(types.RecoveryMessage{})
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("the collector did not reach the barrier")
 	}
 }
 

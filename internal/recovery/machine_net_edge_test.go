@@ -88,7 +88,7 @@ func askedAtTheEdge(t *testing.T, inside, delay time.Duration) *netFeed {
 	pn := f.m.byID[pre].producerNow(f.clock.Now())
 	// the producer's now at the acceptance, less the window, plus the distance
 	rewind := pn.Add(60*time.Second + delay - 60*time.Minute + inside)
-	f.m.rewind(pre, rewind)
+	f.m.rewind(pre, rewind, f.stamp())
 	before := f.calls()
 	secs := f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	expect(t, secs, 60, "seconds to the request")
@@ -110,7 +110,7 @@ func TestNet_WindowEdgeIsReadAtTheLastAcceptanceNotAtTheRequest(t *testing.T) {
 	f.processed(1, pre, f.now().Add(-30*time.Minute), 0) // a checkpoint later than the rewind
 	pn := f.m.byID[pre].producerNow(f.clock.Now())
 	rewind := pn.Add(60*time.Second - 45*time.Minute) // 15 minutes inside the edge at the request
-	f.m.rewind(pre, rewind)
+	f.m.rewind(pre, rewind, f.stamp())
 	before := f.calls()
 	f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before))
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
@@ -200,7 +200,7 @@ func TestNet_WindowEdgeCheckJudgesAClampedRecoveryWithoutTheEdgeMargin(t *testin
 	f.runFor(70 * time.Minute)
 	f.freshLive()
 	f.processed(1, pre, f.now().Add(-30*time.Minute), 0) // a checkpoint later than the rewind
-	f.m.rewind(pre, f.now().Add(-90*time.Minute))
+	f.m.rewind(pre, f.now().Add(-90*time.Minute), f.stamp())
 	before := f.calls()
 	f.stale(1, 20*time.Minute, 5*time.Minute, f.untilAsked(before))
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
@@ -234,7 +234,7 @@ func TestNet_RewindInsideTheEdgeMarginOfALateStartsRecoveryIsCheckedAtTheWindowE
 	edge, _ := f.m.windowStart(f.m.byID[pre])
 	// the window's start at the request, 61 seconds on, and 20 seconds inside it
 	rewind := edge.Add(61*time.Second + 20*time.Second)
-	f.m.rewind(pre, rewind)
+	f.m.rewind(pre, rewind, f.stamp())
 	expect(t, f.m.byID[pre].rewind != nil, true, "the rewind pending")
 	l.lateSet, l.lateFrom, l.genuine = true, edge.Add(-10*time.Minute), true
 	before := f.calls()
@@ -264,7 +264,7 @@ func TestNet_WindowEdgeCheckReadsTheLatestClockOfTheMinuteNotTheEarliest(t *test
 	f.processed(1, pre, f.now().Add(-30*time.Minute), 0) // a checkpoint later than the rewind
 	pn := f.m.byID[pre].producerNow(f.clock.Now())
 	rewind := pn.Add(60*time.Second - 60*time.Minute + 12*time.Minute) // 12 minutes inside at the request
-	f.m.rewind(pre, rewind)
+	f.m.rewind(pre, rewind, f.stamp())
 	before := f.calls()
 	expect(t, f.stale(1, oldAge, 5*time.Minute, f.untilAsked(before)), 60, "seconds to the request")
 	preReq, liveReq := f.lastSnapshot(pre), f.lastSnapshot(live)
@@ -435,7 +435,7 @@ func TestNet_RewindAfterTheRecoverysStartButBeforeTheCheckpointIsCheckedAtTheWin
 	edge, _ := f.m.windowStart(f.m.byID[pre])
 	// the window's start at the request, 61 seconds on, plus the edge margin and a second
 	rewind := edge.Add(61*time.Second + windowEdgeMargin + time.Second)
-	f.m.rewind(pre, rewind)
+	f.m.rewind(pre, rewind, f.stamp())
 	expect(t, f.m.byID[pre].rewind != nil, true, "the rewind pending")
 	l.lateSet, l.lateFrom, l.genuine = true, edge.Add(-10*time.Minute), true
 	before := f.calls()

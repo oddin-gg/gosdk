@@ -438,7 +438,13 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   earliest clock, and ask from the margin after it. The clamp goes back to the earliest
   clock once a recovery completes, or the failures in a row end otherwise. A producer
   whose clock is steadily ahead of the SDK's gets its recoveries from the SDK's clock:
-  they repeat up to that lead more than needed. An alive stamped more
+  they repeat up to that lead more than needed. A known limit: with mixed clocks, one alive
+  of the last minute stamped at the SDK's time places the first request's window by the
+  SDK's clock, before the window's start of a producer ahead by more than its window; the
+  API refuses that request, and its re-issues, which read the window's start no more than
+  the margin later than that alive places it, are refused too until that alive is more than
+  a minute old; the next request asks from the margin after the window's start the
+  producer's clock places. Nothing is lost. An alive stamped more
   than a day behind the SDK's clock and the producer's clock as its alives showed it, or
   with no positive timestamp, shows no clock: the SDK ignores it and logs a WARN (the
   first, then one in a thousand). Three such alives in a row, each stamped later than the
@@ -472,6 +478,73 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer has a point of its own, an earlier value only lowers where the next
   recovery starts and opens no request, the point it is at does nothing, and a later
   one is ignored, with a WARN.
+- **A producer the client disables and enables again.** While the client has a
+  producer disabled (`SetProducerEnabled(ctx, id, false)`), every subscription drops
+  and acks its messages and alives, and nothing is asked for it. Each subscription
+  that receives it remembers where it had got to when the client disabled it, its
+  disabled start: its checkpoint, or the earlier point it was late from; a gap it has
+  open keeps its own earlier start. The disabled start holds the resume point back, so
+  a client that closes while the producer is disabled and starts again from
+  `TimestampForRecovery()` recovers the period. Disabled before the SDK has an alive of
+  the producer, the producer's clock is not known yet, and the SDK cannot place the
+  disable on it: until that alive `TimestampForRecovery()` is the zero time, a full
+  snapshot, whatever start the client set (with an initial snapshot interval, the start
+  a cold start asks from, the interval back from the feed's start, also for a producer
+  the SDK learns later), also for a producer disabled before the feed
+  opened and never enabled since. When the client enables the producer
+  again, every subscription that receives it gets a gap from its disabled start (one
+  opened while the producer was disabled, from where it opened), the producer is down
+  for it (the status reason `OtherProducerStatusReason`, or the reason of a safety-net
+  reset of any subscription or of the producer's own silence or unsubscribed alive, when
+  one of those is open), and a recovery is asked for from the earliest start, as for any gap: at once
+  when an alive came within `WithMaxInactivity`, else at the next alive, with the
+  usual limits, backoff, deadline and window clamp, so a disable longer than the
+  producer's stateful recovery window is asked for from the window's start plus its edge
+  margin (one minute, at most a quarter of the window). The
+  producer is up when that recovery completes. The same holds for a disable of any
+  length, and for a disable and an enable between two looks of the SDK (it counts
+  every change of the enabled state, and reads that count with the state before it
+  handles each message, alive and completion of the producer, before each request,
+  before it tells the producer up, before the safety net asks for the recoveries of a reset
+  and before its last acceptance (where the gap of a disabled period holds the net back, or
+  vetoes the reset, as any open gap does) and at least once a second,
+  and each of those goes by that one reading): the SDK cannot tell that nothing was dropped, so it asks once. A
+  recovery in flight when the producer is enabled again is as of its request, before
+  the disable: once it completes, one more is asked for the disabled period. Toggling
+  a producer often costs one recovery per enable, under the usual limits. Its silence
+  counts from the enable: the alives it sent while disabled were dropped. So does a
+  subscription's: one that has taken nothing since the enable is not late for the
+  deliveries it dropped. Where a subscription was late from before the disable joins
+  the gap of the disabled period, which starts no later than it: the one recovery covers
+  both, and counts as the producer's recovery of what a late subscription's queue may
+  have dropped, so a subscription late again after the enable has that recovery asked for
+  no sooner than the usual interval after it. A start the
+  client sets before the producer's first recovery completed, also one set before the SDK
+  has seen a disable and an enable, never moves a subscription's gap past its disabled
+  start, and one ahead of the producer's clock is capped at the producer's time when the
+  client set it, not when the SDK handles it, also when the start is the first the SDK
+  hears of the producer. A subscription opened while the producer is
+  disabled has its disabled start where it opened. The SDK reads the enabled state of
+  every producer of the catalog as a subscription registers (an entry whose scope the SDK
+  does not know is left out), before it takes anything: one whose open the SDK handles
+  after it has already read a disable and an enable since that registration gets a gap
+  from where it opened all the same. A producer the SDK learns only after a subscription
+  registered (one the catalog had not activated when the feed opened) is recovered for
+  that subscription from no later than where it registered, unless both readings show it
+  enabled with no change between them. Before the SDK has an alive of a producer, where a
+  subscription registered and a start the client set are placed by the SDK's clock; the
+  producer's first alive shows its clock, and they go back to the producer's time at that
+  moment, so a producer whose clock runs behind the SDK's is asked for from no later than
+  its own time then. So does a start the client set, for a producer disabled before that
+  alive: it goes back to the producer's time at the disable, which that alive places. With a
+  producer disabled before the feed opened every
+  subscription has the seed as its disabled start. So a subscription that had taken nothing of the producer when it was disabled
+  is recovered from the seed it had then (a full snapshot, when that was the seed), and a
+  later start set meanwhile has no effect on it: more is repeated than needed, nothing is
+  lost. A reading of the enabled state that fails is taken as a possible disable: each
+  subscription remembers where it is then, as at a disable. When the next reading that
+  does not fail shows a disable and an enable meanwhile, the recovery asks from there;
+  when it shows no change, the remembered start is forgotten.
 - **When it completes.** A recovery completes once every subscription that
   receives the producer has taken its `snapshot_complete`; a gap opened
   meanwhile asks for one more, and the producer comes up when none is open. What a disabled producer's subscription drops never reaches the client, a
@@ -487,11 +560,7 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   asked for again then (no failure, no backoff); it is up when that one completes. A subscription that already took the recovery's
   `snapshot_complete` has what it sent, and a duplicate dropped later changes nothing.
   An event recovery that arrived so ends for that subscription at once, and as
-  failed when no subscription is left to wait for it. A producer that was left down when the client disabled it, a session
-  closing or a request refused, comes up once it is enabled again, if nothing is
-  missing, at the tick after the first alive received since then says it is
-  subscribed: the alives of a disabled producer are dropped, so one from before the
-  disabling says nothing, and an alive that says unsubscribed keeps it down. A recovery
+  failed when no subscription is left to wait for it. A recovery
   that completes brings a producer up as before, whatever the alive that asked for it
   said. A
   subscription of the `SystemAliveOnly` interest has no lane and is not waited

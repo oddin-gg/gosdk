@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -69,6 +70,37 @@ func (c *actorCatalog) enableEpoch(id int) uint64 {
 		return unknownEpoch
 	}
 	return epoch
+}
+
+func (c *actorCatalog) enableState(id int) (bool, uint64) {
+	enabled, epoch, err := c.a.pm.ProducerEnableEpoch(c.a.ctx, id)
+	if err != nil {
+		return false, unknownEpoch
+	}
+	return enabled, epoch
+}
+
+// enableReadings reads the enabled state of every producer of the interest, as a session of
+// it registers: off the actor's goroutine, from the producer manager only. Every producer of
+// the catalog, not only those active when the feed opened: the machine tracks one it learns
+// later all the same (known). An entry whose scope the SDK does not know is left out of the
+// listing, and the others are read: the machine can track no such producer. A catalog not
+// opened yet leaves the readings of the producers active at the open; the machine judges a
+// producer it has no reading of by its own reading alone at the open (missedToggle), and from
+// where the session registered when it learns the producer later (learnedLate).
+func (c *actorCatalog) enableReadings(interest types.MessageInterest) map[int]enableReading {
+	list := c.list
+	if all, err := c.a.pm.AvailableProducersCached(); err == nil {
+		list = slices.Collect(maps.Values(all))
+	}
+	readings := make(map[int]enableReading, len(list))
+	for _, p := range list {
+		if interest.IsProducerInScope(p) {
+			enabled, epoch := c.enableState(p.ID())
+			readings[p.ID()] = enableReading{enabled: enabled, epoch: epoch}
+		}
+	}
+	return readings
 }
 
 func (c *actorCatalog) recoveryFrom(id int) time.Time {

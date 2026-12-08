@@ -9,8 +9,8 @@ import (
 )
 
 // A producer that is down and is disabled at the moment its recovery completes is not
-// brought up by it: the status of a disabled producer is left alone. Nothing is missing
-// once the client enables it again, so the tick brings it up.
+// brought up by it: the status of a disabled producer is left alone. Once the client enables
+// it again, the recovery of its disabled period brings it up when it completes.
 // A recovery that the session dropped because the producer was disabled keeps its gaps and is
 // no such completion; what remains are completions the machine handles after the client
 // disabled the producer (the session let them through while it was enabled), and the ends of
@@ -42,16 +42,19 @@ func livePutDownByAResetOfTheNetAndDisabledBeforeItsFollowUpCompletes(t *testing
 	return f
 }
 
-func TestUpAfterDisabled_LiveDisabledBeforeItsFollowUpAfterAResetCompletesIsUpOnceEnabled(t *testing.T) {
+func TestUpAfterDisabled_LiveDisabledBeforeItsFollowUpAfterAResetCompletesIsUpOnceRecovered(t *testing.T) {
 	f := livePutDownByAResetOfTheNetAndDisabledBeforeItsFollowUpCompletes(t)
 	f.advance(time.Second)
 	expectDown(t, f.feed, live, true, "the live producer, disabled")
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1)
 	f.runWithAlives(2 * time.Minute)
-	expectDown(t, f.feed, live, false, "the live producer enabled again with nothing missing")
+	expectDown(t, f.feed, live, false, "the live producer enabled again with its disabled period recovered")
 }
 
-func TestUpAfterDisabled_ProducerDownForALostChannelAndDisabledUntilItsRecoveryCompletesIsUpOnceEnabled(t *testing.T) {
+func TestUpAfterDisabled_ProducerDownForALostChannelAndDisabledUntilItsRecoveryCompletesIsUpOnceRecovered(t *testing.T) {
 	f := upWith(t, all)
 	f.lost(1)
 	expectDown(t, f, live, true, "the live producer with its channel lost")
@@ -66,11 +69,14 @@ func TestUpAfterDisabled_ProducerDownForALostChannelAndDisabledUntilItsRecoveryC
 	f.advance(time.Second)
 	expectDown(t, f, live, true, "the live producer, disabled, once its recovery completed")
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1)
 	f.runWithAlives(2 * time.Minute)
-	expectDown(t, f, live, false, "the live producer enabled again with nothing missing")
+	expectDown(t, f, live, false, "the live producer enabled again with its disabled period recovered")
 }
 
-func TestUpAfterDisabled_ProducerDownForALostConnectionAndDisabledUntilItsRecoveryCompletesIsUpOnceEnabled(t *testing.T) {
+func TestUpAfterDisabled_ProducerDownForALostConnectionAndDisabledUntilItsRecoveryCompletesIsUpOnceRecovered(t *testing.T) {
 	f := upWith(t, all)
 	f.connectionDown()
 	expectDown(t, f, live, true, "the live producer with the connection lost")
@@ -85,8 +91,11 @@ func TestUpAfterDisabled_ProducerDownForALostConnectionAndDisabledUntilItsRecove
 	f.advance(time.Second)
 	expectDown(t, f, live, true, "the live producer, disabled, once its recovery completed")
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1)
 	f.runWithAlives(2 * time.Minute)
-	expectDown(t, f, live, false, "the live producer enabled again with nothing missing")
+	expectDown(t, f, live, false, "the live producer enabled again with its disabled period recovered")
 }
 
 // ---- what keeps an enabled producer down at the tick
@@ -207,9 +216,12 @@ func TestUpAfterDisabled_ProducerUpIsToldOnceNoMatterHowLongTheTicksGoOn(t *test
 	f.cat.disabled[live] = true
 	f.complete(f.lastSnapshot(live), 1)
 	delete(f.cat.disabled, live)
+	asked := len(f.snapshots(live))
+	f.advance(time.Second)
+	f.recoverTheDisabledPeriod(live, asked, 1)
 	told := len(f.statusesOf(live))
 	f.runWithAlives(5 * time.Minute)
-	expect(t, len(f.statusesOf(live)), told+1, "status changes after it is enabled")
+	expect(t, len(f.statusesOf(live)), told, "status changes after its disabled period is recovered")
 	expectDown(t, f, live, false, "the live producer")
 	expect(t, f.lastStatus(live).cause, causeRecoveryCompleted, "the cause it comes up with")
 }
@@ -475,14 +487,15 @@ func liveDownForTheDelayWithItsChannelLostWhileDisabled(t *testing.T) *feed {
 }
 
 // A producer down for a processing delay is not brought up when the delay is over while a gap
-// is open: it is down for what opened the gap until a recovery has reached the session.
+// is open: it is down for the disabled period, which the lost channel's gap joined, until a
+// recovery has reached the session.
 func TestUpAfterDisabled_ProducerDownForTheDelayStaysDownWhileAGapIsOpenOnceTheDelayIsOver(t *testing.T) {
 	f := liveDownForTheDelayWithItsChannelLostWhileDisabled(t)
 	told := len(f.statusesOf(live))
 	f.advance(time.Second)
 	f.advance(time.Second)
 	expectDown(t, f, live, true, "the live producer with a gap open and no delay")
-	expect(t, f.lastStatus(live).cause, causeChannelLost, "the cause")
+	expect(t, f.lastStatus(live).cause, causeEnabledAgain, "the cause")
 	for _, st := range f.statusesOf(live)[told:] {
 		if !st.down {
 			t.Fatalf("the producer was told up with a gap open: %+v", st)
@@ -495,19 +508,19 @@ func TestUpAfterDisabled_ProducerDownForTheDelayStaysDownWhileAGapIsOpenOnceTheD
 	expectDown(t, f, live, false, "the live producer once the recovery reached the session")
 }
 
-// What the tick puts an enabled producer down for is what opened the gap, not a recovery that
-// was dropped: a channel lost while the producer was disabled, the connection lost, a feed
-// started with the producer disabled, a producer that fell silent.
-func TestUpAfterDisabled_TickPutsAProducerDownForWhatOpenedItsGap(t *testing.T) {
+// What the tick puts an enabled producer down for is the disabled period, whose gap a channel
+// or the connection lost while the producer was disabled joined, or the producer's own gap when
+// it fell silent, never a recovery that was dropped.
+func TestUpAfterDisabled_TickPutsAProducerDownForTheDisabledPeriodOrItsOwnGap(t *testing.T) {
 	cases := map[string]struct {
 		open func(f *feed)
 		want statusCause
 	}{
-		"channel": {func(f *feed) { f.lost(1) }, causeChannelLost},
+		"channel": {func(f *feed) { f.lost(1) }, causeEnabledAgain},
 		"connection": {func(f *feed) {
 			f.connectionDown()
 			f.m.connectionUp()
-		}, causeConnectionLost},
+		}, causeEnabledAgain},
 		"silence": {func(f *feed) {
 			f.m.openProducerGap(f.m.byID[live], f.now(), causeAliveIntervalViolation)
 		}, causeAliveIntervalViolation},

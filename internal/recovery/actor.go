@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,6 +90,10 @@ type recoveryActor struct {
 	// it. Guarded by essentialMu.
 	openAlives map[int]*factAlives
 	otherSeq   uint64
+	// clockOnly are, per producer, the alives of the disabled time posted and not handled yet,
+	// the newest maxRecentOffsets of them: handle tells their offsets to the machine before any
+	// fact that is not an alives fact (tellClockOnly). Guarded by essentialMu.
+	clockOnly map[int][]aliveSeen
 	// far judges whether each alive of the alive channel shows the producer's clock.
 	far farClocks
 
@@ -266,6 +271,7 @@ func newRecoveryActor(
 		commands:        make(chan *recoverEventCommand, commandCapacity),
 		samples:         make(chan fact, sampleCapacity),
 		openAlives:      make(map[int]*factAlives),
+		clockOnly:       make(map[int][]aliveSeen),
 		issued:          make(map[int]int),
 		inFlight:        make(map[int]int),
 		discardQueued:   make(map[int]map[uuid.UUID]struct{}),
@@ -433,6 +439,14 @@ func (a *recoveryActor) joinAlive(producerID int, alive aliveSeen) {
 	if a.closed {
 		a.essentialMu.Unlock()
 		return
+	}
+	if alive.clockOnly {
+		list := a.clockOnly[producerID]
+		list = append(list, alive)
+		if len(list) > maxRecentOffsets {
+			list = slices.Delete(list, 0, len(list)-maxRecentOffsets)
+		}
+		a.clockOnly[producerID] = list
 	}
 	if open := a.openAlives[producerID]; open != nil && !open.taken && open.after == a.otherSeq {
 		open.slot.add(alive)
@@ -799,9 +813,12 @@ func (a *recoveryActor) handle(f fact) {
 		(*hook)(f)
 	}
 	m := a.machine
+	if _, alives := f.(*factAlives); !alives {
+		a.tellClockOnly()
+	}
 	switch f := f.(type) {
 	case factOpened:
-		m.sessionOpening(f.session, f.interest, f.at)
+		m.sessionOpening(f.session, f.interest, f.at, f.registered)
 	case factClosed:
 		m.sessionClosed(f.session)
 	case factStart:
@@ -843,7 +860,7 @@ func (a *recoveryActor) handle(f fact) {
 			// before the feed starts the last start the client set is the seed
 			a.catalog.seeds[f.producer] = f.to
 		default:
-			m.rewind(f.producer, f.to)
+			m.rewind(f.producer, f.to, f.at)
 		}
 	case *recoverEventCommand:
 		a.recoverEvent(f)
@@ -851,6 +868,30 @@ func (a *recoveryActor) handle(f fact) {
 		m.processing(a.mgr.processingSince())
 		m.tick()
 		a.mgr.gcHandles(a.clock.Now())
+	}
+}
+
+// tellClockOnly hands the machine the offsets of the alives of the disabled time that wait
+// in a fact queued after the one being handled, ahead of it. Such an alive tells the producer's
+// clock alone, which runs whatever the client's state of the producer, so it has no place to
+// keep among the facts: a fact queued before it, a tick say, that finds the producer enabled
+// again asks for the recovery of the disabled time, and the window the stateful recovery is
+// clamped to is read on the offsets the machine has, which must include the alive's, or an
+// alive stamped ahead that came before it would move the window's start past the producer's
+// clock. Told again with its own fact, an offset is kept once (recentOffsets).
+func (a *recoveryActor) tellClockOnly() {
+	a.essentialMu.Lock()
+	if len(a.clockOnly) == 0 {
+		a.essentialMu.Unlock()
+		return
+	}
+	waiting := a.clockOnly
+	a.clockOnly = make(map[int][]aliveSeen)
+	a.essentialMu.Unlock()
+	for producer, alives := range waiting {
+		for _, alive := range alives {
+			a.machine.offsetSeen(producer, alive.generatedAt, alive.received)
+		}
 	}
 }
 
