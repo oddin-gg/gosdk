@@ -2902,6 +2902,31 @@ func TestActor_LateSampleWhoseQueueIsLostBehindTheFreshAliveTakesTheResumePointB
 	lateSampleAtTheClose(t, false, false, true, "alive", "lost", "reopen")
 }
 
+// A late sample of session 1 is still queued as the actor closes, the producer's clock offset
+// has lapsed (no alive of it for a while), and a completion handled ahead of it moved the
+// resume point 15 s past session 1's checkpoint before the sample. Nothing queued behind the
+// sample judges it (no fresh alive of the producer, no closure or loss of session 1), and at
+// the close nothing ever will: it counts as late, as it does when the closure comes first, and
+// the point goes back.
+func TestActor_StaleLateSampleWithNothingBehindItTakesTheResumePointBackAtTheClose(t *testing.T) {
+	lateSampleAtTheClose(t, false, false, true, "none")
+}
+
+// The same with an alive of another producer behind it, which leaves the offset stale.
+func TestActor_StaleLateSampleWithAnotherProducersAliveBehindItTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, false, true, "other")
+}
+
+// The same with the closure of another session behind it.
+func TestActor_StaleLateSampleWithAnotherSessionsClosureBehindItTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, false, true, "closeOther")
+}
+
+// The same with the sample taken off the queue as the close is signalled.
+func TestActor_StaleLateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, true, false, true, "none")
+}
+
 // order is the essential facts queued after the sample, from "alive" (a fresh alive of the
 // producer), "other" (one of another producer), "close" and "closeOther" (the closure of
 // session 1 and of session 2); by default the closure of session 1 if sessionCloses, then

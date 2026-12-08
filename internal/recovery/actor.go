@@ -1076,7 +1076,7 @@ func (a *recoveryActor) closeMachine() {
 		(<-a.commands).reply <- recoverEventReply{err: ErrManagerClosed}
 	}
 	a.readSamplesAtClose()
-	a.rereadStaleSamplesAtClose()
+	a.judgeStaleSamplesAtEnd()
 	a.essentialMu.Lock()
 	clear(a.openAlives)
 	a.essentialMu.Unlock()
@@ -1122,6 +1122,15 @@ func (a *recoveryActor) rereadStaleSamplesAtClose() {
 	a.staleAtClose = nil
 	for _, f := range stale {
 		a.readSampleAtClose(f)
+	}
+}
+
+// judgeStaleSamplesAtEnd judges the samples that still met a stale clock offset as the actor
+// ends: nothing is left to judge them, so each counts as late when the offset is still stale
+// (machine.sampleBeforeClosure), erring earlier. The caller publishes the points.
+func (a *recoveryActor) judgeStaleSamplesAtEnd() {
+	for _, f := range a.staleAtClose {
+		a.guard(func() { a.machine.sampleBeforeClosure(f) })
 	}
 }
 
