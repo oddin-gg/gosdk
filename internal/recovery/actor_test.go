@@ -2874,8 +2874,48 @@ func TestActor_LateSampleQueuedAheadOfAFreshAliveAtTheCloseTakesTheResumePointBa
 	lateSampleAtTheClose(t, false, false, true)
 }
 
-func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, offsetLapsed bool) {
+// The same when the session's closure is queued ahead of the fresh alive: the closure takes
+// the lane before the alive can judge the sample, and the sample, read once more as the
+// closure comes, takes the point back as a late one would.
+func TestActor_LateSampleWhoseSessionClosesAheadOfTheFreshAliveTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, true, true)
+}
+
+// The closure behind the fresh alive: the alive judges the sample before the lane goes.
+func TestActor_LateSampleWhoseSessionClosesBehindTheFreshAliveTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, true, true, "alive", "close")
+}
+
+// Another fact handled first, an alive of another producer that leaves the offset stale.
+func TestActor_LateSampleQueuedBehindAnotherFactAheadOfTheFreshAliveTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, true, true, "other", "alive", "close")
+}
+
+// The closure of another session ahead of the fresh alive leaves the sample for the alive.
+func TestActor_LateSampleQueuedBehindAnotherSessionsClosureTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, true, true, "closeOther", "alive", "close")
+}
+
+// A fact behind the fresh alive that makes the sample no sample of the session's current
+// queue: the alive judges it first.
+func TestActor_LateSampleWhoseQueueIsLostBehindTheFreshAliveTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, false, true, "alive", "lost", "reopen")
+}
+
+// order is the essential facts queued after the sample, from "alive" (a fresh alive of the
+// producer), "other" (one of another producer), "close" and "closeOther" (the closure of
+// session 1 and of session 2); by default the closure of session 1 if sessionCloses, then
+// the alive if offsetLapsed.
+func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, offsetLapsed bool, order ...string) {
 	t.Helper()
+	if len(order) == 0 {
+		if sessionCloses {
+			order = append(order, "close")
+		}
+		if offsetLapsed {
+			order = append(order, "alive")
+		}
+	}
 	r := newActorRig(t)
 	blockRecoveryPosts(r)
 	r.startWith(types.AllMessageInterest, 1, 2)
@@ -2959,12 +2999,22 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 		r.a.beforeEssential = nil
 		expect(t, len(r.a.samples), 0, "the sample is off the queue")
 	}
-	if sessionCloses {
-		r.a.postEssential(factClosed{session: sid(1)})
-	}
-	if offsetLapsed {
-		// a fresh alive of the producer queued behind the sample, ahead of the close
-		r.postAlive(preID, true)
+	for _, what := range order {
+		switch what {
+		case "close":
+			r.a.postEssential(factClosed{session: sid(1)})
+		case "closeOther":
+			r.a.postEssential(factClosed{session: sid(2)})
+		case "alive":
+			// a fresh alive of the producer queued behind the sample
+			r.postAlive(preID, true)
+		case "other":
+			r.postAlive(3, true)
+		case "lost":
+			r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+		case "reopen":
+			r.a.postEssential(factChannelReopened{session: sid(1), gen: 2})
+		}
 	}
 	r.closeBeforeRunning()
 	if got := r.timestampForRecovery(preID); got.After(finished) {
@@ -3187,4 +3237,22 @@ func TestActor_ShutdownEndsRecoveryCallsWaitingForARetryAfter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A session's closure judges the stale samples of that session only: the samples of another
+// session stay for the fresh alive that is still to come.
+func TestActor_ClosureOfASessionJudgesOnlyItsOwnStaleSamples(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1, 2)
+	r.a.staleAtClose = []fact{
+		factProcessed{gen: 1, session: sid(1), producer: preID},
+		factSessionAlive{gen: 1, session: sid(2), producer: preID},
+	}
+	r.a.readStaleSamplesBeforeClosure(sid(2))
+	expect(t, len(r.a.staleAtClose), 1, "stale samples left after the closure of session 2")
+	if _, ok := r.a.staleAtClose[0].(factProcessed); !ok {
+		t.Fatalf("the sample of session 1 was judged: %T left", r.a.staleAtClose[0])
+	}
+	r.a.readStaleSamplesBeforeClosure(sid(1))
+	expect(t, len(r.a.staleAtClose), 0, "stale samples left after the closure of session 1")
 }

@@ -299,6 +299,18 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 // queued behind it makes the offset fresh once handled, and the actor reads the sample again
 // then.
 func (m *machine) sampleAtClose(f fact) (stale bool) {
+	return m.readSample(f, false)
+}
+
+// sampleBeforeClosure reads a sample that met a stale offset once more, as its session's
+// closure is about to take the lane: no fresh alive can judge it any more, so it takes the
+// lane's start back as a late one would, erring earlier (the point may be taken back for a
+// sample that was on time, never kept past a late one).
+func (m *machine) sampleBeforeClosure(f fact) {
+	m.readSample(f, true)
+}
+
+func (m *machine) readSample(f fact, final bool) (stale bool) {
 	var (
 		id          uuid.UUID
 		gen         uint64
@@ -321,10 +333,11 @@ func (m *machine) sampleAtClose(f fact) (stale bool) {
 	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) {
 		return false
 	}
-	if !m.offsetFresh(t, m.mono()) {
+	fresh := m.offsetFresh(t, m.mono())
+	if !fresh && !final {
 		return true
 	}
-	if t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
+	if !fresh || t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
 		jumped := l.jumpedBy(taken.mono)
 		m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
 		l.lateAsked = l.lateAsked.withAll(jumped.asked)

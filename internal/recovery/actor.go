@@ -1052,6 +1052,9 @@ func (a *recoveryActor) finishEssential(pending []fact) []fact {
 		if !time.Now().Before(deadline) {
 			return pending[i:]
 		}
+		if c, ok := f.(factClosed); ok {
+			a.readStaleSamplesBeforeClosure(c.session)
+		}
 		a.handle(f)
 		pending[i] = nil
 		a.rereadStaleSamplesAtClose()
@@ -1120,6 +1123,29 @@ func (a *recoveryActor) rereadStaleSamplesAtClose() {
 	for _, f := range stale {
 		a.readSampleAtClose(f)
 	}
+}
+
+// readStaleSamplesBeforeClosure judges the samples of the session that still met a stale
+// clock offset as its closure is about to take their lane: a fresh alive queued behind the
+// closure cannot judge them any more (machine.sampleBeforeClosure).
+func (a *recoveryActor) readStaleSamplesBeforeClosure(session uuid.UUID) {
+	var rest []fact
+	for _, f := range a.staleAtClose {
+		var id uuid.UUID
+		switch f := f.(type) {
+		case factProcessed:
+			id = f.session
+		case factSessionAlive:
+			id = f.session
+		}
+		if id != session {
+			rest = append(rest, f)
+			continue
+		}
+		a.guard(func() { a.machine.sampleBeforeClosure(f) })
+	}
+	a.staleAtClose = rest
+	a.guard(a.machine.publishResumePoints)
 }
 
 // guard runs fn, counting a panic as a failed fact instead of ending the actor.
