@@ -88,3 +88,75 @@ func TestMachine_ARetryOfAnEndedRecoveryRenumberingAGapTheRecoveryInFlightCovers
 	expect(t, again.requestID != second.requestID, true, "asked for again")
 	expectTime(t, again.after, second.after, "from where the given-up recovery asked")
 }
+
+// The lane's gap alone, covered by the clamped recovery in flight, and the session's queue is
+// lost: the gap is renumbered with the loss's, and the recovery given up with it asks again
+// from where it asked.
+func TestMachine_AQueueLostWhileAClampedRecoveryOfALaneGapAloneIsInFlightAsksAgainFromWhereItAsked(t *testing.T) {
+	f, first := laneGapClamped(t, 1)
+	f.advance(5 * time.Second)
+	f.lost(1)
+	f.reopened(1)
+	f.advance(25 * time.Second)
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	expectTime(t, again.after, first.after, "from where the given-up recovery asked")
+}
+
+// A lane that was late when the clamped recovery of its gap went out (after a refusal), and
+// is on time while it is in flight, joins the gap the recovery covers with the late start: the
+// recovery asked for again starts no later than where the one in flight asked.
+func TestDelay_ALaneLateBeforeAClampedRecoveryIsOnTimeWhileItIsInFlightAsksAgainNoLaterThanItAsked(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.cat.from[live] = f.now().Add(-5 * time.Second)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(2 * time.Second)
+	f.live(1, live, 0)
+	f.cat.setDisabled(live, true)
+	f.advance(70 * time.Minute)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(live, 5*time.Second, true)
+	refused := f.lastSnapshot(live)
+	f.refuse(refused)
+	f.live(1, live, time.Minute)
+	for range 15 {
+		f.advance(time.Second)
+		f.alive(live)
+	}
+	first := f.lastSnapshot(live)
+	expect(t, first.requestID != refused.requestID, true, "asked again")
+	f.accept(first)
+	expect(t, laneOf(f, 1, live).lateSet, true, "the lane is late")
+	expect(t, covered(f, 1), true, "the recovery covers the lane's gap")
+	f.clock.advance(time.Second)
+	f.live(1, live, 0)
+	f.advance(10 * time.Millisecond)
+	expect(t, covered(f, 1), false, "the late start renumbered the gap")
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	expect(t, !again.after.After(first.after), true, "no later than where the given-up recovery asked")
+}
+
+// A lane gap the enables opened after the clamped recovery in flight was asked is no gap that
+// recovery covers: when the recovery is given up, the gap takes nothing of where it asked (the
+// producer's own gap does).
+func TestMachine_AGapOpenedAfterTheRequestTakesNoStartOfTheRecoveryGivenUp(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	f.cat.setDisabled(live, true)
+	f.advance(5 * time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	l := laneOf(f, 1, live)
+	expect(t, l.gap != nil, true, "the enable's gap is open")
+	expect(t, l.gap.seq > f.m.byID[live].active.covers, true, "the recovery in flight does not cover it")
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	expect(t, len(l.gap.asked), 0, "starts the gap took")
+}
