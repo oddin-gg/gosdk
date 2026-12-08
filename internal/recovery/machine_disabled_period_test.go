@@ -2056,3 +2056,45 @@ func TestDisabledPeriod_AnEnableClearsWhatTheLateStartAsked(t *testing.T) {
 	expect(t, len(l.gap.asked) > 0, true, "the gap took it")
 	expectTime(t, l.gap.asked[0], clamped.after, "from where the clamped recovery asked")
 }
+
+// The live producer's clock runs ten seconds behind the SDK's. The client disables it two seconds
+// after the start, the client's start a few seconds before the start by the SDK's clock, and
+// enables it before its first alive, which is stamped an hour ahead: it places the disable at the
+// SDK's clock, and the recovery goes out at once from the client's start, after the disable on
+// the producer's clock. The next alive, on time, shows the clock: what the producer sent in the
+// seconds after the disable, stamped before that start, is asked for by the recovery that
+// follows the one in flight, and the resume point published meanwhile is no later than the
+// producer's time at the disable.
+func TestDisabledPeriod_AnAliveOnTimeAfterTheFirstOneStampedAheadMovesTheDisableBackBeforeTheRequestInFlightsStart(t *testing.T) {
+	f := newFeed(t)
+	f.cat.from[live] = f.now().Add(-5 * time.Second)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(2 * time.Second)
+	droppedFrom := f.now().Add(-10 * time.Second)
+	f.cat.setDisabled(live, true)
+	f.advance(20 * time.Second)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(live, time.Hour, true)
+	first := f.lastSnapshot(live)
+	expect(t, first.after.After(droppedFrom), true, "the first recovery starts after the disable on the producer's clock")
+	f.clock.advance(time.Second)
+	f.aliveBehind(live, 10*time.Second)
+	if point, ok := f.resume(live); !ok || point.After(droppedFrom) {
+		t.Fatalf("the resume point with the first recovery in flight is %s, after %s", fmtTime(point), fmtTime(droppedFrom))
+	}
+	f.complete(first, 1)
+	for range 30 {
+		f.advance(time.Second)
+		f.aliveBehind(live, 10*time.Second)
+	}
+	earliest := first.after
+	for _, r := range f.snapshots(live) {
+		earliest = earlierOf(earliest, r.after)
+	}
+	if earliest.After(droppedFrom) {
+		t.Fatalf("no recovery starts at or before %s, the producer's time at the disable, the earliest from %s: what it sent after is skipped",
+			fmtTime(droppedFrom), fmtTime(earliest))
+	}
+}

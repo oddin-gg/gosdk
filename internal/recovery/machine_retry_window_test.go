@@ -553,3 +553,97 @@ func TestDelay_FirstLateHeldAliveAfterAClampedCompletionAsksAgainFromWhereItAske
 	expect(t, again.requestID != clamped.requestID, true, "the delay recovery")
 	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
 }
+
+// onTimeLive has session n take an on-time live message of the producer every second for
+// total, the producers' alives on the alive channel as they come: the lane is on time, so
+// nothing but a loss opens its gap.
+func onTimeLive(f *feed, total time.Duration, n int) {
+	for range int(total / time.Second) {
+		f.clock.advance(time.Second)
+		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+			f.alive(pre)
+			f.alive(live)
+			f.sessionAlive(n, pre)
+		}
+		f.live(n, live, 0)
+		f.m.tick()
+	}
+}
+
+// The session's queue is lost while the clamped recovery is in flight, accepted, and the
+// session is on time, so its lane has no gap of its own before the loss: the recovery given up
+// for the loss asks again, once the queue is back ten seconds later, from where the clamped one
+// asked, not from the edge as it is then.
+func TestMachine_AQueueLostOnTimeWhileAClampedRecoveryIsInFlightAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	onTimeLive(f, 10*time.Second, 1)
+	f.lost(1)
+	aliveChannelOnly(f, 10*time.Second)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// The connection is lost while the clamped recovery is in flight, accepted, and the session
+// is on time: the recovery is given up before the lanes lose their queues, and asks again,
+// once the connection is back ten seconds later, from where the clamped one asked, not from
+// the edge as it is then.
+func TestMachine_TheConnectionLostWhileAClampedRecoveryIsInFlightAsksAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	onTimeLive(f, 10*time.Second, 1)
+	f.connectionDown()
+	aliveChannelOnly(f, 10*time.Second)
+	f.m.connectionUp()
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
+	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
+}
+
+// The clamped recovery of the producer's own gap is accepted, and ten seconds on the producer
+// says unsubscribed: it lost the request, and the machine gives it up. The recovery asked for
+// again asks from where the given-up one asked, not from the edge ten seconds on.
+func TestMachine_AClampedRecoveryGivenUpAtAnUnsubscribedAliveIsAskedAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	f.advance(10 * time.Second)
+	f.unsubscribed(live)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// As above, the producer silent for the twenty-five seconds after the API took the request.
+func TestMachine_AClampedRecoveryGivenUpAtSilenceIsAskedAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// The producer says unsubscribed one second after the request was asked, before the API took
+// it: the alive opens the producer's gap anew while the recovery is out, which still covers
+// it. Silent for the twenty-five seconds after the API took the request, it is given up, and
+// the one asked for again starts where the given-up one started.
+func TestMachine_AnUnsubscribedAliveBeforeTheApiTookAClampedRecoveryDoesNotMoveWhereItIsAskedAgainFrom(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.advance(time.Second)
+	f.unsubscribed(live)
+	f.accept(clamped)
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}

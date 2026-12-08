@@ -1148,8 +1148,14 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 		// back to the producer's clock at the reading it was placed at, as this alive and
 		// those before it place it
 		m.clockLanes(t)
+	}
+	if !t.everRecovered {
 		// and nothing a lane holds is after the producer's clock at a disable read before
-		// this producer's first alive: what the sessions dropped came after it
+		// this producer's first alive: what the sessions dropped came after it. Unlike the
+		// starts above, a recovery in flight does not end it: the first alive may have placed
+		// the disable at the SDK's clock and asked at once, and the alive that shows the
+		// producer's clock moves it back before the start that was asked from, the gap with
+		// it (uncover), for the recovery that follows to ask for what lies between
 		m.clockDisable(t)
 	}
 	markAt = earlierOf(markAt, point)
@@ -1163,6 +1169,12 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	if subscribed {
 		t.safePoint = laterOf(t.safePoint, markAt)
 	} else {
+		if a := t.active; a != nil {
+			// before the gap is opened, which numbers the producer's own gap anew, past what
+			// the recovery covers: it is given up on this alive or at silence, and asks again
+			// from where it asked
+			m.askedAgainFrom(t, a)
+		}
 		m.openProducerGap(t, markAt, causeUnsubscribed)
 		if a := t.active; a != nil && a.accepted && received.mono >= a.acceptedAt {
 			// still unsubscribed after the producer took the request: it lost it,
@@ -1890,10 +1902,12 @@ func (m *machine) holdLanesAt(t *track, point time.Time) {
 		}
 		lower(&l.checkpoint)
 		if l.gap != nil {
+			from := l.gap.from
 			lower(&l.gap.from)
 			if l.gap.fromLate {
 				lower(&l.gap.lateFrom)
 			}
+			m.uncover(t, l.gap, from)
 		}
 		if l.hasLoss {
 			lower(&l.lossFrom)
@@ -1901,6 +1915,16 @@ func (m *machine) holdLanesAt(t *track, point time.Time) {
 		if l.lateSet {
 			lower(&l.lateFrom)
 		}
+	}
+}
+
+// uncover renumbers the gap whose start went back from was, when it is now before where the
+// recovery in flight asked from: the recovery covers what lies after its start, not what the
+// gap now reaches back to, so the gap outlives it and the next recovery asks for the rest.
+func (m *machine) uncover(t *track, g *gap, was time.Time) {
+	if a := t.active; a != nil && g.seq <= a.covers && g.from.Before(was) && g.from.Before(a.after) {
+		m.gapSeq++
+		g.seq = m.gapSeq
 	}
 }
 
@@ -2222,8 +2246,8 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 // earliestInWindow is the earliest time at or after low among the starts of the producer's
 // gap, the client's rewind and its lanes' gaps, and the starts of the recoveries that its
 // lanes' gaps ask for again (gap.asked), and whether there is one. The producer's own gap asks
-// for no recovery again: a recovery it covered that a session dropped is that lane's gap from
-// then on (retryWhatWasDropped).
+// for the recovery it covered that was given up (askedAgainFrom); one a session dropped is
+// that lane's gap from then on (retryWhatWasDropped).
 func (m *machine) earliestInWindow(t *track, low time.Time) (time.Time, bool) {
 	var earliest time.Time
 	found := false
@@ -2234,6 +2258,7 @@ func (m *machine) earliestInWindow(t *track, low time.Time) (time.Time, bool) {
 	}
 	if t.gap != nil {
 		consider(t.gap.from, true)
+		consider(t.gap.asked.earliestFrom(low))
 	}
 	if t.rewind != nil {
 		consider(t.rewind.from, true)
@@ -2639,9 +2664,26 @@ func (m *machine) giveUp(t *track, mono time.Duration, reason string, lost bool)
 	if lost {
 		how = endedLost
 	}
+	m.askedAgainFrom(t, a)
 	m.ended(t, a, mono, how, lost)
 	m.counters.abandoned++
 	m.log.Infof("Recovery %d of producer %d given up: %s", a.requestID, t.id, reason)
+}
+
+// askedAgainFrom has the gaps the recovery a covers, the producer's and the lanes', ask for
+// it again from no later than it asked (gap.asked) while that is inside the window: asked for
+// from the window's edge as it is then, a recovery clamped to the window would never ask for
+// what lies between its start and the edge. Before the recovery is ended, and before an alive
+// or the silence opens the producer's gap anew, past what the recovery covers.
+func (m *machine) askedAgainFrom(t *track, a *active) {
+	if t.gap != nil && t.gap.seq <= a.covers {
+		t.gap.asked = t.gap.asked.with(a.after)
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.gap != nil && l.gap.seq <= a.covers {
+			l.gap.asked = l.gap.asked.with(a.after)
+		}
+	}
 }
 
 // How a recovery ended, as the net's warning says it.

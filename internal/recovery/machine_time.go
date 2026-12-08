@@ -99,6 +99,11 @@ func (m *machine) tick() {
 			last = max(last, t.enabledAt)
 			if !t.inactive && mono-last > m.settings.maxInactivity {
 				t.inactive = true
+				if a := t.active; a != nil {
+					// before the gap is opened, which numbers the producer's own gap anew, past
+					// what the recovery covers
+					m.askedAgainFrom(t, a)
+				}
 				m.openProducerGap(t, t.lastAliveMark, causeAliveIntervalViolation)
 				// a producer that went silent while a recovery was in flight may have lost it
 				m.giveUp(t, mono, "the producer sent no alive for "+m.settings.maxInactivity.String(), false)
@@ -289,8 +294,11 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 // delivery or alive of a session's current queue among them is a start of its lane, judged
 // as though nothing replayed were in its wait, so that the resume point published does not
 // pass what the queue may have dropped before it. The checkpoint the lane had when it was
-// taken accounts for a completion handled ahead of it.
-func (m *machine) sampleAtClose(f fact) {
+// taken accounts for a completion handled ahead of it. It reports whether the sample could
+// not be judged yet, the producer's clock offset being stale: a fresh alive of the producer
+// queued behind it makes the offset fresh once handled, and the actor reads the sample again
+// then.
+func (m *machine) sampleAtClose(f fact) (stale bool) {
 	var (
 		id          uuid.UUID
 		gen         uint64
@@ -301,23 +309,27 @@ func (m *machine) sampleAtClose(f fact) {
 	switch f := f.(type) {
 	case factProcessed:
 		if f.requestID != 0 {
-			return
+			return false
 		}
 		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
 	case factSessionAlive:
 		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
 	default:
-		return
+		return false
 	}
 	s, t, l := m.laneOf(id, producerID)
-	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) || !m.offsetFresh(t, m.mono()) {
-		return
+	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) {
+		return false
+	}
+	if !m.offsetFresh(t, m.mono()) {
+		return true
 	}
 	if t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
 		jumped := l.jumpedBy(taken.mono)
 		m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
 		l.lateAsked = l.lateAsked.withAll(jumped.asked)
 	}
+	return false
 }
 
 // lateFound says the lane is late where its queue may have lost messages to a queue

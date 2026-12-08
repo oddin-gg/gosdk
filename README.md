@@ -489,8 +489,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   the producer, the producer's clock is not known yet, and the SDK cannot place the
   disable on it: until that alive `TimestampForRecovery()` is the zero time, a full
   snapshot, whatever start the client set (with an initial snapshot interval, the start
-  a cold start asks from, the interval back from the feed's start, also for a producer
-  the SDK learns later), also for a producer disabled before the feed
+  a cold start asks from, the interval back from the feed's start, or the point itself
+  where that is earlier, also for a producer the SDK learns later), also for a producer disabled before the feed
   opened and never enabled since. When the client enables the producer
   again, every subscription that receives it gets a gap from its disabled start (one
   opened while the producer was disabled, from where it opened), the producer is down

@@ -2851,22 +2851,30 @@ func TestActor_SamplesOfOneSessionAreHandledInTheOrderItPostedThemUnderLoad(t *t
 // recovery that started later and that the session took after the sample, moved its
 // checkpoint past that.
 func TestActor_LateSampleQueuedAtTheCloseTakesTheResumePointBack(t *testing.T) {
-	lateSampleAtTheClose(t, false, false)
+	lateSampleAtTheClose(t, false, false, false)
 }
 
 // So does one the actor took off its queue just as the close was signalled: it is the
 // close's, as the samples still queued are.
 func TestActor_LateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(t *testing.T) {
-	lateSampleAtTheClose(t, true, false)
+	lateSampleAtTheClose(t, true, false, false)
 }
 
 // So does one queued while the session's closure waits among the essential facts the close
 // handles: the closure takes the session's lane, and the samples are read before it.
 func TestActor_LateSampleQueuedBehindItsSessionsClosureAtTheCloseTakesTheResumePointBack(t *testing.T) {
-	lateSampleAtTheClose(t, false, true)
+	lateSampleAtTheClose(t, false, true, false)
 }
 
-func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses bool) {
+// So does one of a producer whose clock offset has lapsed by the close, with a fresh alive of
+// the producer queued behind it: the samples are read first, and the alive makes the offset
+// fresh only once handled, so the late start must not be lost for the stale offset the sample
+// meets.
+func TestActor_LateSampleQueuedAheadOfAFreshAliveAtTheCloseTakesTheResumePointBack(t *testing.T) {
+	lateSampleAtTheClose(t, false, false, true)
+}
+
+func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, offsetLapsed bool) {
 	t.Helper()
 	r := newActorRig(t)
 	blockRecoveryPosts(r)
@@ -2920,6 +2928,15 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses bool
 	}
 	// session 1 takes a late message, then the recovery's marker; the marker, an essential
 	// fact, is handled ahead of the sample, which is still queued as the actor closes
+	if offsetLapsed {
+		// no alive of the producer for longer than its clock offset is fresh, and the
+		// session has just taken a message of the recovery's replay: its lane is not quiet
+		r.clock.advance(10 * time.Second)
+		replayed := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: replayed.Wall(), taken: replayed, requestID: tr.active.requestID})
+		r.a.drainSamples()
+		r.clock.advance(time.Second)
+	}
 	now := r.stamp()
 	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-lateBy), taken: now})
 	r.clock.advance(10 * time.Millisecond)
@@ -2944,6 +2961,10 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses bool
 	}
 	if sessionCloses {
 		r.a.postEssential(factClosed{session: sid(1)})
+	}
+	if offsetLapsed {
+		// a fresh alive of the producer queued behind the sample, ahead of the close
+		r.postAlive(preID, true)
 	}
 	r.closeBeforeRunning()
 	if got := r.timestampForRecovery(preID); got.After(finished) {
