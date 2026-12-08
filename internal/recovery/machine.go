@@ -3380,6 +3380,12 @@ func (m *machine) enabledAgain(t *track) {
 			// queue's limit may have dropped (lane.lateAsked): the recovery of the gap asks
 			// from no later than the earliest still inside the window
 			l.gap.asked = l.gap.asked.withAll(l.lateAsked)
+			if a := t.active; a != nil {
+				// and the one in flight at the enable, asked after the late start was set: it
+				// is in neither lateAsked nor the gap's asked once the late start is cleared
+				// (loseLane takes it through heldAsked)
+				l.gap.asked = l.gap.asked.with(a.after)
+			}
 			l.lateSet, l.lateFrom, l.genuine, l.lateAsked = false, time.Time{}, false, nil
 		}
 		lanes++

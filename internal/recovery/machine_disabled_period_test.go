@@ -1970,3 +1970,28 @@ func TestDisabledPeriod_ARestartFromThePointPublishedForADisableBeforeTheFirstAl
 			fmtTime(after), fmtTime(point), fmtTime(droppedFrom))
 	}
 }
+
+// A window of an hour: the clamped recovery of the live producer is in flight, accepted, when
+// the session is late, genuinely, from a start set after that request (so lateAsked has not
+// taken its start), and the client disables the producer and enables it again. The enable's gap
+// joins the late start and the start of the recovery in flight; the session completes that
+// recovery, and the recovery of the disabled period asks from the start of the one in flight,
+// the earliest still inside the window, not from the edge as it is then, which lies past it.
+func TestDisabledPeriod_AnEnableThatJoinsALateStartAlsoJoinsTheStartOfTheRecoveryInFlight(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	l := laneOf(f, 1, live)
+	l.lateSet, l.genuine, l.lateFrom, l.lateAsked = true, true, l.checkpoint, nil
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(10*time.Second, pre)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expect(t, l.lateSet, false, "the late start joined the enable's gap")
+	expect(t, f.inFlight(live), clamped.requestID, "the clamped recovery is still in flight at the enable")
+	f.complete(clamped, 1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "the recovery of the disabled period")
+	expectTime(t, again.after, clamped.after, "from where the recovery in flight asked")
+}
