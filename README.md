@@ -243,6 +243,25 @@ player, err := client.Player(ctx, playerURN) // cached, on demand
 `Client.CompetitorWithoutPlayerProfiles` never does. The SDK logs one Info
 line at `Client.New` when the option is off.
 
+### Match fixture
+
+The match snapshot delivered with a feed message also carries the match's
+fixture (`Match.Fixture`): one `/fixture` request per cold match, on the
+message-delivery path. The first recovery after start touches thousands of
+matches, so these requests add up next to the `/summary` ones. A consumer
+that does not read `Match.Fixture` there can skip them:
+
+```go
+cfg := gosdk.NewConfig(token, env,
+    gosdk.WithMatchFixture(false))
+// The match of a feed message has the zero Match.Fixture.
+m, err := client.Match(ctx, matchURN) // m.Fixture is resolved as before
+```
+
+`Client.Match`, `Client.LiveMatches`, `Client.MatchesFor` and
+`Client.ListMatches` always resolve the fixture. The SDK logs one Info line
+at `Client.New` when the option is off.
+
 ### When the REST API is down
 
 Building the event of a feed message may need the REST API (a match, its
