@@ -1772,8 +1772,15 @@ func TestDisabledPeriod_TheFirstAliveOfAProducerBehindTheSDKsClockPlacesADisable
 // droppedFrom, by the producer's clock.
 func restartSkipsNothing(t *testing.T, point, droppedFrom time.Time) {
 	t.Helper()
-	restart := newFeed(t)
-	restart.clock.advance(5 * time.Minute)
+	restartSkipsNothingWithInterval(t, 0, 5*time.Minute, point, droppedFrom)
+}
+
+// restartSkipsNothingWithInterval is restartSkipsNothing for a restart after the given time
+// whose first recovery of a cold start asks an initial snapshot interval back (none with 0).
+func restartSkipsNothingWithInterval(t *testing.T, interval, after time.Duration, point, droppedFrom time.Time) {
+	t.Helper()
+	restart := withSettings(t, func(s *recoverySettings) { s.initialSnapshot = interval })
+	restart.clock.advance(after)
 	restart.cat.from[live] = point
 	restart.open(1, all)
 	restart.startFeed()
@@ -1789,12 +1796,23 @@ func restartSkipsNothing(t *testing.T, point, droppedFrom time.Time) {
 // of the live producer, which must be a full snapshot.
 func (f *feed) closeAndResume() time.Time {
 	f.t.Helper()
+	point := f.closeAndResumeCold()
+	if !point.IsZero() {
+		f.t.Errorf("the resume point at the close is %s, want a full snapshot", fmtTime(point))
+	}
+	return point
+}
+
+// closeAndResumeCold is closeAndResume without the check of the point, for a feed with an initial
+// snapshot interval, whose point is the start a cold start asks from.
+func (f *feed) closeAndResumeCold() time.Time {
+	f.t.Helper()
 	f.m.beginClosing()
 	f.m.publishResumePoints()
 	f.close(1)
 	point, ok := f.resume(live)
-	if !ok || !point.IsZero() {
-		f.t.Errorf("the resume point at the close is %s, want a full snapshot", fmtTime(point))
+	if !ok {
+		f.t.Fatal("no resume point at the close")
 	}
 	return point
 }
@@ -1822,8 +1840,10 @@ func TestDisabledPeriod_AProducerDisabledBeforeTheFeedOpensPublishesAFullSnapsho
 // learn it, enabled, before any alive of it: the lane starts at the registration by the SDK's
 // clock, after what the producer sent once the session registered, by its own. The point
 // published from then on is a full snapshot, and a restart from the one at the close skips
-// nothing the session dropped.
-func TestDisabledPeriod_AProducerLearnedLateAndEnabledBeforeItsFirstAlivePublishesAFullSnapshot(t *testing.T) {
+// nothing the session dropped, with no initial snapshot interval and with one of five minutes
+// ten minutes later: the start of a cold start, counted back from the feed's start, is the
+// point, as for a producer the machine had at the start.
+func TestDisabledPeriod_AProducerLearnedLateAndEnabledBeforeItsFirstAlivePublishesTheStartOfAColdStart(t *testing.T) {
 	f := lateFeed(t)
 	f.cat.setDisabled(live, true)
 	at, registered := f.stamp(), f.cat.registration()
@@ -1840,10 +1860,41 @@ func TestDisabledPeriod_AProducerLearnedLateAndEnabledBeforeItsFirstAlivePublish
 	if f.m.byID[live] == nil {
 		t.Fatal("the machine did not learn the live producer from the message")
 	}
-	if point, ok := f.resume(live); !ok || !point.IsZero() {
-		t.Errorf("the resume point once the producer is learned is %s, want a full snapshot", fmtTime(point))
+	if point, ok := f.resume(live); !ok || point.IsZero() || point.After(droppedFrom) {
+		t.Errorf("the resume point once the producer is learned is %s, want the cold start's, no later than %s", fmtTime(point), fmtTime(droppedFrom))
 	}
-	restartSkipsNothing(t, f.closeAndResume(), droppedFrom)
+	point := f.closeAndResumeCold()
+	restartSkipsNothing(t, point, droppedFrom)
+	restartSkipsNothingWithInterval(t, 5*time.Minute, 10*time.Minute, point, droppedFrom)
+}
+
+// A session registers while the live producer, its clock a minute behind the SDK's, is disabled
+// and unknown to the machine; its first alive, generated while disabled, has the machine learn it
+// disabled. With an initial snapshot interval of five minutes the point published until the
+// producer's first alive that finds it enabled is the start a cold start asks from, counted back
+// from the feed's start, and a restart ten minutes later with the same interval asks no later
+// than what the producer sent in the first part of the disabled time.
+func TestDisabledPeriod_AProducerLearnedFromADisabledAlivePublishesTheStartOfAColdStart(t *testing.T) {
+	f := lateFeed(t)
+	f.cat.setDisabled(live, true)
+	at, registered := f.stamp(), f.cat.registration()
+	f.cat.from[live] = at.Wall()
+	f.openRegistered(1, all, at, registered)
+	droppedFrom := at.Wall().Add(-time.Minute + time.Second)
+	f.startFeed()
+	f.alive(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.withAlivesOf(time.Minute, pre)
+	f.clock.advance(time.Second)
+	f.m.alive(live, f.now().Add(-time.Minute), f.now().Add(-time.Minute), f.stamp(), true)
+	if f.m.byID[live] == nil {
+		t.Fatal("the machine did not learn the live producer from the alive")
+	}
+	point, ok := f.resume(live)
+	if !ok || point.IsZero() || point.After(droppedFrom) {
+		t.Fatalf("the resume point once the producer is learned is %s, want the cold start's, no later than %s", fmtTime(point), fmtTime(droppedFrom))
+	}
+	restartSkipsNothingWithInterval(t, 5*time.Minute, 10*time.Minute, f.closeAndResumeCold(), droppedFrom)
 }
 
 // A window of an hour and one session: the clamped recovery fails on the snapshot-complete

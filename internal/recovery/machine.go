@@ -201,6 +201,9 @@ type machine struct {
 	closed bool
 	// startedAt is when the feed opened, on the monotonic clock.
 	startedAt time.Duration
+	// startReading is the clock's reading at the start, from which a cold start counts the
+	// initial snapshot interval back, for a producer learned after the start too (addTrack).
+	startReading Stamp
 	// connected says the transport has reported its connection up with every
 	// session's channel bound: not before its first up, so the first recovery
 	// cannot go out to queues that do not exist yet.
@@ -483,12 +486,20 @@ func (m *machine) start() {
 		}
 	}
 	at := m.clock.Now()
+	m.startReading = at
 	for _, t := range m.tracks {
 		// nothing before the start counts: a change not read yet is placed no earlier
 		t.readAt, t.readAtSet = at, true
-		if m.settings.initialSnapshot > 0 {
-			t.coldStart = at.Wall().Add(-m.settings.initialSnapshot)
-		}
+		m.setColdStart(t)
+	}
+}
+
+// setColdStart gives a track the start a cold start asks from: the initial snapshot interval
+// counted back from the feed's start reading, the same for a producer the machine learns
+// after the start as for one it had then.
+func (m *machine) setColdStart(t *track) {
+	if m.settings.initialSnapshot > 0 {
+		t.coldStart = m.startReading.Wall().Add(-m.settings.initialSnapshot)
 	}
 }
 
@@ -3980,6 +3991,7 @@ func (m *machine) addTrack(producer types.Producer, at Stamp) *track {
 	m.byID[t.id] = t
 	enabled := false
 	if m.started {
+		m.setColdStart(t)
 		enabled = m.seeEnabling(t)
 	}
 	for _, s := range m.sessions {
@@ -4230,8 +4242,8 @@ type track struct {
 	disabledUnclocked bool
 	disabledAt        Stamp
 	disabledAtSet     bool
-	// coldStart is the start a cold start asks from, taken at the feed's start: the initial
-	// snapshot interval counted back from it; the zero time, a full snapshot, with no interval.
+	// coldStart is the start a cold start asks from, taken at the feed's start (also for a producer
+	// learned later): the initial snapshot interval counted back from it; the zero time, a full snapshot, with no interval.
 	// What is published before the first alive of a producer disabled before it (disabledBeforeFirstAlive).
 	coldStart time.Time
 	// published is the resume point last published, nil for none.
