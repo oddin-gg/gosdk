@@ -647,3 +647,73 @@ func TestMachine_AnUnsubscribedAliveBeforeTheApiTookAClampedRecoveryDoesNotMoveW
 	expect(t, again.requestID != clamped.requestID, true, "asked for again")
 	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
 }
+
+// The clamped recovery of the producer's own gap is in flight when session 1's queue is lost,
+// and it is given up with it. The session then closes, so that only the producer's gap is left
+// of the recovery's, and the one asked for again, which session 2 awaits, starts where the
+// given-up one started, not at the window's edge as it is then.
+func TestMachine_AClampedRecoveryGivenUpForALostQueueAsksAgainFromWhereItAskedOnceTheSessionClosed(t *testing.T) {
+	f, clamped := clampedFeed(t, 1, 2)
+	f.accept(clamped)
+	f.advance(10 * time.Second)
+	f.lost(1)
+	f.close(1)
+	expect(t, f.m.byID[live].active == nil || f.m.byID[live].active.requestID != clamped.requestID, true, "given up")
+	f.runWithAlives(10 * time.Second)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// The clamped recovery of the producer's own gap has the session's reset under way, and takes
+// longer than the maximum recovery time (thirty seconds here): it is given up, not failed, so
+// that the recovery asked for once the reset is done asks from where it started, not from the
+// window's edge as it is then.
+func TestMachine_AClampedRecoveryGivenUpForTheMaximumTimeWithAResetUnderWayAsksAgainFromWhereItAsked(t *testing.T) {
+	settings := defaultSettings()
+	settings.maxRecoveryTime = 30 * time.Second
+	f := newFeedWith(t, settings, 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.runWithAlives(10 * time.Second)
+	f.advance(70 * time.Minute)
+	f.alive(live)
+	clamped := f.lastSnapshot(live)
+	f.accept(clamped)
+	f.m.session(sid(1)).underway = 1
+	f.runWithAlives(31 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.m.session(sid(1)).underway = 0
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// Only the session's lane has a gap older than the window, the producer's own gap none: the
+// client enabled the producer seventy minutes after its start, and the first alive, stamped five
+// seconds ahead, asks for the lane's gap from the window's edge. The API takes the request and
+// the producer then goes silent, so that it is given up: the one asked for again asks from where
+// the given-up one started, not from the edge as it is then.
+func TestMachine_AClampedRecoveryOfALaneGapAloneGivenUpAtSilenceAsksAgainFromWhereItAsked(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.cat.from[live] = f.now().Add(-5 * time.Second)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(2 * time.Second)
+	f.cat.setDisabled(live, true)
+	f.advance(70 * time.Minute)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(live, 5*time.Second, true)
+	first := f.lastSnapshot(live)
+	expect(t, f.m.byID[live].gap == nil, true, "the producer has no gap of its own")
+	f.accept(first)
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	expectTime(t, again.after, first.after, "from where the given-up recovery asked")
+}
