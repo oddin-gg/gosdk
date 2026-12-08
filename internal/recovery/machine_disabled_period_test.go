@@ -1995,3 +1995,64 @@ func TestDisabledPeriod_AnEnableThatJoinsALateStartAlsoJoinsTheStartOfTheRecover
 	expect(t, again.requestID != clamped.requestID, true, "the recovery of the disabled period")
 	expectTime(t, again.after, clamped.after, "from where the recovery in flight asked")
 }
+
+// A late start that is not genuine (every late delivery of the spell was explained by replay
+// traffic) is not what the enable joins to its gap: the lane keeps it, and the gap of the disabled
+// period does not count as the producer's recovery of what lateness dropped.
+func TestDisabledPeriod_AnEnableLeavesALateStartThatIsNotGenuineWithTheLane(t *testing.T) {
+	f, _ := clampedThenQuiet(t)
+	l := laneOf(f, 1, live)
+	l.genuine = false
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(10*time.Second, pre)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expect(t, l.lateSet, true, "the late start stays with the lane")
+	expect(t, l.gap != nil && l.gap.fromLate, false, "the enable's gap does not take it")
+}
+
+// A lane whose gap of an earlier enable already joined a late start, still open, is late again
+// from a later start when the client disables the producer and enables it once more: the gap
+// keeps the earlier late start.
+func TestDisabledPeriod_AnEnableKeepsTheEarlierLateStartOfAGapThatAlreadyJoinedOne(t *testing.T) {
+	f, _ := clampedThenQuiet(t)
+	l := laneOf(f, 1, live)
+	first := l.lateFrom
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(10*time.Second, pre)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	if l.gap == nil || !l.gap.fromLate || !l.gap.lateFrom.Equal(first) {
+		t.Fatalf("the first enable's gap is not late from %s: %+v", fmtTime(first), l.gap)
+	}
+	// the lane is late again, from a later start, with the gap still open
+	later := f.now()
+	l.lateSet, l.genuine, l.lateFrom = true, true, later
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(10*time.Second, pre)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	if l.gap == nil || !l.gap.fromLate {
+		t.Fatal("the gap of the second enable is not late")
+	}
+	expectTime(t, l.gap.lateFrom, first, "the gap keeps the earlier late start")
+}
+
+// What the late start asked, that the enable joins to its gap, is not kept by the lane: a late
+// start it takes later starts from nothing.
+func TestDisabledPeriod_AnEnableClearsWhatTheLateStartAsked(t *testing.T) {
+	f, clamped := clampedThenQuiet(t)
+	l := laneOf(f, 1, live)
+	expect(t, len(l.lateAsked) > 0, true, "the late start asked something")
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.withAlivesOf(10*time.Second, pre)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	expect(t, len(l.lateAsked), 0, "what the late start asked is cleared")
+	expect(t, len(l.gap.asked) > 0, true, "the gap took it")
+	expectTime(t, l.gap.asked[0], clamped.after, "from where the clamped recovery asked")
+}
