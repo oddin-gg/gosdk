@@ -603,3 +603,47 @@ func TestMachine_TheConnectionLostWhileAClampedRecoveryIsInFlightAsksAgainFromWh
 	expect(t, again.requestID != clamped.requestID, true, "the recovery of the loss")
 	expectTime(t, again.after, clamped.after, "from where the clamped recovery asked")
 }
+
+// The clamped recovery of the producer's own gap is accepted, and ten seconds on the producer
+// says unsubscribed: it lost the request, and the machine gives it up. The recovery asked for
+// again asks from where the given-up one asked, not from the edge ten seconds on.
+func TestMachine_AClampedRecoveryGivenUpAtAnUnsubscribedAliveIsAskedAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	f.advance(10 * time.Second)
+	f.unsubscribed(live)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// As above, the producer silent for the twenty-five seconds after the API took the request.
+func TestMachine_AClampedRecoveryGivenUpAtSilenceIsAskedAgainFromWhereItAsked(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// The producer says unsubscribed one second after the request was asked, before the API took
+// it: the alive opens the producer's gap anew while the recovery is out, which still covers
+// it. Silent for the twenty-five seconds after the API took the request, it is given up, and
+// the one asked for again starts where the given-up one started.
+func TestMachine_AnUnsubscribedAliveBeforeTheApiTookAClampedRecoveryDoesNotMoveWhereItIsAskedAgainFrom(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.advance(time.Second)
+	f.unsubscribed(live)
+	f.accept(clamped)
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}

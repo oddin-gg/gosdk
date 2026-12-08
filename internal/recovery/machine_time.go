@@ -99,6 +99,11 @@ func (m *machine) tick() {
 			last = max(last, t.enabledAt)
 			if !t.inactive && mono-last > m.settings.maxInactivity {
 				t.inactive = true
+				if a := t.active; a != nil {
+					// before the gap is opened, which numbers the producer's own gap anew, past
+					// what the recovery covers
+					m.askedAgainFrom(t, a)
+				}
 				m.openProducerGap(t, t.lastAliveMark, causeAliveIntervalViolation)
 				// a producer that went silent while a recovery was in flight may have lost it
 				m.giveUp(t, mono, "the producer sent no alive for "+m.settings.maxInactivity.String(), false)
