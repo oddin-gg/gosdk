@@ -4782,8 +4782,9 @@ type gap struct {
 	onlyLate bool
 	// asked are where the recoveries asked from whose messages the session dropped or lost,
 	// or its queue may have dropped while it was late, and that this gap asks for again
-	// (retryWhatWasDropped, heldAsked, lane.lateAsked), each on its own: a lane's gap alone
-	// has them. A recovery of the gap asks from no later than the earliest of them still
+	// (retryWhatWasDropped, heldAsked, lane.lateAsked, askedAgainFrom), each on its own: a
+	// lane's gap has them, and the producer's gap has those of the recoveries it covered that
+	// were given up (askedAgainFrom). A recovery of the gap asks from no later than the earliest of them still
 	// inside the window (after, earliestInWindow):
 	// clamped to the window's edge as it is then, it would skip the start of what that
 	// recovery sent.
