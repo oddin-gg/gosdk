@@ -730,6 +730,7 @@ func (m *machine) reseed(t *track, to time.Time, at Stamp) {
 		}
 		// a new number, so a recovery already asked for does not close it: it
 		// covered what the old seed said
+		m.renumbering(t, l.gap)
 		m.gapSeq++
 		l.gap.from, l.gap.seq = from, m.gapSeq
 	}
@@ -2585,6 +2586,7 @@ func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 		// the producer's gap, which a start the client sets never moved, is the lane's now
 		l.lose(r.outage)
 	}
+	m.renumbering(m.byID[l.producer], l.gap)
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
 	// clamped to the window again a moment later, the gap's start would ask from past where
 	// the recovery it repeats asked: what lies between would never be asked for
