@@ -129,7 +129,9 @@ func TestActor_AnAliveOnTimeDuringADisableCorrectsTheWindowBeforeTheRecoveryOfTh
 	r.a.postEssential(factTick{})
 	r.clock.advance(time.Second)
 	whileDisabled := r.stamp()
-	r.a.onAliveClock(preID, whileDisabled.Wall(), whileDisabled)
+	// the producer's clock is ten minutes behind the SDK's: the alive's offset is not zero
+	clockOf := whileDisabled.Wall().Add(-10 * time.Minute)
+	r.a.onAliveClock(preID, clockOf, whileDisabled)
 	r.clock.advance(time.Second)
 	if err := r.pm.SetProducerState(t.Context(), preID, true); err != nil {
 		t.Fatal(err)
@@ -142,8 +144,46 @@ func TestActor_AnAliveOnTimeDuringADisableCorrectsTheWindowBeforeTheRecoveryOfTh
 	if tr.active == nil {
 		t.Fatal("the recovery of the disabled time was not asked for")
 	}
+	// whatever was told ahead of the fact is the alive's own reading, and kept once
+	var kept []clockOffset
+	for _, o := range tr.recentOffsets {
+		if o.at == whileDisabled.mono {
+			kept = append(kept, o.offset)
+		}
+	}
+	if len(kept) != 1 || kept[0] != measureOffset(clockOf, whileDisabled) {
+		t.Fatalf("the offsets the machine keeps for the alive of the disabled time are %v, want its own, once", kept)
+	}
 	if after := tr.active.after; after.After(disabledAt) {
 		t.Fatalf("the recovery of the disabled time asks from %s, after the disable at %s: what the producer sent during it is skipped",
 			fmtTime(after), fmtTime(disabledAt))
 	}
+}
+
+// The alives of the disabled time wait in the actor until a fact that is not an alives fact
+// tells them, and are told once: an alive told again after its minute, by a later such fact,
+// would be kept in the offsets with its old reading, which the points ignore but the list
+// holds.
+func TestActor_AnAliveOfTheDisabledTimeIsToldOnceNotAgainAfterItsMinute(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	r.clock.advance(time.Second)
+	first := r.stamp()
+	r.a.onAliveClock(liveID, first.Wall().Add(-10*time.Minute), first)
+	r.a.postEssential(factTick{})
+	r.drainAll()
+	tr := r.a.machine.byID[liveID]
+	expect(t, len(tr.recentOffsets), 1, "offsets kept once the first alive is told")
+
+	r.clock.advance(2 * time.Minute)
+	r.postAlive(liveID, true)
+	r.drainAll()
+	r.a.postEssential(factTick{})
+	r.drainAll()
+	for _, o := range tr.recentOffsets {
+		if o.at == first.mono {
+			t.Fatalf("the first alive's offset, a minute old, was told again: %v", tr.recentOffsets)
+		}
+	}
+	expect(t, len(tr.recentOffsets), 1, "offsets kept: the alive that counted, a minute after the first")
 }
