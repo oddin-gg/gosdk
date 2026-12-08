@@ -2610,6 +2610,13 @@ func (m *machine) witnessed(a *active) bool {
 // for again after the backoff. Once it has failed more often in a row than it is
 // re-issued, the producer stays down and it is asked for at a slow, steady pace.
 func (m *machine) failed(t *track, a *active, mono time.Duration, reason, how string) {
+	if how == endedTimedOut {
+		// no snapshot complete in time, nor the maximum recovery time: what it sent may be
+		// on its way, and its start may be inside the window still, so the recovery that asks
+		// again asks from no later than it did, as one given up does (askedAgainFrom). A
+		// refusal keeps its own rule: the start likely lay before the API's window
+		m.askedAgainFrom(t, a)
+	}
 	m.ended(t, a, mono, how, false)
 	m.publishInfo(t, a, false)
 	m.counters.failed++
