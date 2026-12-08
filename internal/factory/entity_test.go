@@ -157,7 +157,7 @@ func newEntityFactory(t *testing.T, srv *httptest.Server) *EntityFactory {
 		Timeout: 2 * time.Second,
 	})
 	cm := cache.NewManager(t.Context(), apiClient, cfg, log.New(nil), nil)
-	return NewEntityFactory(cm, true)
+	return NewEntityFactory(cm, true, true)
 }
 
 // --- BuildSport / BuildSports ---
@@ -411,7 +411,7 @@ func assertRosterIDsOnly(t *testing.T, side string, c types.Competitor) {
 
 func TestEntityFactory_BuildMatch_RosterProfilesOff(t *testing.T) {
 	srv, hits := playerCountingServer(t, http.StatusOK)
-	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false, true)
 
 	urn, _ := types.ParseURN("od:match:99")
 	m, err := f.BuildMatch(t.Context(), *urn, []types.Locale{types.EnLocale}, nil)
@@ -433,7 +433,7 @@ func TestEntityFactory_BuildMatch_RosterProfilesOff(t *testing.T) {
 
 func TestEntityFactory_BuildMatch_RosterProfilesOn(t *testing.T) {
 	srv, hits := playerCountingServer(t, http.StatusOK)
-	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, true)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, true, true)
 
 	urn, _ := types.ParseURN("od:match:99")
 	m, err := f.BuildMatch(t.Context(), *urn, []types.Locale{types.EnLocale}, nil)
@@ -456,7 +456,7 @@ func TestEntityFactory_BuildMatch_RosterProfilesOn(t *testing.T) {
 
 func TestEntityFactory_BuildMatch_RosterProfilesOffIgnoresPlayerFailures(t *testing.T) {
 	srv, _ := playerCountingServer(t, http.StatusInternalServerError)
-	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false, true)
 
 	urn, _ := types.ParseURN("od:match:99")
 	m, err := f.BuildMatch(t.Context(), *urn, []types.Locale{types.EnLocale}, nil)
@@ -470,7 +470,7 @@ func TestEntityFactory_BuildMatch_RosterProfilesOffIgnoresPlayerFailures(t *test
 
 func TestEntityFactory_BuildCompetitorWithoutPlayerProfiles(t *testing.T) {
 	srv, hits := playerCountingServer(t, http.StatusOK)
-	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, true)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, true, true)
 
 	urn, _ := types.ParseURN("od:competitor:50")
 	c, err := f.BuildCompetitorWithoutPlayerProfiles(t.Context(), *urn, []types.Locale{types.EnLocale})
@@ -485,7 +485,7 @@ func TestEntityFactory_BuildCompetitorWithoutPlayerProfiles(t *testing.T) {
 
 func TestEntityFactory_BuildCompetitorWithPlayerProfiles(t *testing.T) {
 	srv, _ := playerCountingServer(t, http.StatusOK)
-	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false)
+	f := NewEntityFactory(newEntityFactory(t, srv).cacheManager, false, true)
 
 	urn, _ := types.ParseURN("od:competitor:50")
 	c, err := f.BuildCompetitorWithPlayerProfiles(t.Context(), *urn, []types.Locale{types.EnLocale})

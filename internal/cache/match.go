@@ -409,7 +409,7 @@ func (m *LocalizedMatch) snapshot() (
 //   - the tournament (with its embedded sport summary)
 //   - per-competitor profiles (across the requested locales)
 //   - home/away team competitors when the sport format is "classic"
-//   - the fixture (in the primary locale)
+//   - the fixture (in the primary locale), unless withFixture is false
 //   - the live status snapshot (with localized status-code description)
 //
 // sportID overrides the cached sportID when non-nil — used by feed
@@ -421,6 +421,7 @@ func BuildMatch(
 	id types.URN,
 	sportID *types.URN,
 	locales []types.Locale,
+	withFixture bool,
 ) (*types.Match, error) {
 	if len(locales) == 0 {
 		return nil, fmt.Errorf("BuildMatch: no locales supplied")
@@ -502,10 +503,16 @@ func BuildMatch(
 		}
 	}
 
-	// Fixture (primary locale).
-	fixture, err := factory.BuildFixture(ctx, id, locales[0])
-	if err != nil {
-		return nil, fmt.Errorf("build fixture %s: %w", id.ToString(), err)
+	// Fixture (primary locale). Skipped on request: the zero Fixture
+	// stays and no /fixture request is made.
+	var fixture *types.Fixture
+	if withFixture {
+		fixture, err = factory.BuildFixture(ctx, id, locales[0])
+		if err != nil {
+			return nil, fmt.Errorf("build fixture %s: %w", id.ToString(), err)
+		}
+	} else {
+		fixture = &types.Fixture{}
 	}
 
 	// Status (cache-fed; FetchMatchSummary already populated it as part

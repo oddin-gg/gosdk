@@ -391,11 +391,15 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	// cancel in-flight detached loads.
 	c.cacheManager = cache.NewManager(c.lifetimeCtx, c.apiClient, c.cfgAdpt, c.logger, c.cfg.preloadLocales) //nolint:contextcheck // lifetimeCtx is derived from ctx above; it is the construction-to-Close cancellation root
 
-	entityFactory := factory.NewEntityFactory(c.cacheManager, c.cfg.matchRosterProfiles)
+	entityFactory := factory.NewEntityFactory(c.cacheManager, c.cfg.matchRosterProfiles, c.cfg.matchFixture)
 	if !c.cfg.matchRosterProfiles {
 		// An empty Competitor.Players on a match snapshot is deliberate,
 		// not a miss.
 		c.logger.Info("gosdk: match roster profiles disabled by WithMatchRosterProfiles(false); Competitor.Players is empty on match snapshots, use Competitor.PlayerIDs and Client.Player")
+	}
+	if !c.cfg.matchFixture {
+		// A zero Match.Fixture on a match snapshot is deliberate, not a miss.
+		c.logger.Info("gosdk: match fixture disabled by WithMatchFixture(false); Match.Fixture is empty on match snapshots delivered with feed messages, Client.Match still resolves it")
 	}
 	marketDescriptionFactory := factory.NewMarketDescriptionFactory(
 		c.cacheManager.MarketDescriptionCache,

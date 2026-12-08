@@ -78,6 +78,7 @@ type apiCtl struct {
 	// failure of the key, not a missing player).
 	forbidPlayers atomic.Bool
 	players       atomic.Int32 // GET .../players/<id>/profile
+	fixtures      atomic.Int32 // GET .../sport_events/<id>/fixture
 }
 
 // fail is the failure of a failing switch: the connection is dropped without
@@ -240,6 +241,7 @@ func newTimedMessagePathRig(t *testing.T, tm rigTiming) *messagePathRig {
 			id := parts[len(parts)-2]
 			body := matchSummaryXML
 			if strings.HasSuffix(r.URL.Path, "/fixture") {
+				ctl.fixtures.Add(1)
 				body = fixtureXML
 			}
 			w.Header().Set("Content-Type", "application/xml")
@@ -264,7 +266,7 @@ func newTimedMessagePathRig(t *testing.T, tm rigTiming) *messagePathRig {
 		Timeout: 10 * time.Second,
 	})
 	cm := cache.NewManager(t.Context(), apiClient, cfg, log.New(nil), nil)
-	ef := NewEntityFactory(cm, true)
+	ef := NewEntityFactory(cm, true, true)
 	pm := producer.NewManager(cfg, apiClient, log.New(nil))
 	if err := pm.Open(t.Context()); err != nil {
 		t.Fatalf("producer manager Open: %v", err)

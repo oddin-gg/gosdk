@@ -11,6 +11,7 @@ import (
 type EntityFactory struct {
 	cacheManager        *cache.Manager
 	matchRosterProfiles bool
+	matchFixture        bool
 }
 
 // BuildTournaments resolves a slice of Tournament snapshots.
@@ -112,7 +113,7 @@ func (e *EntityFactory) BuildMatchStatus(ctx context.Context, id types.URN, loca
 func (e *EntityFactory) BuildMatches(ctx context.Context, ids []types.URN, locales []types.Locale) ([]types.Match, error) {
 	result := make([]types.Match, 0, len(ids))
 	for _, id := range ids {
-		m, err := cache.BuildMatch(ctx, e.cacheManager.MatchCache, e, id, nil, locales)
+		m, err := cache.BuildMatch(ctx, e.cacheManager.MatchCache, e, id, nil, locales, true)
 		if err != nil {
 			return nil, err
 		}
@@ -121,17 +122,25 @@ func (e *EntityFactory) BuildMatches(ctx context.Context, ids []types.URN, local
 	return result, nil
 }
 
-// BuildMatch resolves a single Match snapshot. sportID overrides the
-// cached sport when non-nil (used by feed-message decode where the
-// routing key carries the sport).
+// BuildMatch resolves a single Match snapshot as embedded in feed
+// messages. sportID overrides the cached sport when non-nil (the routing
+// key carries the sport). The fixture follows matchFixture: when it is
+// off, Match.Fixture stays the zero value and no /fixture request is made.
 func (e *EntityFactory) BuildMatch(ctx context.Context, id types.URN, locales []types.Locale, sportID *types.URN) (*types.Match, error) {
-	return cache.BuildMatch(ctx, e.cacheManager.MatchCache, e, id, sportID, locales)
+	return cache.BuildMatch(ctx, e.cacheManager.MatchCache, e, id, sportID, locales, e.matchFixture)
+}
+
+// BuildMatchWithFixture ignores matchFixture: the client's own match
+// getters always resolve the fixture.
+func (e *EntityFactory) BuildMatchWithFixture(ctx context.Context, id types.URN, locales []types.Locale, sportID *types.URN) (*types.Match, error) {
+	return cache.BuildMatch(ctx, e.cacheManager.MatchCache, e, id, sportID, locales, true)
 }
 
 // NewEntityFactory ...
-func NewEntityFactory(cacheManager *cache.Manager, matchRosterProfiles bool) *EntityFactory {
+func NewEntityFactory(cacheManager *cache.Manager, matchRosterProfiles, matchFixture bool) *EntityFactory {
 	return &EntityFactory{
 		cacheManager:        cacheManager,
 		matchRosterProfiles: matchRosterProfiles,
+		matchFixture:        matchFixture,
 	}
 }
