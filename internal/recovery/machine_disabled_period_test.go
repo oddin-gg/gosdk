@@ -2098,3 +2098,79 @@ func TestDisabledPeriod_AnAliveOnTimeAfterTheFirstOneStampedAheadMovesTheDisable
 			fmtTime(droppedFrom), fmtTime(earliest))
 	}
 }
+
+// The window is an hour and the client disabled the live producer seventy minutes before its
+// first alive, stamped five seconds ahead: the recovery is clamped to the window's edge. An
+// alive ten seconds behind moves the disable back, which renumbers the session's gap past the
+// recovery in flight. The producer then goes silent and the recovery is given up: the one
+// asked for again starts where the given-up one started, not at the window's edge as it is
+// then.
+func TestDisabledPeriod_ALaneGapRenumberedByTheDisableCorrectionKeepsWhereTheClampedRecoveryAsked(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.cat.from[live] = f.now().Add(-5 * time.Second)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(2 * time.Second)
+	f.cat.setDisabled(live, true)
+	f.advance(70 * time.Minute)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(live, 5*time.Second, true)
+	first := f.lastSnapshot(live)
+	f.accept(first)
+	f.clock.advance(time.Second)
+	f.aliveBehind(live, 10*time.Second)
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	expectTime(t, again.after, first.after, "from where the given-up recovery asked")
+}
+
+// The same for an enable that joins the session's gap, which the recovery in flight covers,
+// with the disabled start and renumbers it: the client disables the producer once more and
+// enables it again while the clamped recovery is out.
+func TestDisabledPeriod_ALaneGapRenumberedByAnEnableKeepsWhereTheClampedRecoveryAsked(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.cat.from[live] = f.now().Add(-5 * time.Second)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(2 * time.Second)
+	f.cat.setDisabled(live, true)
+	f.advance(70 * time.Minute)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(live, 5*time.Second, true)
+	first := f.lastSnapshot(live)
+	f.accept(first)
+	f.cat.setDisabled(live, true)
+	f.advance(10 * time.Second)
+	f.cat.setDisabled(live, false)
+	f.advance(time.Second)
+	f.aliveOffBy(live, 5*time.Second, true)
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	expectTime(t, again.after, first.after, "from where the given-up recovery asked")
+}
+
+// A gap the enable opened after the recovery in flight was asked is no gap that recovery
+// covers: a second enable, while it is out, joins it with nothing of where that recovery
+// asked, which the gap asks for nothing of.
+func TestDisabledPeriod_AnEnableJoiningAGapTheRecoveryInFlightDoesNotCoverTakesNoStartOfIt(t *testing.T) {
+	f, clamped := clampedFeed(t, 1)
+	f.accept(clamped)
+	for range 2 {
+		f.cat.setDisabled(live, true)
+		f.advance(5 * time.Second)
+		f.cat.setDisabled(live, false)
+		f.advance(time.Second)
+	}
+	expect(t, f.inFlight(live), clamped.requestID, "the clamped recovery is still in flight")
+	l := laneOf(f, 1, live)
+	expect(t, l.gap != nil, true, "the enables' gap is open")
+	expect(t, len(l.gap.asked), 0, "starts the gap took")
+}

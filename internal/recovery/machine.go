@@ -1923,8 +1923,19 @@ func (m *machine) holdLanesAt(t *track, point time.Time) {
 // gap now reaches back to, so the gap outlives it and the next recovery asks for the rest.
 func (m *machine) uncover(t *track, g *gap, was time.Time) {
 	if a := t.active; a != nil && g.seq <= a.covers && g.from.Before(was) && g.from.Before(a.after) {
+		m.renumbering(t, g)
 		m.gapSeq++
 		g.seq = m.gapSeq
+	}
+}
+
+// renumbering says a lane's gap the recovery in flight covers is joined with another start and
+// renumbered, so that the recovery no longer covers it: the gap keeps where the recovery
+// asked from (gap.asked), for the recovery that asks again if this one is given up, which
+// asked from the window's edge as it is then would skip what lies between.
+func (m *machine) renumbering(t *track, g *gap) {
+	if a := t.active; a != nil && g != nil && g.seq <= a.covers {
+		g.asked = g.asked.with(a.after)
 	}
 }
 
@@ -3406,6 +3417,7 @@ func (m *machine) enabledAgain(t *track) {
 		}
 		from := l.disabledStart()
 		l.disabledSet, l.disabledFrom = false, time.Time{}
+		m.renumbering(t, l.gap)
 		l.gap = m.openGap(l.gap, from, false, causeEnabledAgain)
 		l.lose(from)
 		if l.lateSet && l.genuine {
