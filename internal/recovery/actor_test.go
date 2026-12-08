@@ -2902,6 +2902,39 @@ func TestActor_LateSampleWhoseQueueIsLostBehindTheFreshAliveTakesTheResumePointB
 	lateSampleAtTheClose(t, false, false, true, "alive", "lost", "reopen")
 }
 
+// Every order of up to two essential facts queued behind a late sample at the close: the
+// resume point is never past session 1's checkpoint before the late message.
+func TestActor_LateSampleAtTheCloseTakesTheResumePointBackWhateverIsQueuedBehindIt(t *testing.T) {
+	facts := []string{"close", "closeOther", "alive", "other", "lost", "reopen"}
+	var orders [][]string
+	var gen func(prefix []string)
+	gen = func(prefix []string) {
+		orders = append(orders, append([]string{"none"}, prefix...))
+		if len(prefix) == 2 {
+			return
+		}
+		for _, f := range facts {
+			gen(append(append([]string{}, prefix...), f))
+		}
+	}
+	gen(nil)
+	for _, taken := range []bool{false, true} {
+		for _, lapsed := range []bool{false, true} {
+			for _, order := range orders {
+				joined := strings.Join(order, ",")
+				if lapsed && !strings.Contains(joined, "alive") && !strings.Contains(joined, "lost") &&
+					!strings.Contains(joined, ",close,") && !strings.HasSuffix(joined, ",close") {
+					continue // the explicit tests cover these: no fact queued behind the sample judges it
+				}
+				name := fmt.Sprintf("taken=%v lapsed=%v %s", taken, lapsed, joined)
+				t.Run(name, func(t *testing.T) {
+					lateSampleAtTheClose(t, taken, false, lapsed, order...)
+				})
+			}
+		}
+	}
+}
+
 // A late sample of session 1 is still queued as the actor closes, the producer's clock offset
 // has lapsed (no alive of it for a while), and a completion handled ahead of it moved the
 // resume point 15 s past session 1's checkpoint before the sample. Nothing queued behind the

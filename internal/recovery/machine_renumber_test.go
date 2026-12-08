@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -159,4 +160,43 @@ func TestMachine_AGapOpenedAfterTheRequestTakesNoStartOfTheRecoveryGivenUp(t *te
 	f.advance(25 * time.Second)
 	expect(t, f.m.byID[live].active == nil, true, "given up")
 	expect(t, len(l.gap.asked), 0, "starts the gap took")
+}
+
+// A producer gap opened by an unsubscribed alive or by silence after the request of a clamped
+// recovery that covers a lane's gap alone is no gap that recovery covered: given up, it takes
+// nothing of where it asked.
+func TestMachine_AProducerGapOpenedAfterTheRequestTakesNothingOfTheRecoveryGivenUp(t *testing.T) {
+	for _, how := range []string{"unsubscribed accepted", "unsubscribed before acceptance", "silence"} {
+		t.Run(how, func(t *testing.T) {
+			f, first := laneGapClamped(t, 1)
+			tr := f.m.byID[live]
+			expect(t, tr.gap == nil, true, "no producer gap yet")
+			switch how {
+			case "unsubscribed accepted":
+				f.advance(time.Second)
+				f.unsubscribed(live)
+			case "unsubscribed before acceptance":
+				// a fresh recovery, not accepted yet, then the alive
+				f.m.answered(first.requestID, fmt.Errorf("503"))
+				for range 900 {
+					if f.lastSnapshot(live).requestID != first.requestID {
+						break
+					}
+					f.runWithAlives(time.Second)
+				}
+				expect(t, f.lastSnapshot(live).requestID != first.requestID, true, "asked again")
+				f.unsubscribed(live)
+			case "silence":
+				f.advance(30 * time.Second)
+			}
+			if tr.gap == nil {
+				t.Skip("no producer gap opened")
+			}
+			if tr.active != nil && tr.gap.seq <= tr.active.covers {
+				t.Skip("covered")
+			}
+			f.advance(30 * time.Second)
+			expect(t, len(tr.gap.asked), 0, "starts the producer gap took of a recovery it did not ask for")
+		})
+	}
 }
