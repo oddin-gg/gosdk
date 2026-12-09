@@ -730,6 +730,7 @@ func (m *machine) reseed(t *track, to time.Time, at Stamp) {
 		}
 		// a new number, so a recovery already asked for does not close it: it
 		// covered what the old seed said
+		m.renumbering(t, l.gap)
 		m.gapSeq++
 		l.gap.from, l.gap.seq = from, m.gapSeq
 	}
@@ -1923,8 +1924,19 @@ func (m *machine) holdLanesAt(t *track, point time.Time) {
 // gap now reaches back to, so the gap outlives it and the next recovery asks for the rest.
 func (m *machine) uncover(t *track, g *gap, was time.Time) {
 	if a := t.active; a != nil && g.seq <= a.covers && g.from.Before(was) && g.from.Before(a.after) {
+		m.renumbering(t, g)
 		m.gapSeq++
 		g.seq = m.gapSeq
+	}
+}
+
+// renumbering says a lane's gap the recovery in flight covers is joined with another start and
+// renumbered, so that the recovery no longer covers it: the gap keeps where the recovery
+// asked from (gap.asked), for the recovery that asks again if this one is given up, which
+// asked from the window's edge as it is then would skip what lies between.
+func (m *machine) renumbering(t *track, g *gap) {
+	if a := t.active; a != nil && g != nil && g.seq <= a.covers {
+		g.asked = g.asked.with(a.after)
 	}
 }
 
@@ -2574,6 +2586,7 @@ func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 		// the producer's gap, which a start the client sets never moved, is the lane's now
 		l.lose(r.outage)
 	}
+	m.renumbering(m.byID[l.producer], l.gap)
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
 	// clamped to the window again a moment later, the gap's start would ask from past where
 	// the recovery it repeats asked: what lies between would never be asked for
@@ -2597,6 +2610,13 @@ func (m *machine) witnessed(a *active) bool {
 // for again after the backoff. Once it has failed more often in a row than it is
 // re-issued, the producer stays down and it is asked for at a slow, steady pace.
 func (m *machine) failed(t *track, a *active, mono time.Duration, reason, how string) {
+	if how == endedTimedOut {
+		// no snapshot complete in time, nor the maximum recovery time: what it sent may be
+		// on its way, and its start may be inside the window still, so the recovery that asks
+		// again asks from no later than it did, as one given up does (askedAgainFrom). A
+		// refusal keeps its own rule: the start likely lay before the API's window
+		m.askedAgainFrom(t, a)
+	}
 	m.ended(t, a, mono, how, false)
 	m.publishInfo(t, a, false)
 	m.counters.failed++
@@ -3406,6 +3426,7 @@ func (m *machine) enabledAgain(t *track) {
 		}
 		from := l.disabledStart()
 		l.disabledSet, l.disabledFrom = false, time.Time{}
+		m.renumbering(t, l.gap)
 		l.gap = m.openGap(l.gap, from, false, causeEnabledAgain)
 		l.lose(from)
 		if l.lateSet && l.genuine {
@@ -4770,8 +4791,9 @@ type gap struct {
 	onlyLate bool
 	// asked are where the recoveries asked from whose messages the session dropped or lost,
 	// or its queue may have dropped while it was late, and that this gap asks for again
-	// (retryWhatWasDropped, heldAsked, lane.lateAsked), each on its own: a lane's gap alone
-	// has them. A recovery of the gap asks from no later than the earliest of them still
+	// (retryWhatWasDropped, heldAsked, lane.lateAsked, askedAgainFrom), each on its own: a
+	// lane's gap has them, and the producer's gap has those of the recoveries it covered that
+	// were given up (askedAgainFrom). A recovery of the gap asks from no later than the earliest of them still
 	// inside the window (after, earliestInWindow):
 	// clamped to the window's edge as it is then, it would skip the start of what that
 	// recovery sent.

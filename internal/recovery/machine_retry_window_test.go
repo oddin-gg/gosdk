@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -341,7 +342,7 @@ func TestMachine_AQueueLostAfterAClampedRecoveryTimedOutAsksAgainFromWhereItAske
 }
 
 // A snapshot-complete timeout of 20 seconds: the clamped recovery times out, and its re-issue,
-// clamped to the edge moments later, is accepted, both starts inside the window. While the client
+// which asks from where it asked, is accepted, both starts inside the window. While the client
 // has the producer disabled, the first session drops the newer one and the second the older one;
 // once the producer is enabled, the second takes the newer one's marker, and it completes. The
 // recovery that asks again asks from the older start, the earliest still inside the window among
@@ -368,7 +369,7 @@ func TestDiscard_TheEarliestStartInsideTheWindowIsTakenFromWhicheverLanesGapHold
 	}
 	newer := f.lastSnapshot(live)
 	expect(t, newer.requestID != older.requestID, true, "the re-issue")
-	expect(t, newer.after.After(older.after), true, "the newer start, after the older")
+	expectTime(t, newer.after, older.after, "the re-issue of the timed-out recovery asks from where it asked")
 	f.accept(newer)
 	f.cat.disabled[live] = true
 	f.advance(time.Second)
@@ -646,4 +647,160 @@ func TestMachine_AnUnsubscribedAliveBeforeTheApiTookAClampedRecoveryDoesNotMoveW
 	again := f.lastSnapshot(live)
 	expect(t, again.requestID != clamped.requestID, true, "asked for again")
 	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// The clamped recovery of the producer's own gap is in flight when session 1's queue is lost,
+// and it is given up with it. The session then closes, so that only the producer's gap is left
+// of the recovery's, and the one asked for again, which session 2 awaits, starts where the
+// given-up one started, not at the window's edge as it is then.
+func TestMachine_AClampedRecoveryGivenUpForALostQueueAsksAgainFromWhereItAskedOnceTheSessionClosed(t *testing.T) {
+	f, clamped := clampedFeed(t, 1, 2)
+	f.accept(clamped)
+	f.advance(10 * time.Second)
+	f.lost(1)
+	f.close(1)
+	expect(t, f.m.byID[live].active == nil || f.m.byID[live].active.requestID != clamped.requestID, true, "given up")
+	f.runWithAlives(10 * time.Second)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// The clamped recovery of the producer's own gap has the session's reset under way, and takes
+// longer than the maximum recovery time (thirty seconds here): it is given up, not failed, so
+// that the recovery asked for once the reset is done asks from where it started, not from the
+// window's edge as it is then.
+func TestMachine_AClampedRecoveryGivenUpForTheMaximumTimeWithAResetUnderWayAsksAgainFromWhereItAsked(t *testing.T) {
+	settings := defaultSettings()
+	settings.maxRecoveryTime = 30 * time.Second
+	f := newFeedWith(t, settings, 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.runWithAlives(10 * time.Second)
+	f.advance(70 * time.Minute)
+	f.alive(live)
+	clamped := f.lastSnapshot(live)
+	f.accept(clamped)
+	f.m.session(sid(1)).underway = 1
+	f.runWithAlives(31 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.m.session(sid(1)).underway = 0
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != clamped.requestID, true, "asked for again")
+	expectTime(t, again.after, clamped.after, "from where the given-up recovery asked")
+}
+
+// Only the session's lane has a gap older than the window, the producer's own gap none: the
+// client enabled the producer seventy minutes after its start, and the first alive, stamped five
+// seconds ahead, asks for the lane's gap from the window's edge. The API takes the request and
+// the producer then goes silent, so that it is given up: the one asked for again asks from where
+// the given-up one started, not from the edge as it is then.
+func TestMachine_AClampedRecoveryOfALaneGapAloneGivenUpAtSilenceAsksAgainFromWhereItAsked(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.cat.from[live] = f.now().Add(-5 * time.Second)
+	f.open(1, all)
+	f.startFeed()
+	f.clock.advance(2 * time.Second)
+	f.cat.setDisabled(live, true)
+	f.advance(70 * time.Minute)
+	f.cat.setDisabled(live, false)
+	f.clock.advance(time.Second)
+	f.aliveOffBy(live, 5*time.Second, true)
+	first := f.lastSnapshot(live)
+	expect(t, f.m.byID[live].gap == nil, true, "the producer has no gap of its own")
+	f.accept(first)
+	f.advance(25 * time.Second)
+	expect(t, f.m.byID[live].active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	expectTime(t, again.after, first.after, "from where the given-up recovery asked")
+}
+
+// A clamped recovery, accepted, whose snapshot_complete never comes, ends at the maximum
+// recovery time (thirty seconds here, the window an hour, the snapshot-complete timeout longer)
+// while its start is well inside the window. The maximum recovery time is a give-up that
+// keeps where the recovery asked: the recovery that asks again starts
+// no later than it did.
+func TestMachine_MaxRecoveryTimeOfAClampedRecoveryIsAskedAgainFromWhereItAsked(t *testing.T) {
+	settings := defaultSettings()
+	settings.maxRecoveryTime = 30 * time.Second
+	settings.snapshotCompleteTimeout = 30 * time.Minute
+	f := newFeedWith(t, settings, 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.runWithAlives(10 * time.Second)
+	f.advance(70 * time.Minute)
+	f.alive(live)
+	first := f.lastSnapshot(live)
+	expect(t, first.after.After(f.m.byID[live].gap.from), true, "clamped")
+	f.accept(first)
+	for range 500 {
+		if f.lastSnapshot(live).requestID != first.requestID {
+			break
+		}
+		f.runWithAlives(time.Second)
+	}
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked again after the maximum recovery time")
+	low := f.m.byID[live].earliestNow(f.stamp()).Add(-time.Hour)
+	expect(t, first.after.Before(low), false, "the first start is still inside the window")
+	expect(t, !again.after.After(first.after), true,
+		fmt.Sprintf("no later than where the recovery asked: asked again from %s, it asked from %s", again.after.Sub(f.start), first.after.Sub(f.start)))
+}
+
+// clampedEndsInside is a window of an hour and two sessions that take the live producer's
+// alive: the first recovery, clamped to the window, is accepted and its snapshot_complete never
+// comes. The settings end it while its start is inside the window; the recovery that asks again
+// is returned with the first, and the machine at the moment it asked.
+func clampedEndsInside(t *testing.T, settings recoverySettings) (f *feed, first, again snapshotRequest) {
+	t.Helper()
+	f = newFeedWith(t, settings, 60)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(10 * time.Second)
+	f.advance(70 * time.Minute)
+	f.alive(live)
+	f.sessionAlive(1, live)
+	f.sessionAlive(2, live)
+	first = f.lastSnapshot(live)
+	expect(t, first.after.After(f.m.byID[live].gap.from), true, "clamped")
+	f.accept(first)
+	for range 500 {
+		if f.lastSnapshot(live).requestID != first.requestID {
+			break
+		}
+		f.runWithAlives(time.Second)
+	}
+	again = f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked again")
+	low := f.m.byID[live].earliestNow(f.stamp()).Add(-time.Hour)
+	expect(t, first.after.Before(low), false, "the first start is still inside the window")
+	return f, first, again
+}
+
+// A clamped recovery, accepted, whose snapshot_complete never comes, ends at the
+// snapshot-complete deadline (twenty seconds here, the maximum recovery time longer) while its
+// start is still inside the window: the recovery that asks again starts no later than it did,
+// not from the edge as it is then.
+func TestMachine_SnapshotCompleteTimeoutOfAClampedRecoveryIsAskedAgainFromWhereItAsked(t *testing.T) {
+	settings := defaultSettings()
+	settings.snapshotCompleteTimeout = 20 * time.Second
+	_, first, again := clampedEndsInside(t, settings)
+	expectTime(t, again.after, first.after, "from where the timed-out recovery asked")
+}
+
+// The same for the maximum recovery time (thirty seconds here, the snapshot-complete timeout
+// longer): the plain branch that ends the recovery keeps where it asked too.
+func TestMachine_MaxRecoveryTimeBranchOfAClampedRecoveryIsAskedAgainFromWhereItAsked(t *testing.T) {
+	settings := defaultSettings()
+	settings.maxRecoveryTime = 30 * time.Second
+	settings.snapshotCompleteTimeout = 30 * time.Minute
+	_, first, again := clampedEndsInside(t, settings)
+	expectTime(t, again.after, first.after, "from where the recovery asked")
 }
