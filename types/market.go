@@ -188,6 +188,18 @@ type MarketVoidReason struct {
 	Params      []string
 }
 
+// Hero is one Dota 2 hero of the global hero catalog. Market specifiers
+// name a hero only by its Key (for example hero=pudge).
+type Hero struct {
+	ID   uint32
+	Name string
+	// Key is the hero's key, the value a market specifier carries.
+	Key string
+	// IconPath is the full CDN URL of the hero's icon; None for a hero
+	// without one.
+	IconPath Optional[string]
+}
+
 // (The market-description behavioural interface lives unexported in
 // the gosdk root package as of v2.25 — types/ is data-shape-only.)
 

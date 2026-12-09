@@ -157,6 +157,8 @@ match, _    := client.Match(ctx, eventURN)
 player, _   := client.Player(ctx, playerURN)
 desc, _     := client.MarketDescription(ctx, marketID, variant, types.EnLocale)
 voids, _    := client.MarketVoidReasons(ctx)
+heroes, _   := client.Heroes(ctx)        // Dota 2 hero catalog, cached, refreshed at most hourly
+pudge, _    := client.Hero(ctx, "pudge") // by specifier key; nil when unknown
 status, _   := client.Replay().Status(ctx)  // replay-engine state
 
 // Cache invalidation (no ctx — pure state):

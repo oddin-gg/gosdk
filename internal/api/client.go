@@ -566,6 +566,15 @@ func (c *Client) FetchMarketVoidReasons(ctx context.Context) ([]data.MarketVoidR
 	return resp.VoidReasons, nil
 }
 
+// FetchHeroes fetches the global list of Dota 2 heroes.
+func (c *Client) FetchHeroes(ctx context.Context) ([]data.Hero, error) {
+	var resp data.HeroesResponse
+	if err := c.fetchData(ctx, "/descriptions/heroes", &resp, nil); err != nil {
+		return nil, err
+	}
+	return resp.Heroes, nil
+}
+
 // FetchPlayerProfile fetches one player profile and validates the
 // response IDENTITY before returning it: the decoded player must carry
 // a non-empty id equal to the requested one. Pre-fix, a missing or

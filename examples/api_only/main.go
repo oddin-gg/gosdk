@@ -109,7 +109,26 @@ func main() {
 		log.Printf("  id=%d name=%q outcomes=%d", md.ID, name, len(md.Outcomes))
 	}
 
-	// 5. Optional: fetch a specific match if MATCH env var is set.
+	// 5. Dota 2 heroes: one global list, and a lookup by the key a
+	// market specifier carries (hero=pudge). An unknown key is nil.
+	ctx, cancel = callCtx()
+	heroes, err := c.Heroes(ctx)
+	cancel()
+	if err != nil {
+		log.Fatalf("heroes: %v", err)
+	}
+	log.Printf("heroes (%d)", len(heroes))
+	ctx, cancel = callCtx()
+	hero, err := c.Hero(ctx, "pudge")
+	cancel()
+	if err != nil {
+		log.Fatalf("hero: %v", err)
+	}
+	if hero != nil {
+		log.Printf("  pudge -> id=%d name=%q icon=%q", hero.ID, hero.Name, hero.IconPath.ValueOr(""))
+	}
+
+	// 6. Optional: fetch a specific match if MATCH env var is set.
 	if matchID := os.Getenv("MATCH"); matchID != "" {
 		urn, err := types.ParseURN(matchID)
 		if err != nil || urn == nil {

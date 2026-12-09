@@ -23,6 +23,7 @@ type Manager struct {
 	PlayersCache               *PlayersCache
 	logger                     *log.Logger
 	MarketVoidReasonsCache     *MarketVoidReasonsCache
+	HeroesCache                *HeroesCache
 
 	// life is the one lifetime owner of every cache: its context is the
 	// detach root of their singleflight loads, and every store commits
@@ -96,6 +97,7 @@ func NewManager(ctx context.Context, client *api.Client, oddsFeedConfiguration c
 		MatchCache:             newMatchCache(life, client, logger),
 		MatchStatusCache:       newMatchStatusCache(life, client, oddsFeedConfiguration, logger),
 		MarketVoidReasonsCache: newMarketVoidReasonsCache(life, client),
+		HeroesCache:            newHeroesCache(life, client),
 		PlayersCache:           newPlayersCache(life, client, logger),
 		life:                   life,
 

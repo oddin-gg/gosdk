@@ -2785,6 +2785,28 @@ func (c *Client) ClearMarketVoidReasons() {
 	c.marketDescriptionManager.ClearMarketVoidReasons()
 }
 
+// Heroes returns the global list of Dota 2 heroes. The list is cached
+// and refreshed at most hourly; a failed or empty refresh keeps the
+// list already held.
+func (c *Client) Heroes(ctx context.Context) ([]types.Hero, error) {
+	r, err := c.cacheManager.HeroesCache.Heroes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("gosdk: heroes: %w", err)
+	}
+	return r, nil
+}
+
+// Hero returns the hero with the given key (the value a market
+// specifier carries, e.g. "pudge"), or nil when the key is unknown; an
+// unknown key is not an error.
+func (c *Client) Hero(ctx context.Context, key string) (*types.Hero, error) {
+	r, err := c.cacheManager.HeroesCache.Hero(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("gosdk: hero %q: %w", key, err)
+	}
+	return r, nil
+}
+
 // ClearMarketDescription invalidates a cached description.
 // `types.None[string]()` targets the base (non-variant) entry;
 // `types.Some(v)` targets the (id, v) tuple.
