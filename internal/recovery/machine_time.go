@@ -296,8 +296,8 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 // pass what the queue may have dropped before it. The checkpoint the lane had when it was
 // taken accounts for a completion handled ahead of it. It reports whether the sample could
 // not be judged yet, the producer's clock offset being stale: a fresh alive of the producer
-// queued behind it makes the offset fresh once handled, and the actor reads the sample again
-// then.
+// queued behind it makes the offset fresh once handled, and the actor judges the sample at
+// its session's closure or at the end (sampleBeforeClosure).
 func (m *machine) sampleAtClose(f fact) (stale bool) {
 	return m.readSample(f, false)
 }

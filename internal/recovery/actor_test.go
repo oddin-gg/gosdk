@@ -2902,6 +2902,16 @@ func TestActor_LateSampleWhoseQueueIsLostBehindTheFreshAliveTakesTheResumePointB
 	lateSampleAtTheClose(t, false, false, true, "alive", "lost", "reopen")
 }
 
+// The order that needs the sample read again after each fact handled at the close: a late
+// delivery of session 1, 25 s old, is queued with the offset lapsed; behind it come an on-time
+// alive, the closure of session 2 (not the sample's session, so it judges nothing) and an alive
+// delayed by 10 s. The on-time alive makes the offset fresh, and the sample read then is late:
+// the point goes back. Left to the end, the delayed alive's offset is the one that judges it, and
+// the sample looks 15 s old, on time, and the point stays past the checkpoint.
+func TestActor_LateSampleJudgedByAnOnTimeAliveBeforeADelayedOneTakesThePointBackAtTheClose(t *testing.T) {
+	lateSampleAtTheClose(t, false, false, true, "alive", "closeOther", "aliveDelayed")
+}
+
 // Every order of up to two essential facts queued behind a late sample at the close: the
 // resume point is never past session 1's checkpoint before the late message.
 func TestActor_LateSampleAtTheCloseTakesTheResumePointBackWhateverIsQueuedBehindIt(t *testing.T) {
@@ -3066,6 +3076,11 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 		case "alive":
 			// a fresh alive of the producer queued behind the sample
 			r.postAlive(preID, true)
+		case "aliveDelayed":
+			// an alive of the producer that is 10 s old when taken: it makes the offset fresh
+			// with the delay in it, as the producer's clock reads 10 s behind
+			now := r.stamp()
+			r.a.onAlive(preID, now.Wall().Add(-10*time.Second), now, true, 0)
 		case "other":
 			r.postAlive(3, true)
 		case "lost":

@@ -9,7 +9,13 @@ import (
 	"time"
 )
 
-var clampedSeeds = flag.Int("clamped.seeds", 0, "randomized runs of the facts after a clamped recovery")
+var clampedSeeds = flag.Int("clamped.seeds", clampedDefaultSeeds, "randomized runs of the facts after a clamped recovery")
+
+// clampedShortTimeout is whether the run of the seed has a snapshot_complete deadline of
+// twenty seconds, under the edge margin: the first start is then still inside the window when
+// the deadline fires, so the timeout rows of the event table are judged. The others keep the
+// default deadline of five minutes, with which the first start has left the window by then.
+func clampedShortTimeout(seed int64) bool { return (seed/3)%2 == 0 }
 
 // clampedOwed is a clamped recovery that ended without completing: while one of the gaps it
 // covered is still open and its start is inside the window, the next request asks from no
@@ -70,13 +76,17 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 		f     *feed
 		first snapshotRequest
 	)
+	settings := defaultSettings()
+	if clampedShortTimeout(seed) {
+		settings.snapshotCompleteTimeout = 20 * time.Second
+	}
 	switch seed % 3 {
 	case 0:
-		f, first = clampedFeed(t, 1, 2)
+		f, first = clampedFeedWith(t, settings, 1, 2)
 	case 1:
-		f, first = clampedFeed(t, 1)
+		f, first = clampedFeedWith(t, settings, 1)
 	default:
-		f, first = laneGapClamped(t, 1, 2)
+		f, first = laneGapClampedWith(t, settings, 1, 2)
 	}
 	tr := f.m.byID[live]
 	var (
@@ -85,13 +95,14 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 		curID    = first.requestID
 		cur      *clampedOwed
 		complete = f.m.counters.completed
-		known    = map[int]bool{}
 	)
-	_ = known
 	capture := func(a *active) *clampedOwed {
 		o := &clampedOwed{after: a.after, id: a.requestID}
 		if tr.gap != nil && tr.gap.seq <= a.covers && tr.gap.from.Before(a.after) {
 			o.gaps = append(o.gaps, tr.gap)
+		}
+		if tr.rewind != nil && tr.rewind.seq <= a.covers && tr.rewind.from.Before(a.after) {
+			o.gaps = append(o.gaps, tr.rewind)
 		}
 		for _, s := range f.m.sessions {
 			if l := s.lane(live); l != nil && l.gap != nil && l.gap.seq <= a.covers && l.gap.from.Before(a.after) {
@@ -143,7 +154,6 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 			cur = capture(a)
 		}
 	}
-	disabled := false
 	for _, op := range ops {
 		if bad != "" {
 			break
@@ -193,12 +203,10 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 		case 8:
 			what = "disable"
 			f.cat.setDisabled(live, true)
-			disabled = true
 			f.advance(time.Second)
 		case 9:
 			what = "enable"
 			f.cat.setDisabled(live, false)
-			disabled = false
 			f.advance(time.Second)
 		case 10:
 			off := time.Duration(ri(120)-60) * time.Second
@@ -271,7 +279,6 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 			f.advance(time.Second)
 			f.open(1, all)
 		}
-		_ = disabled
 		observe(what)
 		log = append(log, what+" => "+clampedState(f, tr))
 	}
@@ -281,12 +288,13 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 	return ""
 }
 
-// Random facts after a clamped recovery of the live producer. It takes minutes, so it runs
-// only with -clamped.seeds=N (1200 seeds take about nine minutes), like the long runs of
-// TestInvariant_RandomRuns.
+// Random facts after a clamped recovery of the live producer, the client rewind among the
+// gaps the recovery covers: 300 seeds by default (60 under -race, which
+// makes each run about 30 times slower), about a second; -clamped.seeds=N runs more (the longer runs of TestInvariant_RandomRuns have their
+// flag too). Half of the seeds have a snapshot_complete deadline under the edge margin.
 func TestClamped_RandomFactsAfterAClampedRecovery(t *testing.T) {
-	if *clampedSeeds == 0 {
-		t.Skip("run with -clamped.seeds=N")
+	if *clampedSeeds <= 0 {
+		t.Skip("-clamped.seeds=0")
 	}
 	seeds, steps := int64(*clampedSeeds), 80
 	failed := 0

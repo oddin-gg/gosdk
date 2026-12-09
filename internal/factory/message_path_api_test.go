@@ -79,6 +79,8 @@ type apiCtl struct {
 	forbidPlayers atomic.Bool
 	players       atomic.Int32 // GET .../players/<id>/profile
 	fixtures      atomic.Int32 // GET .../sport_events/<id>/fixture
+	// failFixtures fails only the fixture endpoint (see fail).
+	failFixtures atomic.Bool
 }
 
 // fail is the failure of a failing switch: the connection is dropped without
@@ -242,6 +244,10 @@ func newTimedMessagePathRig(t *testing.T, tm rigTiming) *messagePathRig {
 			body := matchSummaryXML
 			if strings.HasSuffix(r.URL.Path, "/fixture") {
 				ctl.fixtures.Add(1)
+				if ctl.failFixtures.Load() {
+					ctl.fail(w)
+					return
+				}
 				body = fixtureXML
 			}
 			w.Header().Set("Content-Type", "application/xml")

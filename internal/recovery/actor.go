@@ -84,7 +84,8 @@ type recoveryActor struct {
 	// Only the actor's goroutine touches it.
 	takenAtClose []fact
 	// staleAtClose are the samples read at the close that met a stale clock offset of their
-	// producer: read again after each essential fact the close handles, an alive among them.
+	// producer: read again after each essential fact the close handles (rereadStaleSamplesAtClose),
+	// the first fresh alive judging them; judged at their session's closure, or at the end.
 	staleAtClose []fact
 
 	// openAlives is, per producer, the last alives fact queued for it, and otherSeq
@@ -972,7 +973,10 @@ func (a *recoveryActor) publishResumePoints(f fact) {
 // closed, and nothing posted after is taken.
 //
 // A sample that meets a stale clock offset of its producer is read again after each fact
-// handled, a fresh alive among them (rereadStaleSamplesAtClose).
+// handled, a fresh alive among them (rereadStaleSamplesAtClose): the first fresh alive judges
+// it, as a later, delayed one would make a late sample look on time. What stays stale is judged
+// by the closure of its session (readStaleSamplesBeforeClosure) or by the end
+// (judgeStaleSamplesAtEnd).
 //
 // Every way out of the close passes the looks: with all the facts handled, the last look
 // follows the last fact; with facts left, the ones handled were each followed by one, and an
@@ -1116,7 +1120,8 @@ func (a *recoveryActor) readSampleAtClose(f fact) {
 
 // rereadStaleSamplesAtClose reads again the samples that met a stale clock offset: a fresh
 // alive handled since makes it fresh, and the sample, queued ahead of the alive, is judged by
-// it.
+// it, the first fresh alive after it and not a later, delayed one that the end would judge it
+// by (its offset makes a late sample look on time).
 func (a *recoveryActor) rereadStaleSamplesAtClose() {
 	stale := a.staleAtClose
 	a.staleAtClose = nil
