@@ -126,8 +126,11 @@ func TestMachine_ARewindCoveredByRecoveriesThatTimeOutIsAskedAgainEachTime(t *te
 }
 
 // The same with the default deadline of five minutes: the timeout comes after it, the next
-// request after the backoff that follows, well inside 1500 s of alives from the first.
-func TestMachine_ARewindCoveredByARecoveryThatTimedOutByTheDefaultDeadlineIsAskedAgain(t *testing.T) {
+// request after the backoff that follows, well inside 1500 s of alives from the first. By then
+// the first start has left the window, so the request asks from the window's edge, and this
+// pins only that a request comes with a start (the keep of askedAgainFrom is pinned by the
+// test above, whose deadline of twenty seconds leaves the first start inside the window).
+func TestMachine_ARewindCoveredByARecoveryThatTimedOutByTheDefaultDeadlineIsAskedAgainFromSomeStart(t *testing.T) {
 	f, tr, first := rewindCoveredFeed(t)
 	began := f.now()
 	for (tr.active == nil || tr.active.requestID == first.requestID) && f.now().Sub(began) < 1500*time.Second {
@@ -135,4 +138,36 @@ func TestMachine_ARewindCoveredByARecoveryThatTimedOutByTheDefaultDeadlineIsAske
 	}
 	expect(t, tr.active != nil && tr.active.requestID != first.requestID, true, "asked again within 1500 s")
 	expect(t, tr.active.after.IsZero(), false, "from a start")
+}
+
+// A client rewind set after the request of a clamped recovery is no rewind that recovery
+// covered: given up, the recovery takes nothing of where it asked into the rewind, and the
+// retry asks from the rewind's own start (the window's edge, later than where the given-up
+// recovery asked), not from the earlier start of the recovery given up.
+func TestMachine_ARewindSetAfterTheRequestTakesNothingOfTheRecoveryGivenUp(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(10 * time.Second)
+	tr := f.m.byID[live]
+	f.lost(1)
+	f.runWithAlives(70 * time.Minute)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	first := f.lastSnapshot(live)
+	f.accept(first)
+	expect(t, tr.rewind == nil, true, "no rewind yet")
+	f.advance(time.Second)
+	f.m.rewind(live, f.now().Add(-4*time.Hour), f.stamp())
+	expect(t, tr.rewind != nil && tr.rewind.seq > tr.active.covers, true, "the rewind is set after the request")
+	f.close(1)
+	f.advance(25 * time.Second)
+	expect(t, tr.active == nil, true, "given up")
+	expect(t, len(tr.rewind.asked), 0, "starts the rewind took of a recovery that did not cover it")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	expect(t, again.after.After(first.after), true, "from the rewind's start, not from where the given-up recovery asked")
 }

@@ -30,7 +30,7 @@ type closingFact struct {
 // samples it holds first, then the essential facts handled at the close (closing, the
 // sessions' closures), each followed by a look at the lanes that have turned quiet, with
 // the resume points published after each, as the actor publishes them. A sample that met a
-// stale clock offset waits: a closure judges the ones of its session first, and what is left
+// stale clock offset is read again after each fact: a closure judges the ones of its session first, and what is left
 // is judged at the end.
 func closeWithSamplesQueued(m *machine, facts []fact, closing []closingFact) {
 	var stale []fact
@@ -59,6 +59,14 @@ func closeWithSamplesQueued(m *machine, facts []fact, closing []closingFact) {
 		stale = rest
 		m.publishResumePoints()
 		c.fn()
+		// the samples that still met a stale clock offset are read again, as the actor does
+		again := stale
+		stale = nil
+		for _, f := range again {
+			if m.sampleAtClose(f) {
+				stale = append(stale, f)
+			}
+		}
 		m.publishResumePoints()
 		m.quietLanesAtClose()
 		m.publishResumePoints()

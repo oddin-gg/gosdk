@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-var clampedSeeds = flag.Int("clamped.seeds", 300, "randomized runs of the facts after a clamped recovery")
+var clampedSeeds = flag.Int("clamped.seeds", clampedDefaultSeeds, "randomized runs of the facts after a clamped recovery")
 
 // clampedShortTimeout is whether the run of the seed has a snapshot_complete deadline of
 // twenty seconds, under the edge margin: the first start is then still inside the window when
@@ -95,9 +95,7 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 		curID    = first.requestID
 		cur      *clampedOwed
 		complete = f.m.counters.completed
-		known    = map[int]bool{}
 	)
-	_ = known
 	capture := func(a *active) *clampedOwed {
 		o := &clampedOwed{after: a.after, id: a.requestID}
 		if tr.gap != nil && tr.gap.seq <= a.covers && tr.gap.from.Before(a.after) {
@@ -156,7 +154,6 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 			cur = capture(a)
 		}
 	}
-	disabled := false
 	for _, op := range ops {
 		if bad != "" {
 			break
@@ -206,12 +203,10 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 		case 8:
 			what = "disable"
 			f.cat.setDisabled(live, true)
-			disabled = true
 			f.advance(time.Second)
 		case 9:
 			what = "enable"
 			f.cat.setDisabled(live, false)
-			disabled = false
 			f.advance(time.Second)
 		case 10:
 			off := time.Duration(ri(120)-60) * time.Second
@@ -284,7 +279,6 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 			f.advance(time.Second)
 			f.open(1, all)
 		}
-		_ = disabled
 		observe(what)
 		log = append(log, what+" => "+clampedState(f, tr))
 	}
@@ -295,8 +289,8 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 }
 
 // Random facts after a clamped recovery of the live producer, the client rewind among the
-// gaps the recovery covers: 300 seeds by default, about a
-// second; -clamped.seeds=N runs more (the longer runs of TestInvariant_RandomRuns have their
+// gaps the recovery covers: 300 seeds by default (60 under -race, which
+// makes each run about 30 times slower), about a second; -clamped.seeds=N runs more (the longer runs of TestInvariant_RandomRuns have their
 // flag too). Half of the seeds have a snapshot_complete deadline under the edge margin.
 func TestClamped_RandomFactsAfterAClampedRecovery(t *testing.T) {
 	if *clampedSeeds <= 0 {
