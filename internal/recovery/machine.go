@@ -688,6 +688,7 @@ func (m *machine) rewind(producerID int, to time.Time, at Stamp) {
 		// that covers it, and hold the resume point there
 		return
 	}
+	m.renumbering(t, t.rewind)
 	t.rewind = m.openGap(t.rewind, to, false, causeStarting)
 }
 

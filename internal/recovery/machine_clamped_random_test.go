@@ -103,6 +103,9 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 		if tr.gap != nil && tr.gap.seq <= a.covers && tr.gap.from.Before(a.after) {
 			o.gaps = append(o.gaps, tr.gap)
 		}
+		if tr.rewind != nil && tr.rewind.seq <= a.covers && tr.rewind.from.Before(a.after) {
+			o.gaps = append(o.gaps, tr.rewind)
+		}
 		for _, s := range f.m.sessions {
 			if l := s.lane(live); l != nil && l.gap != nil && l.gap.seq <= a.covers && l.gap.from.Before(a.after) {
 				o.gaps = append(o.gaps, l.gap)
@@ -291,7 +294,8 @@ func clampedExec(t *testing.T, seed int64, ops []clampedOp) (bad string) {
 	return ""
 }
 
-// Random facts after a clamped recovery of the live producer: 300 seeds by default, about a
+// Random facts after a clamped recovery of the live producer, the client rewind among the
+// gaps the recovery covers: 300 seeds by default, about a
 // second; -clamped.seeds=N runs more (the longer runs of TestInvariant_RandomRuns have their
 // flag too). Half of the seeds have a snapshot_complete deadline under the edge margin.
 func TestClamped_RandomFactsAfterAClampedRecovery(t *testing.T) {

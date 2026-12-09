@@ -36,7 +36,7 @@ func rewindCoveredFeedWith(t *testing.T, settings recoverySettings) (*feed, *tra
 // I2: a second client rewind, earlier, while the clamped recovery that covers the first rewind
 // is in flight, renumbers the rewind. The recovery given up must still be asked for again from
 // where it asked (a lane's gap does so, renumbering).
-func TestBreaker_ASecondRewindWhileAClampedRecoveryCoversTheRewindKeepsWhereItAsked(t *testing.T) {
+func TestMachine_ASecondRewindWhileAClampedRecoveryCoversTheRewindKeepsWhereItAsked(t *testing.T) {
 	f, tr, first := rewindCoveredFeed(t)
 	f.advance(time.Second)
 	f.m.rewind(live, f.now().Add(-6*time.Hour), f.stamp())
@@ -50,7 +50,7 @@ func TestBreaker_ASecondRewindWhileAClampedRecoveryCoversTheRewindKeepsWhereItAs
 }
 
 // I2 with the lane's gap closed too: the rewind alone carries the start.
-func TestBreaker_ASecondRewindAfterTheSessionClosedKeepsWhereItAsked(t *testing.T) {
+func TestMachine_ASecondRewindAfterTheSessionClosedKeepsWhereItAsked(t *testing.T) {
 	f, tr, first := rewindCoveredFeed(t)
 	f.close(1)
 	f.advance(time.Second)
@@ -64,7 +64,7 @@ func TestBreaker_ASecondRewindAfterTheSessionClosedKeepsWhereItAsked(t *testing.
 }
 
 // I2 with a renumber from a lost queue instead of a second rewind.
-func TestBreaker_ALostQueueWhileAClampedRecoveryCoversARewindKeepsWhereItAsked(t *testing.T) {
+func TestMachine_ALostQueueWhileAClampedRecoveryCoversARewindKeepsWhereItAsked(t *testing.T) {
 	f, tr, first := rewindCoveredFeed(t)
 	f.advance(time.Second)
 	f.lost(2)
@@ -80,7 +80,7 @@ func TestBreaker_ALostQueueWhileAClampedRecoveryCoversARewindKeepsWhereItAsked(t
 
 // A rewind covered, the covering recovery given up, the session closed: the retry is right
 // (this is the existing test); a second recovery that is given up in turn keeps the start too.
-func TestBreaker_AGivenUpRetryOfARewindIsAskedAgainFromTheFirstStartAfterTheSecondIsGivenUp(t *testing.T) {
+func TestMachine_AGivenUpRetryOfARewindIsAskedAgainFromTheFirstStartAfterTheSecondIsGivenUp(t *testing.T) {
 	f, tr, first := rewindCoveredFeed(t)
 	f.close(1)
 	f.advance(25 * time.Second)
@@ -95,4 +95,44 @@ func TestBreaker_AGivenUpRetryOfARewindIsAskedAgainFromTheFirstStartAfterTheSeco
 	third := f.lastSnapshot(live)
 	expect(t, third.requestID != second.requestID, true, "asked a third time")
 	expect(t, !third.after.After(first.after), true, "no later than the first start")
+}
+
+// A recovery that covers a rewind and times out (the session stays open, no snapshot_complete)
+// is asked for again, and again after each next timeout, through the backoffs and the slow
+// pace after the cap: the rewind gap is not forgotten, and each request asks from no later
+// than the first one did.
+func TestMachine_ARewindCoveredByRecoveriesThatTimeOutIsAskedAgainEachTime(t *testing.T) {
+	settings := defaultSettings()
+	settings.snapshotCompleteTimeout = 20 * time.Second
+	f, tr, first := rewindCoveredFeedWith(t, settings)
+	seen := first.requestID
+	asks := 0
+	// the first start leaves the window after 5 minutes of alives at the latest: the ones that
+	// follow are judged against the start the window allows (earliestNow), not the first one
+	for step := 0; step < 400 && asks < 8; step++ {
+		f.runWithAlives(10 * time.Second)
+		if a := tr.active; a != nil && a.requestID != seen {
+			seen = a.requestID
+			asks++
+			if asks <= 2 {
+				expect(t, !a.after.After(first.after), true, "no later than where the first recovery asked")
+			}
+			if a.after.IsZero() {
+				t.Fatalf("request %d asks from nothing", a.requestID)
+			}
+		}
+	}
+	expect(t, asks >= 8, true, "asked again after every timeout, through the cap and the slow pace")
+}
+
+// The same with the default deadline of five minutes: the timeout comes after it, the next
+// request after the backoff that follows, well inside 1500 s of alives from the first.
+func TestMachine_ARewindCoveredByARecoveryThatTimedOutByTheDefaultDeadlineIsAskedAgain(t *testing.T) {
+	f, tr, first := rewindCoveredFeed(t)
+	began := f.now()
+	for (tr.active == nil || tr.active.requestID == first.requestID) && f.now().Sub(began) < 1500*time.Second {
+		f.runWithAlives(10 * time.Second)
+	}
+	expect(t, tr.active != nil && tr.active.requestID != first.requestID, true, "asked again within 1500 s")
+	expect(t, tr.active.after.IsZero(), false, "from a start")
 }
