@@ -8,9 +8,9 @@ import (
 func TestHeroesResponse_Decode(t *testing.T) {
 	const body = `<?xml version="1.0" encoding="UTF-8"?>
 <heroes response_code="OK">
-    <hero id="1" name="Anti-Mage" key="npc_dota_hero_antimage" icon_path="https://cdn.example.com/heroes/antimage.png"/>
-    <hero id="2" name="Axe" key="npc_dota_hero_axe" icon_path="https://cdn.example.com/heroes/axe.png"/>
-    <hero id="3" name="Unknown Hero" key="npc_dota_hero_unknown"/>
+    <hero id="1" name="Anti-Mage" key="antimage" icon_path="https://cdn.example.com/heroes/antimage.png"/>
+    <hero id="2" name="Axe" key="axe" icon_path="https://cdn.example.com/heroes/axe.png"/>
+    <hero id="3" name="Unknown Hero" key="unknown"/>
 </heroes>`
 	var r HeroesResponse
 	if err := xml.Unmarshal([]byte(body), &r); err != nil {
@@ -23,7 +23,7 @@ func TestHeroesResponse_Decode(t *testing.T) {
 		t.Fatalf("got %d heroes", len(r.Heroes))
 	}
 	h := r.Heroes[0]
-	if h.ID != 1 || h.Name != "Anti-Mage" || h.Key != "npc_dota_hero_antimage" {
+	if h.ID != 1 || h.Name != "Anti-Mage" || h.Key != "antimage" {
 		t.Errorf("hero 0 = %+v", h)
 	}
 	if h.IconPath == nil || *h.IconPath != "https://cdn.example.com/heroes/antimage.png" {
