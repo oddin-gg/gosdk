@@ -12,7 +12,13 @@ import (
 // request.
 func laneGapClamped(t *testing.T, sessions ...int) (*feed, snapshotRequest) {
 	t.Helper()
-	f := newFeedWith(t, defaultSettings(), 60)
+	return laneGapClampedWith(t, defaultSettings(), sessions...)
+}
+
+// laneGapClampedWith is laneGapClamped with the settings given.
+func laneGapClampedWith(t *testing.T, settings recoverySettings, sessions ...int) (*feed, snapshotRequest) {
+	t.Helper()
+	f := newFeedWith(t, settings, 60)
 	f.cat.from[live] = f.now().Add(-5 * time.Second)
 	for _, n := range sessions {
 		f.open(n, all)
@@ -199,4 +205,36 @@ func TestMachine_AProducerGapOpenedAfterTheRequestTakesNothingOfTheRecoveryGiven
 			expect(t, len(tr.gap.asked), 0, "starts the producer gap took of a recovery it did not ask for")
 		})
 	}
+}
+
+// A client's rewind older than the window is covered by the clamped recovery of the gap that
+// session 1's lost queue left, while session 2 has no gap. Session 1 closes before the
+// recovery is given up, and with it the gap that carried the start: the rewind keeps where the
+// recovery asked, so the one asked for again starts there, not at the window's edge as it is
+// then, which lies later.
+func TestMachine_ARewindCoveredByAClampedRecoveryGivenUpAfterTheSessionThatCarriedTheStartClosedAsksAgainFromWhereItAsked(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(10 * time.Second)
+	tr := f.m.byID[live]
+	expect(t, tr.everRecovered, true, "the producer has recovered")
+	f.lost(1)
+	f.runWithAlives(70 * time.Minute)
+	f.m.rewind(live, f.now().Add(-4*time.Hour), f.stamp())
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	first := f.lastSnapshot(live)
+	expect(t, tr.rewind != nil && tr.rewind.seq <= tr.active.covers, true, "the recovery covers the rewind")
+	expect(t, first.after.After(tr.rewind.from), true, "the recovery is clamped to the window")
+	f.accept(first)
+	f.close(1)
+	f.advance(25 * time.Second)
+	expect(t, tr.active == nil, true, "given up")
+	f.alive(live)
+	again := f.lastSnapshot(live)
+	expect(t, again.requestID != first.requestID, true, "asked for again")
+	expectTime(t, again.after, first.after, "from where the given-up recovery asked")
 }

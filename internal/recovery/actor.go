@@ -971,8 +971,11 @@ func (a *recoveryActor) publishResumePoints(f fact) {
 // open its lanes' gaps. The requests nobody has answered yet are refused, the machine is
 // closed, and nothing posted after is taken.
 //
-// A sample that meets a stale clock offset of its producer is read again after each fact
-// handled, a fresh alive among them (rereadStaleSamplesAtClose).
+// A sample that meets a stale clock offset of its producer waits for the facts: the closure of
+// its session judges it (readStaleSamplesBeforeClosure), and so does the end
+// (judgeStaleSamplesAtEnd), by when a fresh alive handled makes the offset fresh. It is
+// not read again after each fact: no order of the facts of the randomized invariant test
+// (TestInvariant_RandomRuns, which models this close) needed that.
 //
 // Every way out of the close passes the looks: with all the facts handled, the last look
 // follows the last fact; with facts left, the ones handled were each followed by one, and an
@@ -1057,7 +1060,6 @@ func (a *recoveryActor) finishEssential(pending []fact) []fact {
 		}
 		a.handle(f)
 		pending[i] = nil
-		a.rereadStaleSamplesAtClose()
 		a.guard(func() {
 			a.machine.quietLanesAtClose()
 			a.machine.publishResumePoints()
@@ -1112,17 +1114,6 @@ func (a *recoveryActor) readSampleAtClose(f fact) {
 			a.staleAtClose = append(a.staleAtClose, f)
 		}
 	})
-}
-
-// rereadStaleSamplesAtClose reads again the samples that met a stale clock offset: a fresh
-// alive handled since makes it fresh, and the sample, queued ahead of the alive, is judged by
-// it.
-func (a *recoveryActor) rereadStaleSamplesAtClose() {
-	stale := a.staleAtClose
-	a.staleAtClose = nil
-	for _, f := range stale {
-		a.readSampleAtClose(f)
-	}
 }
 
 // judgeStaleSamplesAtEnd judges the samples that still met a stale clock offset as the actor

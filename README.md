@@ -258,8 +258,9 @@ cfg := gosdk.NewConfig(token, env,
 m, err := client.Match(ctx, matchURN) // m.Fixture is resolved as before
 ```
 
-`Client.Match`, `Client.LiveMatches`, `Client.MatchesFor` and
-`Client.ListMatches` always resolve the fixture. The SDK logs one Info line
+`Client.Match`, `Client.LiveMatches`, `Client.MatchesFor`,
+`Client.ListMatches` and `Replay.List` (every client getter) always resolve
+the fixture. The SDK logs one Info line
 at `Client.New` when the option is off.
 
 ### When the REST API is down

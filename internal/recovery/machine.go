@@ -2274,6 +2274,7 @@ func (m *machine) earliestInWindow(t *track, low time.Time) (time.Time, bool) {
 	}
 	if t.rewind != nil {
 		consider(t.rewind.from, true)
+		consider(t.rewind.asked.earliestFrom(low))
 	}
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && l.gap != nil {
@@ -2698,6 +2699,9 @@ func (m *machine) giveUp(t *track, mono time.Duration, reason string, lost bool)
 func (m *machine) askedAgainFrom(t *track, a *active) {
 	if t.gap != nil && t.gap.seq <= a.covers {
 		t.gap.asked = t.gap.asked.with(a.after)
+	}
+	if t.rewind != nil && t.rewind.seq <= a.covers {
+		t.rewind.asked = t.rewind.asked.with(a.after)
 	}
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && l.gap != nil && l.gap.seq <= a.covers {
