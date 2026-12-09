@@ -247,6 +247,7 @@ cfg := gosdk.NewConfig(token, types.TestEnvironment,
     gosdk.WithExtendedDataReporting(true),
     gosdk.WithAPICallLogging(gosdk.APILogResponses), // NEW: opt-in API call observability
     gosdk.WithShutdownTimeout(5*time.Second),       // NEW: graceful-shutdown cap
+    gosdk.WithMatchFixture(false),                  // NEW: no /fixture request per cold match on the message path; Match.Fixture is zero there, Client.Match still resolves it
 )
 ```
 

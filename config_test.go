@@ -45,6 +45,22 @@ func TestNewConfig_Defaults(t *testing.T) {
 	}
 }
 
+func TestMatchFixture_DefaultAndOption(t *testing.T) {
+	if !NewConfig("token", types.IntegrationEnvironment).MatchFixture() {
+		t.Errorf("match fixture should default to true")
+	}
+	cfg := NewConfig("token", types.IntegrationEnvironment, WithMatchFixture(false))
+	if cfg.MatchFixture() {
+		t.Errorf("WithMatchFixture(false): got true")
+	}
+	if got := cfg.String(); !strings.Contains(got, "matchFixture:false") {
+		t.Errorf("Config.String() = %q, want matchFixture:false", got)
+	}
+	if got := NewConfig("token", types.IntegrationEnvironment).String(); !strings.Contains(got, "matchFixture:true") {
+		t.Errorf("Config.String() = %q, want matchFixture:true", got)
+	}
+}
+
 func TestWithMatchRosterProfiles(t *testing.T) {
 	cfg := NewConfig("token", types.IntegrationEnvironment, WithMatchRosterProfiles(false))
 	if cfg.MatchRosterProfiles() {

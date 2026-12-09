@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
 	"github.com/oddin-gg/gosdk/types"
 )
 
@@ -595,4 +597,129 @@ func TestClient_AdditionalClearMethods(t *testing.T) {
 func sportIDFromTournamentsPath(path string) string {
 	parts := strings.Split(strings.TrimSuffix(path, "/tournaments"), "/")
 	return parts[len(parts)-1]
+}
+
+// newFixtureCountingCatalogClient is newCatalogClient with extra options,
+// a count of fixture requests and the SDK's log records.
+func newFixtureCountingCatalogClient(t *testing.T, opts ...Option) (*Client, *atomic.Int64, *recordingHandler) {
+	t.Helper()
+	inner := catalogFixtureServer(t)
+	t.Cleanup(inner.Close)
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/fixture") {
+			hits.Add(1)
+		}
+		inner.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	rec := &recordingHandler{}
+	opts = append([]Option{WithAPIHost("api.example.test"), WithHTTPClient(newTestHTTPClient(srv)), WithLogger(slog.New(rec))}, opts...)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c, err := New(ctx, NewConfig("t", types.IntegrationEnvironment, opts...))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	closeClientOnCleanup(t, c)
+	return c, &hits, rec
+}
+
+func hasMatchFixtureLog(rec *recordingHandler) bool {
+	for _, msg := range rec.messages() {
+		if strings.Contains(msg, "WithMatchFixture(false)") {
+			return true
+		}
+	}
+	return false
+}
+
+// Client.Match resolves the fixture with the option off: the option only
+// reaches the match snapshots delivered with feed messages.
+func TestClient_Match_FixtureOffStillResolvesTheFixture(t *testing.T) {
+	c, hits, rec := newFixtureCountingCatalogClient(t, WithMatchFixture(false))
+	if !hasMatchFixtureLog(rec) {
+		t.Errorf("no info line about WithMatchFixture(false) at New; got %v", rec.messages())
+	}
+	urn, _ := types.ParseURN("od:match:42")
+	m, err := c.Match(t.Context(), *urn)
+	if err != nil {
+		t.Fatalf("Match: %v", err)
+	}
+	if hits.Load() == 0 {
+		t.Error("fixture requests = 0, want Client.Match to fetch the fixture")
+	}
+	if m.Fixture.Locale != types.EnLocale {
+		t.Errorf("Match.Fixture.Locale = %q, want en", m.Fixture.Locale)
+	}
+	lists := map[string]func() ([]types.Match, error){
+		"ListMatches": func() ([]types.Match, error) { return c.ListMatches(t.Context(), 0, 5) },
+		"LiveMatches": func() ([]types.Match, error) { return c.LiveMatches(t.Context()) },
+		"MatchesFor":  func() ([]types.Match, error) { return c.MatchesFor(t.Context(), time.Now()) },
+	}
+	for name, call := range lists {
+		ms, err := call()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(ms) == 0 {
+			t.Fatalf("%s: no matches", name)
+		}
+		for _, lm := range ms {
+			if lm.Fixture.Locale != types.EnLocale {
+				t.Errorf("%s: Fixture.Locale = %q, want en", name, lm.Fixture.Locale)
+			}
+		}
+	}
+}
+
+func TestClient_Match_FixtureDefaultLogsNothing(t *testing.T) {
+	_, _, rec := newFixtureCountingCatalogClient(t)
+	if hasMatchFixtureLog(rec) {
+		t.Errorf("info line about WithMatchFixture(false) with the default option")
+	}
+}
+
+// buildOddsChangeFor runs an odds_change for od:match:42 through the
+// client's real message factory, the way the session does.
+func buildOddsChangeFor(t *testing.T, c *Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := c.producerManager.Open(ctx); err != nil {
+		t.Fatalf("producer manager open: %v", err)
+	}
+	eventID, _ := types.ParseURN("od:match:42")
+	sportID, _ := types.ParseURN("od:sport:1")
+	msg := &feedXML.OddsChange{EventID: "od:match:42", ProductID: 1}
+	if _, err := c.feedMessageFactory.BuildMessage(ctx, &types.FeedMessage{
+		BasicFeedMessage: types.BasicFeedMessage{
+			RawMessage: []byte(`<odds_change/>`),
+			RoutingKey: &types.RoutingKeyInfo{
+				FullRoutingKey: "hi.live.-.odds_change.1.od:match.42.-.-",
+				SportID:        sportID,
+				EventID:        eventID,
+			},
+		},
+		Message: msg,
+	}); err != nil {
+		t.Fatalf("BuildMessage: %v", err)
+	}
+}
+
+// The client wires the option into its message factory: no /fixture
+// request while a feed message is built, and the default still makes one.
+func TestClient_MessagePath_MatchFixtureOption(t *testing.T) {
+	c, hits, _ := newFixtureCountingCatalogClient(t, WithMatchFixture(false))
+	buildOddsChangeFor(t, c)
+	if got := hits.Load(); got != 0 {
+		t.Errorf("fixture requests on the message path = %d, want 0 with WithMatchFixture(false)", got)
+	}
+
+	c, hits, _ = newFixtureCountingCatalogClient(t)
+	buildOddsChangeFor(t, c)
+	if got := hits.Load(); got == 0 {
+		t.Error("fixture requests on the message path = 0, want the default to fetch the fixture")
+	}
 }

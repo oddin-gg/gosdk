@@ -164,7 +164,7 @@ func (m *Manager) MultiLocalizedMatchesFor(ctx context.Context, date time.Time, 
 		if err != nil {
 			return nil, err
 		}
-		match, err := m.entityFactory.BuildMatch(ctx, *id, locales, nil)
+		match, err := m.entityFactory.BuildMatchWithFixture(ctx, *id, locales, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -201,7 +201,7 @@ func (m *Manager) MultiLocalizedLiveMatches(ctx context.Context, locales []types
 		if err != nil {
 			return nil, err
 		}
-		match, err := m.entityFactory.BuildMatch(ctx, *id, locales, nil)
+		match, err := m.entityFactory.BuildMatchWithFixture(ctx, *id, locales, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -227,7 +227,7 @@ func (m *Manager) MultiLocalizedMatch(ctx context.Context, id types.URN, locales
 	if len(locales) == 0 {
 		locales = []types.Locale{m.oddsFeedConfiguration.DefaultLocale()}
 	}
-	match, err := m.entityFactory.BuildMatch(ctx, id, locales, nil)
+	match, err := m.entityFactory.BuildMatchWithFixture(ctx, id, locales, nil)
 	if err != nil {
 		return types.Match{}, err
 	}
@@ -349,7 +349,7 @@ func (m *Manager) MultiLocalizedListOfMatches(ctx context.Context, startIndex in
 		if err != nil {
 			return nil, err
 		}
-		match, err := m.entityFactory.BuildMatch(ctx, *id, locales, nil)
+		match, err := m.entityFactory.BuildMatchWithFixture(ctx, *id, locales, nil)
 		if err != nil {
 			return nil, err
 		}
