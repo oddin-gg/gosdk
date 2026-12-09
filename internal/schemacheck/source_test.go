@@ -37,7 +37,7 @@ const (
 	schemaRepo = "oddin-gg/oddsfeedschema"
 	// defaultSchemaRef is the oddsfeedschema version the models are
 	// checked against: a release tag or a commit, never a branch.
-	defaultSchemaRef = "v1.2.0"
+	defaultSchemaRef = "v1.3.0"
 	fetchTimeout     = 60 * time.Second
 )
 
