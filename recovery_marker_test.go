@@ -83,26 +83,24 @@ func TestRecoveryMarker_FailedMarkerStaysBehindAReplayMessageInThePumpsHand(t *t
 }
 
 // A subscription whose session did not await the recovery gets none, and with the option
-// off nobody does.
+// off nobody does. The marker of the one recovery it did await comes first on Messages():
+// the pump takes markers in the order they were queued, so a marker owed for an earlier call
+// would have come before it.
 func TestRecoveryMarker_OnlyForSessionsThatAwaitedItAndOnlyWhenAskedFor(t *testing.T) {
 	_, _, c, sub := orderHarness(t, 8)
 	c.onRequestEnd(endOf(1, true, true, uuid.New()))
-	if n := len(sub.takeMarkers()); n != 0 {
-		t.Fatalf("%d markers for a recovery the session did not await", n)
-	}
 	c.onRequestEnd(endOf(2, true, true))
-	if n := len(sub.takeMarkers()); n != 0 {
-		t.Fatalf("%d markers for a recovery no session awaited", n)
-	}
 	c.cfg.recoveryMarkers = false
 	c.onRequestEnd(endOf(3, true, true, harnessSession))
-	if n := len(sub.takeMarkers()); n != 0 {
-		t.Fatalf("%d markers with the option off", n)
-	}
 	c.cfg.recoveryMarkers = true
 	c.onRequestEnd(endOf(4, false, true, harnessSession))
-	if n := len(sub.takeMarkers()); n != 1 {
-		t.Fatalf("%d markers for a recovery the session awaited, want 1", n)
+	m := readMessage(t, sub)
+	if m.RecoveryMarker == nil || m.RecoveryMarker.RequestID != 4 {
+		t.Fatalf("first message = %+v, want the marker of request 4: none was owed for requests 1 to 3", m)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if n := len(sub.Messages()); n != 0 {
+		t.Fatalf("%d more messages, want none", n)
 	}
 }
 
@@ -156,19 +154,9 @@ func TestRecoveryMarker_QueuedMarkerIsFlushedWhenTheStreamEnds(t *testing.T) {
 	}
 }
 
-// The ack of a snapshot_complete follows its fact, and only a fact that was admitted.
-// The fact of the snapshot_complete is posted after the facts of the messages handed before
-// it, and the ack with it: the delivery waits for them too.
-// Messages handed after the snapshot_complete do not hold it back.
-// A message whose hand-over was cancelled is not waited for.
-// With extended data on, the raw envelope of the snapshot_complete goes out first and
-// without the ack; the ack follows the fact.
 type recoveryTestProducer struct {
 	types.Producer
 	id int
 }
 
 func (p recoveryTestProducer) ID() int { return p.id }
-
-// When the raw envelope of the snapshot_complete cannot be admitted (shutdown), nothing is
-// posted and the delivery stays unacked, for the broker to redeliver.

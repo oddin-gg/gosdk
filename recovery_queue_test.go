@@ -185,7 +185,7 @@ func TestRecoveryQueue_CompletionCapDropsTheOldestAndSeqShowsTheGap(t *testing.T
 		t.Fatalf("onDrop told of %d drops, want 2", drops)
 	}
 	wantReq := []int{1, 4, 5, 6}
-	var seqs []uint64
+	seqs := make([]uint64, 0, len(wantReq))
 	for _, w := range wantReq {
 		ev := recv(t, out)
 		if ev.EventRecovery.RequestID() != w {
