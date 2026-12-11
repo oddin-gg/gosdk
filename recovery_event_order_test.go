@@ -84,7 +84,7 @@ func orderHarness(t *testing.T, buffer int) (*oddsFeedSessionImpl, *factLog, *Cl
 		id:              uuid.New(),
 		messages:        make(chan types.SessionMessage, buffer),
 		closed:          make(chan struct{}),
-		underlying:      &pumpFakeSession{respCh: o.msgCh},
+		underlying:      &pumpFakeSession{respCh: o.msgCh, of: o},
 		client:          c,
 		pumpDone:        make(chan struct{}),
 		pumpStop:        make(chan struct{}),

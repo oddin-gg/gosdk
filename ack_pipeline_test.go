@@ -19,6 +19,16 @@ import (
 // open so tests can feed envelopes through a live pumpSubscription.
 type pumpFakeSession struct {
 	respCh chan sessionEnvelope
+	// of, when set, is the real session whose stream respCh is: the markers wait for it
+	of *oddsFeedSessionImpl
+}
+
+func (f *pumpFakeSession) afterHandedSettled(fn func()) {
+	if f.of != nil {
+		f.of.afterHandedSettled(fn)
+		return
+	}
+	fn()
 }
 
 func (f *pumpFakeSession) ID() uuid.UUID                      { return uuid.UUID{} }

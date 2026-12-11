@@ -261,6 +261,9 @@ type Client struct {
 	// subscriptions tracked for shutdown propagation.
 	subsMu sync.Mutex
 	subs   map[uuid.UUID]*Subscription
+	// opening are the subscriptions whose session is being opened, by the session's id,
+	// until Subscribe has admitted them (or failed); the recovery markers find them there.
+	opening map[uuid.UUID]*Subscription
 
 	// Lossy event channels (NEXT.md §19.3).
 	connEvents chan ConnectionEvent
@@ -1817,11 +1820,6 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 	c.lifecycleMu.Unlock()
 	defer c.sessionSetupWG.Done()
 
-	mi := subCfg.messageInterest
-	if err := session.Open(ctx, routingKeys, &mi, c.cfg.reportExtendedData); err != nil {
-		return nil, fmt.Errorf("gosdk: session open: %w", err)
-	}
-
 	bufSize := c.cfg.subscriptionBuffer
 	if bufSize <= 0 {
 		bufSize = defaultSubscriptionBuffer
@@ -1836,6 +1834,25 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 		markerWake:      make(chan struct{}, 1),
 		shutdownTimeout: c.cfg.shutdownTimeout,
 		client:          c,
+	}
+
+	// Findable by its session from before the session is open: a recovery may end for it
+	// before it is admitted, and its marker is queued for this subscription all the same.
+	c.subsMu.Lock()
+	if c.opening == nil {
+		c.opening = make(map[uuid.UUID]*Subscription)
+	}
+	c.opening[session.ID()] = sub
+	c.subsMu.Unlock()
+	defer func() {
+		c.subsMu.Lock()
+		delete(c.opening, session.ID())
+		c.subsMu.Unlock()
+	}()
+
+	mi := subCfg.messageInterest
+	if err := session.Open(ctx, routingKeys, &mi, c.cfg.reportExtendedData); err != nil {
+		return nil, fmt.Errorf("gosdk: session open: %w", err)
 	}
 
 	if err := c.admitSubscription(sub); err != nil {
@@ -1931,10 +1948,10 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 }
 
 // flushMarkers puts the recovery markers waiting for the subscription into Messages(),
-// in the order they came. The pump calls it between two messages, and so, since the
-// recovery ends only after every session it awaited admitted its replay messages, a
-// marker is never ahead of a replay message of its recovery the session took. Returns
-// false when the pump must exit (pumpStop).
+// in the order they came. A marker is queued only after every message its session had handed
+// to the pump when the recovery ended has been admitted (see onRequestEnd), so whatever the
+// pump does first, it is never ahead of a replay message of its recovery the session took.
+// Returns false when the pump must exit (pumpStop).
 func (c *Client) flushMarkers(sub *Subscription) bool {
 	for _, m := range sub.takeMarkers() {
 		select {
@@ -1949,6 +1966,12 @@ func (c *Client) flushMarkers(sub *Subscription) bool {
 // onRequestEnd is told the end of a recovery that sessions awaited: it queues the
 // recovery marker for the subscriptions of those sessions. It runs on the recovery's
 // goroutine and does not block.
+//
+// The marker is queued when the session's own stream has passed everything it had handed to
+// the pump by now (afterHandedSettled): that stream is the order of the replay messages, so
+// the marker comes after each of them, however the pump picks between the two. A session
+// taken out of the recovery because it dropped a message (e.Dropped) is told it failed. A
+// subscription whose Subscribe has not returned yet is found among the opening ones.
 func (c *Client) onRequestEnd(e recovery.RequestEnd) {
 	if !c.cfg.recoveryMarkers {
 		return
@@ -1957,20 +1980,46 @@ func (c *Client) onRequestEnd(e recovery.RequestEnd) {
 	if e.Event {
 		marker.Kind = types.RecoveryMarkerEvent
 	}
-	if e.Completed {
-		marker.Outcome = types.RecoveryMarkerCompleted
-	}
 	c.subsMu.Lock()
-	targets := make([]*Subscription, 0, len(e.Sessions))
-	for _, sub := range c.subs {
-		if sub.underlying != nil && slices.Contains(e.Sessions, sub.underlying.ID()) {
-			targets = append(targets, sub)
+	type target struct {
+		sub    *Subscription
+		failed bool
+	}
+	targets := make([]target, 0, len(e.Sessions))
+	for _, id := range e.Sessions {
+		sub := c.subOfSession(id)
+		if sub == nil {
+			continue
 		}
+		targets = append(targets, target{sub, !e.Completed || slices.Contains(e.Dropped, id)})
 	}
 	c.subsMu.Unlock()
-	for _, sub := range targets {
-		sub.enqueueMarker(marker)
+	for _, t := range targets {
+		m := marker
+		if !t.failed {
+			m.Outcome = types.RecoveryMarkerCompleted
+		}
+		queue := func() { t.sub.enqueueMarker(m) }
+		if g, ok := t.sub.underlying.(interface{ afterHandedSettled(func()) }); ok {
+			g.afterHandedSettled(queue)
+		} else {
+			queue()
+		}
 	}
+}
+
+// subOfSession is the subscription of the session, admitted or still being set up; c.subsMu
+// is held.
+func (c *Client) subOfSession(id uuid.UUID) *Subscription {
+	if sub := c.opening[id]; sub != nil {
+		return sub
+	}
+	for _, sub := range c.subs {
+		if sub.underlying != nil && sub.underlying.ID() == id {
+			return sub
+		}
+	}
+	return nil
 }
 
 // newRecoveryManager builds the recovery manager of a connection attempt.
