@@ -439,7 +439,9 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		if !e.awaited[id] {
 			continue
 		}
-		if e.seen[id] {
+		// a session that closed with the marker received but not settled through is no
+		// witness: its replay may still have been unadmitted and discarded at the close
+		if e.seen[id] && e.settled[id] {
 			e.delivered = true
 		}
 		delete(e.awaited, id)
@@ -1684,7 +1686,6 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 			// sessions still awaited
 			first := !e.seen[id]
 			e.seen[id] = true
-			e.seenAny = true
 			// a snapshot_complete says the API took the request, whatever it answers later
 			e.accepted = true
 			switch {
@@ -1737,6 +1738,7 @@ func (m *machine) markerSettled(id uuid.UUID, producerID, requestID int) {
 			e.settled = make(map[uuid.UUID]bool)
 		}
 		e.settled[id] = true
+		e.seenAny = true
 		if e.ready() {
 			m.eventCompleted(e)
 		}
@@ -5024,8 +5026,8 @@ type eventActive struct {
 	// has closed since.
 	discarded map[uuid.UUID]bool
 	delivered bool
-	// seenAny says a session it awaited saw its snapshot_complete, one that closed
-	// since included: only then did its snapshot reach the client.
+	// seenAny says a session it awaited saw its snapshot_complete and settled through it,
+	// one that closed since included: only then did its snapshot reach the client.
 	seenAny bool
 	// accepted says the API took it, or a snapshot_complete said so.
 	accepted bool

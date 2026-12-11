@@ -1,6 +1,10 @@
 package recovery
 
-import "testing"
+import (
+	"errors"
+	"testing"
+	"time"
+)
 
 // A snapshot_complete has two facts per session: its receipt, which is what the acceptance
 // and the deadline go by, and the settlement, that the session has admitted every message it
@@ -221,5 +225,123 @@ func TestSettled_NobodyAwaitedStillTimesOut(t *testing.T) {
 	f.runWithAlives(2 * f.m.settings.snapshotCompleteTimeout)
 	if es := finishesOf(f, r.requestID); len(es) != 1 || es[0].Completed {
 		t.Fatalf("ends = %+v, want the recovery failed by the deadline", es)
+	}
+}
+
+// A session that closes with the marker received but not settled through is no witness of
+// the event recovery: its replay may still have been waiting for the subscription's buffer
+// and discarded at the close. With nobody else, the recovery ends failed; a close after the
+// settlement is a delivery and completes it.
+func TestSettled_EventRecoveryClosedBeforeSettlingIsNoDelivery(t *testing.T) {
+	for _, settleFirst := range []bool{false, true} {
+		f := newFeed(t)
+		f.open(1, all)
+		f.startFeed()
+		f.alive(pre)
+		r := f.lastSnapshot(pre)
+		f.accept(r)
+		f.snapshotComplete(1, pre, r.requestID)
+		id := f.recoverEvent(pre)
+		f.acceptEvent(id)
+		f.snapshotCompleteReceived(1, pre, id)
+		if settleFirst {
+			f.markerSettled(1, pre, id)
+			f.close(1)
+			if es := finishesOf(f, id); len(es) != 1 || !es[0].Completed || !es[0].Event {
+				t.Fatalf("settled then closed: ends = %+v, want one completed event recovery", es)
+			}
+			continue
+		}
+		f.close(1)
+		es := finishesOf(f, id)
+		if len(es) != 1 || es[0].Completed {
+			t.Fatalf("closed before settling: ends = %+v, want one failed", es)
+		}
+		f.markerSettled(1, pre, id) // late: changes nothing
+		if got := finishesOf(f, id); len(got) != 1 || got[0].Completed {
+			t.Fatalf("a late settlement changed the end: %+v", got)
+		}
+	}
+}
+
+// The unsettled session closes while another settled through it: the other is the witness.
+func TestSettled_EventRecoveryClosedUnsettledButAnotherSettledCompletes(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	f.snapshotComplete(2, pre, r.requestID)
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	f.snapshotCompleteReceived(1, pre, id)
+	f.snapshotCompleteReceived(2, pre, id)
+	f.markerSettled(1, pre, id)
+	f.close(2)
+	if es := finishesOf(f, id); len(es) != 1 || !es[0].Completed {
+		t.Fatalf("ends = %+v, want one completed through session 1", es)
+	}
+}
+
+// The absolute deadline is not suspended by the receipts: a request whose receipts are all
+// in and whose settlement is withheld ends failed at the maximum recovery time, and a late
+// settlement then completes nothing.
+func TestSettled_UnsettledRequestEndsFailedAtTheMaximumRecoveryTime(t *testing.T) {
+	for _, kind := range []string{"snapshot", "event"} {
+		f := withSettings(t, func(s *recoverySettings) { s.maxRecoveryTime = 10 * time.Minute })
+		f.open(1, all)
+		f.startFeed()
+		f.alive(pre)
+		r := f.lastSnapshot(pre)
+		id := r.requestID
+		f.accept(r)
+		if kind == "event" {
+			f.snapshotComplete(1, pre, id)
+			f.markerSettled(1, pre, id)
+			id = f.recoverEvent(pre)
+			f.acceptEvent(id)
+		}
+		f.snapshotCompleteReceived(1, pre, id)
+		f.runWithAlives(10*time.Minute - 2*time.Second)
+		if es := finishesOf(f, id); len(es) != 0 {
+			t.Fatalf("%s: ended before the maximum time: %+v", kind, es)
+		}
+		f.runWithAlives(4 * time.Second)
+		es := finishesOf(f, id)
+		if len(es) != 1 || es[0].Completed {
+			t.Fatalf("%s: ends = %+v past the maximum recovery time, want one failed", kind, es)
+		}
+		f.markerSettled(1, pre, id)
+		if got := finishesOf(f, id); len(got) != 1 || got[0].Completed {
+			t.Fatalf("%s: a late settlement completed it: %+v", kind, got)
+		}
+	}
+}
+
+// A session closed with the marker received and not settled through, after another session
+// was taken out of the recovery for a drop: nothing was delivered, so it ends failed for the
+// drop, not as if the closed session had delivered.
+func TestSettled_ClosedUnsettledSessionDoesNotCountAsDeliveredAfterADrop(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	f.snapshotComplete(2, pre, r.requestID)
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	f.snapshotCompleteReceived(1, pre, id)
+	f.cat.disabled[pre] = true
+	f.m.recoveryDiscarded(sid(2), pre, id)
+	f.close(1)
+	end := f.expectEnded(id, failedEnd)
+	if !errors.Is(end.err, errDiscarded) {
+		t.Fatalf("failed for %v, want %v", end.err, errDiscarded)
 	}
 }
