@@ -70,9 +70,15 @@ func TestSettled_WithoutAReceiptCompletesNothing(t *testing.T) {
 	if !f.isDown(pre) || len(finishesOf(f, r.requestID)) != 0 {
 		t.Fatal("completed on a settlement with no receipt")
 	}
+	// the stale settlement is not kept: an accepted receipt that comes later needs a
+	// settlement of its own
 	f.snapshotCompleteReceived(1, pre, r.requestID)
+	if !f.isDown(pre) || len(finishesOf(f, r.requestID)) != 0 {
+		t.Fatal("completed on the receipt, with only the settlement that came before it")
+	}
+	f.markerSettled(1, pre, r.requestID)
 	if f.isDown(pre) {
-		t.Fatal("not completed once the receipt came after the settlement")
+		t.Fatal("not completed once the receipt was settled")
 	}
 }
 
@@ -411,5 +417,91 @@ func TestSettled_ASettlementBeforeTheReceiptIsNotKept(t *testing.T) {
 	f.markerSettled(1, pre, id)
 	if es := finishesOf(f, id); len(es) != 1 || !es[0].Completed {
 		t.Fatalf("ends = %+v, want one completed", es)
+	}
+}
+
+// A session that closes with the marker received but not settled through is no witness of
+// the snapshot recovery either: its replay may still have been waiting for the
+// subscription's buffer and discarded at the close. With nobody else the recovery ends
+// without completing, the producer stays down; a close after the settlement is a delivery
+// and completes it.
+func TestSettled_SnapshotRecoveryClosedBeforeSettlingIsNoDelivery(t *testing.T) {
+	for _, settleFirst := range []bool{false, true} {
+		f := newFeed(t)
+		f.open(1, all)
+		f.startFeed()
+		f.alive(pre)
+		r := f.lastSnapshot(pre)
+		f.accept(r)
+		f.snapshotCompleteReceived(1, pre, r.requestID)
+		if settleFirst {
+			f.markerSettled(1, pre, r.requestID)
+			f.close(1)
+			if es := finishesOf(f, r.requestID); f.isDown(pre) || len(es) != 1 || !es[0].Completed {
+				t.Fatalf("settled then closed: down=%v ends=%+v, want one completed", f.isDown(pre), es)
+			}
+			continue
+		}
+		f.close(1)
+		es := finishesOf(f, r.requestID)
+		if len(es) != 1 || es[0].Completed {
+			t.Fatalf("closed before settling: ends = %+v, want one that did not complete", es)
+		}
+		if !f.isDown(pre) {
+			t.Fatal("the producer came up for a replay nothing witnessed")
+		}
+		f.markerSettled(1, pre, r.requestID) // late: changes nothing
+		if got := finishesOf(f, r.requestID); len(got) != 1 || got[0].Completed {
+			t.Fatalf("a late settlement changed the end: %+v", got)
+		}
+	}
+}
+
+// One session delivered (received, settled, closed); the last one closes after only the
+// receipt. The first is the witness: the recovery completes. The order of the two closes does
+// not matter.
+func TestSettled_SnapshotRecoveryAnEarlierSettledCloseStillWitnesses(t *testing.T) {
+	for _, settledFirst := range []bool{true, false} {
+		f := newFeed(t)
+		f.open(1, all)
+		f.open(2, all)
+		f.startFeed()
+		f.alive(pre)
+		r := f.lastSnapshot(pre)
+		f.accept(r)
+		f.snapshotComplete(1, pre, r.requestID)
+		f.snapshotCompleteReceived(2, pre, r.requestID)
+		if settledFirst {
+			f.close(1)
+			f.close(2)
+		} else {
+			f.close(2)
+			f.close(1)
+		}
+		if es := finishesOf(f, r.requestID); f.isDown(pre) || len(es) != 1 || !es[0].Completed {
+			t.Fatalf("settledFirst=%v: down=%v ends=%+v, want one completed through session 1", settledFirst, f.isDown(pre), es)
+		}
+	}
+}
+
+// Two sessions took the marker and neither settled; both close: nobody delivered, the
+// recovery does not complete.
+func TestSettled_SnapshotRecoveryEveryReceiverClosesUnsettled(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotCompleteReceived(1, pre, r.requestID)
+	f.snapshotCompleteReceived(2, pre, r.requestID)
+	f.close(1)
+	if n := len(finishesOf(f, r.requestID)); n != 0 {
+		t.Fatalf("the recovery ended while session 2 was awaited: %d ends", n)
+	}
+	f.close(2)
+	if es := finishesOf(f, r.requestID); len(es) != 1 || es[0].Completed || !f.isDown(pre) {
+		t.Fatalf("ends = %+v down=%v, want one that did not complete and a producer still down", es, f.isDown(pre))
 	}
 }

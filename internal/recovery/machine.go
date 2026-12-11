@@ -422,12 +422,28 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		t := m.byID[l.producer]
 		a := t.active
 		if a != nil && a.awaited[id] {
+			// a session that took the marker and settled through it has delivered what the
+			// recovery replayed to it; one that took it and closed before settling is no
+			// witness: its replay may still have been unadmitted and discarded at the close
+			switch {
+			case a.seen[id] && a.settled[id]:
+				a.delivered = true
+			case a.seen[id]:
+				a.closedUnsettled = true
+			}
 			delete(a.awaited, id)
-			seenAny := len(a.seen) > 0
 			delete(a.seen, id)
-			// a snapshot_complete stands for the API's acceptance; with none
-			// seen, and none left to wait for, the API's answer decides
-			if a.ready() && (a.accepted || seenAny) {
+			delete(a.settled, id)
+			// a snapshot_complete stands for the API's acceptance (a.accepted is set by the
+			// first receipt); with none seen, and none left to wait for, the API's answer decides
+			switch {
+			case !a.ready() || !a.accepted:
+			case len(a.awaited) == 0 && a.closedUnsettled && !a.delivered:
+				// the last session left after taking the marker without settling through it,
+				// and no other delivered: nothing witnesses that the replay arrived, so the
+				// producer does not come up for it; the gaps stay open and are asked for again
+				m.giveUp(t, mono, "the last session closed after it took the snapshot_complete and before it settled through it", true)
+			default:
 				m.complete(t, a, mono)
 			}
 		} else if a == nil {
@@ -1721,7 +1737,10 @@ func (m *machine) markerSettled(id uuid.UUID, producerID, requestID int) {
 		return
 	}
 	if a := t.active; a != nil && a.requestID == requestID {
-		if !a.awaited[id] {
+		if !a.awaited[id] || !a.seen[id] {
+			// a settlement counts only for a receipt the machine accepted from the same
+			// session (as for an event recovery below): the receipt of one whose queue a reset
+			// replaces was ignored, and its settlement is no delivery witness
 			return
 		}
 		if a.settled == nil {
@@ -4950,6 +4969,12 @@ type active struct {
 	// takenOut are those sessions: they left awaited, but still hold what it replayed to
 	// them, so the end of the recovery is told to them too, as failed (RequestEnd.Dropped).
 	takenOut map[uuid.UUID]bool
+	// delivered says a session that took the snapshot_complete and settled through it has
+	// closed since: what the recovery replayed reached a subscription's buffer.
+	delivered bool
+	// closedUnsettled says a session closed after it took the snapshot_complete and before it
+	// settled through it: its replay may have been discarded, so it witnesses nothing.
+	closedUnsettled bool
 
 	accepted bool
 	// acceptedAt is when the API accepted it, or a snapshot_complete said so, on
