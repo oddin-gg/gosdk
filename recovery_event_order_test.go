@@ -47,7 +47,18 @@ func (f fakeEventRecovery) RequestID() int   { return f.requestID }
 type fakeStatus struct {
 	types.Message
 	down bool
+	prod int
 }
+
+// fakeProducer is a producer with an id and nothing else.
+type fakeProducer struct {
+	types.Producer
+	id int
+}
+
+func (p fakeProducer) ID() int { return p.id }
+
+func (f fakeStatus) Producer() types.Producer { return fakeProducer{id: f.prod} }
 
 func (f fakeStatus) IsDown() bool                                   { return f.down }
 func (fakeStatus) IsDelayed() bool                                  { return false }
@@ -112,23 +123,25 @@ func waitEvent(t *testing.T, c *Client) RecoveryEvent {
 }
 
 // TestRecoveryOrder_CompletionObservedWhileReplayIsQueuedInMessages: the last replay message
-// of request 7 sits admitted in Messages(), unread, when the completion of 7 is read from
-// RecoveryEvents(). A consumer that reads the completion first flushes its live buffer ahead
-// of that replay message.
+// of request 7 is admitted into Messages() (unread) when the completion of 7 is read from
+// RecoveryEvents(). Admitted is what the completion waits for, not read: the consumer that
+// needs the order inside its own loop asks for the markers (see the marker tests).
 func TestRecoveryOrder_CompletionObservedWhileReplayIsQueuedInMessages(t *testing.T) {
 	o, l, c, sub := orderHarness(t, 8)
 	req := 7
 	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), &req),
 		types.AllMessageInterest, nil, false, nil, 0, 1)
-	waitFor(t, func() bool { return len(l.of("processed")) == 1 }, "replay message admitted to Messages()")
 	takeSnapshotComplete(t, o, req)
 
 	ev := waitEvent(t, c)
 	if ev.Kind != RecoveryEventKindEventRecovery || ev.EventRecovery.RequestID() != req {
 		t.Fatalf("event = %+v, want the completion of request %d", ev, req)
 	}
-	if n := len(sub.Messages()); n != 0 {
-		t.Fatalf("completion of request %d observed while %d of its replay message(s) are still queued in Messages()", req, n)
+	if n := len(sub.Messages()); n != 1 {
+		t.Fatalf("completion of request %d observed with %d messages admitted to Messages(), want its 1 replay message", req, n)
+	}
+	if n := len(l.of("processed")); n != 1 {
+		t.Fatalf("completion observed with %d processed facts, want the replay message's", n)
 	}
 }
 
@@ -163,11 +176,11 @@ func TestRecoveryOrder_CompletionObservedBeforeReplayIsAdmitted(t *testing.T) {
 	}
 }
 
-// TestRecoveryOrder_ProducerUpLostUnderDropOldest: the consumer has seen the producer go down
-// and is slow while a burst of event-recovery completions (1024 is the buffer) arrives after
-// the producer came back up. Drop-oldest evicts the up; once the consumer has drained the
-// channel its last known status is still "down" and it keeps buffering.
-func TestRecoveryOrder_ProducerUpLostUnderDropOldest(t *testing.T) {
+// TestRecoveryOrder_ProducerUpSurvivesABurstOfCompletions: the consumer has seen the producer
+// go down and is slow while a burst of event-recovery completions (more than the buffer
+// holds) arrives after the producer came back up. The up must still be there: the last
+// status the consumer reads is the producer's current one.
+func TestRecoveryOrder_ProducerUpSurvivesABurstOfCompletions(t *testing.T) {
 	_, _, c, _ := orderHarness(t, 1)
 	send := func(m types.RecoveryMessage) {
 		c.pushRecovery(RecoveryEvent{Kind: kindOf(m), ProducerStatus: m.ProducerStatus, EventRecovery: m.EventRecoveryMessage, At: time.Now()})
@@ -177,17 +190,25 @@ func TestRecoveryOrder_ProducerUpLostUnderDropOldest(t *testing.T) {
 		t.Fatalf("setup: first event = %+v, want producer down", ev)
 	}
 	send(types.RecoveryMessage{ProducerStatus: fakeStatus{down: false}}) // up
-	for i := range recoveryEventBuffer {
+	burst := recoveryEventBuffer + 100
+	for i := range burst {
 		send(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: i + 1}})
 	}
 	var last types.ProducerStatus
-	for n := len(c.RecoveryEvents()); n > 0; n-- {
-		if ev := <-c.RecoveryEvents(); ev.Kind == RecoveryEventKindProducerStatus {
+	completions := 0
+	for completions < burst {
+		ev := waitEvent(t, c)
+		switch ev.Kind {
+		case RecoveryEventKindProducerStatus:
 			last = ev.ProducerStatus
+		case RecoveryEventKindEventRecovery:
+			completions++
+		case RecoveryEventKindUnknown:
+			t.Fatalf("unknown kind: %+v", ev)
 		}
 	}
 	if last == nil {
-		t.Fatal("the producer-up event was dropped from RecoveryEvents(): the consumer never sees the producer come back")
+		t.Fatal("the producer-up event was lost: the consumer never sees the producer come back")
 	}
 	if last.IsDown() {
 		t.Fatal("last status seen is down")

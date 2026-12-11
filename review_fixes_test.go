@@ -719,6 +719,7 @@ func TestClient_PushBeforeClose_RaceFree(t *testing.T) {
 	// Closer.
 	wg.Go(func() {
 		time.Sleep(time.Millisecond)
+		c.recvQueue.close() // as runShutdown: the queue stops before the channel closes
 		c.eventsMu.Lock()
 		c.eventsClosed = true
 		close(c.connEvents)

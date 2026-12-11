@@ -115,10 +115,12 @@ type connectResult struct {
 // NEXT.md §0.3 / §9.3 — RecoveryEvents largest because completion
 // notifications matter most; APIEvents at the documented 256;
 // ConnectionEvents tiny because transitions are rare.
-// Each channel uses drop-oldest semantics on overflow.
+// The connection and API channels use drop-oldest semantics on overflow; the recovery
+// channel is fed by a queue that coalesces producer statuses and keeps every completion
+// (recovery_queue.go).
 const (
 	connEventBuffer     = 32   // NEXT.md §0.3 — transitions are rare
-	recoveryEventBuffer = 1024 // NEXT.md §0.3 — largest; recovery completes matter most
+	recoveryEventBuffer = 1024 // NEXT.md §0.3 — largest; recovery completes matter most; a full channel backs up into the queue
 	apiEventBuffer      = 256  // NEXT.md §9.3 — default 256
 
 	// maxSubscriptionBuffer caps WithSubscriptionBuffer — see
@@ -263,7 +265,9 @@ type Client struct {
 	// Lossy event channels (NEXT.md §19.3).
 	connEvents chan ConnectionEvent
 	recvEvents chan RecoveryEvent
-	apiEvents  chan APIEvent
+	// recvQueue feeds recvEvents without dropping a completion or the latest status.
+	recvQueue recoveryQueue
+	apiEvents chan APIEvent
 
 	// eventsMu + eventsClosed gate ALL sends on the three event
 	// channels. Senders take RLock + check the flag; runShutdown
@@ -294,7 +298,6 @@ type Client struct {
 	// Per-channel last-warning timestamp for rate-limiting drop slog.Warn.
 	// Stored as UnixNano to allow lock-free CompareAndSwap-based gating.
 	lastDropWarnConn atomic.Int64
-	lastDropWarnRecv atomic.Int64
 	lastDropWarnAPI  atomic.Int64
 }
 
@@ -339,6 +342,11 @@ type RecoveryEvent struct {
 	ProducerStatus types.ProducerStatus
 	EventRecovery  types.EventRecoveryMessage
 	At             time.Time
+	// Seq numbers the events of the client in the order they are delivered:
+	// the first is 1, and each next one is one more. The channel is not lossy for
+	// what matters (see RecoveryEvents), so a gap in Seq is never expected; a
+	// consumer that sees one knows an event did not reach it.
+	Seq uint64
 }
 
 // New constructs a Client. It does NOT open AMQP — call Connect or
@@ -1677,6 +1685,8 @@ func (c *Client) runShutdown() {
 	// Setting eventsClosed under the write lock blocks every emitter
 	// first; Closed is then enqueued directly (drop-oldest) and the
 	// channels close atomically with it.
+	// the recovery queue stops first: nothing is sent to recvEvents after this
+	c.recvQueue.close()
 	c.eventsMu.Lock()
 	c.eventsClosed = true
 	closedEv := ConnectionEvent{Kind: ConnectionClosed, At: time.Now()}
@@ -2092,9 +2102,7 @@ func (c *Client) pushRecovery(ev RecoveryEvent) {
 	if c.eventsClosed {
 		return
 	}
-	if pushDropOldest(c.recvEvents, ev) {
-		c.warnDrop(&c.lastDropWarnRecv, "recovery", cap(c.recvEvents))
-	}
+	c.recvQueue.push(ev, c.recvEvents)
 }
 
 func (c *Client) emitConn(kind ConnectionEventKind, err error) {

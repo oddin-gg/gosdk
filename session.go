@@ -245,6 +245,10 @@ type oddsFeedSessionImpl struct {
 	// stays counted: its delivery is not acked, so no checkpoint passes it.
 	unsettled atomic.Int64
 
+	// gate holds the snapshot_complete facts that wait for the messages handed to the
+	// pump before them to settle (see afterSettled).
+	gate completionGate
+
 	errMu sync.RWMutex
 	err   error
 }
@@ -685,17 +689,28 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 		// (default 6h), so if admission fails (ctx cancelled / recovery
 		// manager shutting down) we leave the delivery unacked and let
 		// the broker redeliver.
-		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID, taken); err != nil {
-			o.logger.WithError(err).
-				WithField("producer_id", producerID).
-				WithField("request_id", msg.RequestID).
-				Warn("session: snapshot_complete not admitted to recovery; leaving delivery unacked for redelivery")
+		// The completion is the fact that ends the replay for this session, and the
+		// recovery may complete on it: so it is posted only after every message the
+		// session handed to the pump before it has been admitted to the public buffer
+		// (and acked), never ahead of a replay message the consumer has not been handed.
+		// The raw side-channel of the delivery, if any, goes first and without the ack:
+		// the ack follows the fact.
+		if emitRaw && !o.sendRawSideChannel(ctx, rawMsg) {
 			endProcessing(time.Time{})
-			return
+			return // delivery stays unacked
 		}
+		requestID := msg.RequestID
 		endProcessing(time.Time{})
-		// Reads of feedMessage are done; raw side-channel may carry the ack.
-		o.dropDelivery(ctx, emitRaw, rawMsg, ack)
+		o.afterSettled(func() {
+			if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, requestID, taken); err != nil {
+				o.logger.WithError(err).
+					WithField("producer_id", producerID).
+					WithField("request_id", requestID).
+					Warn("session: snapshot_complete not admitted to recovery; leaving delivery unacked for redelivery")
+				return
+			}
+			runAck(ack)
+		})
 		return
 	}
 
@@ -840,16 +855,86 @@ func (o *oddsFeedSessionImpl) sendFinal(ctx context.Context, env sessionEnvelope
 		return o.send(ctx, env)
 	}
 	o.unsettled.Add(1)
+	o.gate.handOver()
 	settled := env.settled
 	env.settled = func() {
 		defer o.unsettled.Add(-1)
 		settled()
+		// after the fact of the message: a completion that waited for it goes after it
+		o.gate.settle()
 	}
 	if o.send(ctx, env) {
 		return true
 	}
 	o.unsettled.Add(-1)
+	o.gate.handBack()
 	return false
+}
+
+// afterSettled runs fn once every message handed to the pump before this call has
+// settled: it is admitted to the public buffer, acked, and its fact posted. At once
+// when nothing is waiting; otherwise on the pump's goroutine after the last of them.
+// Messages handed later do not hold it, so a stream of live messages cannot starve it.
+// The wait counts as unsettled for the alives the session reports: the delivery it
+// stands for is not acked yet.
+func (o *oddsFeedSessionImpl) afterSettled(fn func()) {
+	o.gate.after(fn, func() { o.unsettled.Add(1) }, func() { o.unsettled.Add(-1) })
+}
+
+// completionGate counts the messages a session hands to the pump and the ones that
+// settled. The pump settles them in the order they were handed, so "the first n have
+// settled" is a count.
+type completionGate struct {
+	mu      sync.Mutex
+	handed  uint64
+	settled uint64
+	waiting []gateWaiter
+}
+
+type gateWaiter struct {
+	until uint64
+	fn    func()
+	done  func()
+}
+
+func (g *completionGate) handOver() {
+	g.mu.Lock()
+	g.handed++
+	g.mu.Unlock()
+}
+
+// handBack takes back a message that was not handed over after all (a cancelled send).
+func (g *completionGate) handBack() {
+	g.mu.Lock()
+	g.handed--
+	g.mu.Unlock()
+}
+
+func (g *completionGate) settle() {
+	g.mu.Lock()
+	g.settled++
+	var ready []gateWaiter
+	for len(g.waiting) > 0 && g.waiting[0].until <= g.settled {
+		ready = append(ready, g.waiting[0])
+		g.waiting = g.waiting[1:]
+	}
+	g.mu.Unlock()
+	for _, w := range ready {
+		w.fn()
+		w.done()
+	}
+}
+
+func (g *completionGate) after(fn func(), hold, release func()) {
+	g.mu.Lock()
+	if g.settled >= g.handed {
+		g.mu.Unlock()
+		fn()
+		return
+	}
+	hold()
+	g.waiting = append(g.waiting, gateWaiter{until: g.handed, fn: fn, done: release})
+	g.mu.Unlock()
 }
 
 // sendRawSideChannel publishes the extended-data raw envelope with a nil
