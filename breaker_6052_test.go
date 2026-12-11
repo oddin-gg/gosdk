@@ -8,13 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/oddin-gg/gosdk/types"
 )
 
 // Breaker cases for the recovery ordering: the gate, the markers, the recovery queue.
 
 // failingBuilder cannot build a message: the session emits an unparsable one.
-type failingBuilder struct{ fakeMessageBuilder }
+type failingBuilder struct{ fakeMessageBuilder } //nolint:unused // embedded for the rest of the builder interface
 
 func (failingBuilder) BuildMessage(context.Context, *types.FeedMessage) (any, error) {
 	return nil, errors.New("bad body")
@@ -293,5 +295,36 @@ func TestBreaker_QueueCloseRacesPushesAndReader(t *testing.T) {
 		close(out)
 		close(stopRead)
 		<-readDone
+	}
+}
+
+// A recovery that ends while Subscribe has not admitted the subscription yet (the session is
+// open, its subscription is among the opening ones) still gives its session the marker, after
+// the replay message the session had handed over.
+func TestBreaker_MarkerForASessionWhoseSubscriptionIsNotAdmittedYet(t *testing.T) {
+	o, _, c, sub := orderHarness(t, 4)
+	c.subsMu.Lock()
+	delete(c.subs, sub.id)
+	c.opening = map[uuid.UUID]*Subscription{harnessSession: sub}
+	c.subsMu.Unlock()
+	req := 11
+	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
+	c.onRequestEnd(endOf(req, false, true, harnessSession))
+	if m := readMessage(t, sub); !replayOf(m) {
+		t.Fatalf("first message = %+v, want the replay message", m)
+	}
+	if m := readMessage(t, sub); m.RecoveryMarker == nil || m.RecoveryMarker.Outcome != types.RecoveryMarkerCompleted {
+		t.Fatalf("second message = %+v, want the completed marker", m)
+	}
+}
+
+// A session taken out of the recovery is told failed even when the recovery completed for the others.
+func TestBreaker_DroppedSessionGetsAFailedMarkerOfACompletedRecovery(t *testing.T) {
+	_, _, c, sub := orderHarness(t, 4)
+	end := endOf(5, false, true, harnessSession)
+	end.Dropped = []uuid.UUID{harnessSession}
+	c.onRequestEnd(end)
+	if m := readMessage(t, sub); m.RecoveryMarker == nil || m.RecoveryMarker.Outcome != types.RecoveryMarkerFailed {
+		t.Fatalf("message = %+v, want the failed marker", m)
 	}
 }

@@ -18,9 +18,13 @@ func finishesOf(f *feed, req int) []RequestEnd {
 }
 
 // The only session closes after the API accepted the snapshot recovery but before it took the
-// snapshot_complete: it took nothing of the replay, so nothing may report the recovery as
-// completed or bring the producer up on it.
-func TestBreaker_LastSessionClosingBeforeItsSnapshotCompleteDoesNotCompleteTheRecovery(t *testing.T) {
+// snapshot_complete. The rule is old and stays (see sessionClosed, and
+// TestMachineHold_SessionThatClosesIsNotKeptInTheHold): with no session left to wait for, nothing
+// would ever complete it, so it completes and the producer is up. Nothing is lost by it: no
+// session is left to be told (no marker is owed, Sessions is empty), the recovery witnessed by
+// none leaves the producer as never recovered, and a session opened afterwards is seeded like
+// the first one and asks for its own recovery.
+func TestBreaker_LastSessionClosingAfterTheApiAcceptedCompletesWithNobodyToTell(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
@@ -28,13 +32,23 @@ func TestBreaker_LastSessionClosingBeforeItsSnapshotCompleteDoesNotCompleteTheRe
 	r := f.lastSnapshot(pre)
 	f.accept(r)
 	f.close(1)
-	for _, e := range finishesOf(f, r.requestID) {
-		if e.Completed {
-			t.Errorf("recovery %d reported completed after its only session closed unserved: %+v", r.requestID, e)
+	es := finishesOf(f, r.requestID)
+	if len(es) > 1 {
+		t.Fatalf("the recovery ended %d times: %+v", len(es), es)
+	}
+	for _, e := range es {
+		if len(e.Sessions) != 0 {
+			t.Errorf("an end told to sessions although none was left: %+v", e)
 		}
 	}
-	if !f.isDown(pre) {
-		t.Fatal("the producer came up on a recovery no session took")
+	if f.isDown(pre) {
+		t.Fatal("the documented rule: nothing is awaited, the producer is up")
+	}
+	asked := len(f.snapshots(pre))
+	f.open(2, all)
+	f.alive(pre)
+	if got := len(f.snapshots(pre)); got <= asked || !f.isDown(pre) {
+		t.Fatalf("a session opened after it must ask for its own recovery (snapshots %d -> %d, down=%v)", asked, got, f.isDown(pre))
 	}
 }
 
@@ -164,5 +178,23 @@ func TestBreaker_RefusedThenRetriedEndsOncePerRequest(t *testing.T) {
 	}
 	if es := finishesOf(f, r2.requestID); len(es) != 1 || !es[0].Completed {
 		t.Fatalf("second request ends = %+v", es)
+	}
+}
+
+// A session taken out of an event recovery that completes for the other is told the end as dropped.
+func TestBreaker_SessionTakenOutOfAnEventRecoveryIsToldItInDropped(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	id := f.recoverEvent(live)
+	f.acceptEvent(id)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(2), live, id)
+	delete(f.cat.disabled, live)
+	f.snapshotComplete(1, live, id)
+	es := finishesOf(f, id)
+	if len(es) != 1 || !es[0].Event || len(es[0].Dropped) != 1 || es[0].Dropped[0] != sid(2) || len(es[0].Sessions) != 2 {
+		t.Fatalf("ends = %+v, want one event end with session 2 dropped and both told", es)
 	}
 }
