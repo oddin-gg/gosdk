@@ -1,6 +1,8 @@
 package gosdk
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -158,15 +160,16 @@ func TestRecoveryQueue_CloseJoinsTheGoroutineBeforeTheChannelIsClosed(t *testing
 	}
 }
 
-// handedOne reports whether the goroutine has taken its first event.
+// handedOne reports whether the goroutine has taken its first head in hand.
 func (q *recoveryQueue) handedOne() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.seq >= 1
+	return q.picks >= 1
 }
 
 // With nobody reading, completions past the cap drop the OLDEST one, never silently: Seq
-// skips its number, and onDrop is told. Statuses are never dropped.
+// skips its number, and onDrop is told. Statuses are never dropped. The completion the
+// goroutine holds blocked on the channel is waiting too: it counts, and it is the oldest.
 func TestRecoveryQueue_CompletionCapDropsTheOldestAndSeqShowsTheGap(t *testing.T) {
 	var q recoveryQueue
 	q.maxCompletions = 3
@@ -175,31 +178,96 @@ func TestRecoveryQueue_CompletionCapDropsTheOldestAndSeqShowsTheGap(t *testing.T
 	out := make(chan RecoveryEvent) // nobody reads: everything waits
 	t.Cleanup(q.close)
 
-	q.push(completionEvent(1), out) // in the goroutine's hand: no longer waiting
+	q.push(completionEvent(1), out) // the goroutine's head, blocked on the send
 	waitFor(t, q.handedOne, "the goroutine to take the first completion")
-	for i := 2; i <= 6; i++ { // 5 waiting completions against a cap of 3: 2 and 3 go
+	for i := 2; i <= 6; i++ { // 6 completions against a cap of 3: 1, 2 and 3 go
 		q.push(completionEvent(i), out)
 	}
 	q.push(statusEvent(1, false), out)
-	if drops != 2 {
-		t.Fatalf("onDrop told of %d drops, want 2", drops)
+	if drops != 3 {
+		t.Fatalf("onDrop told of %d drops, want 3", drops)
 	}
-	wantReq := []int{1, 4, 5, 6}
-	seqs := make([]uint64, 0, len(wantReq))
-	for _, w := range wantReq {
+	wantReq := []int{4, 5, 6}
+	for i, w := range wantReq {
 		ev := recv(t, out)
 		if ev.EventRecovery.RequestID() != w {
 			t.Fatalf("completion %d, want %d", ev.EventRecovery.RequestID(), w)
 		}
-		seqs = append(seqs, ev.Seq)
-	}
-	// the drops bump the counter when they happen, so the first delivered after them
-	// jumps over two numbers
-	if seqs[0] != 1 || seqs[1] != 4 || seqs[2] != 5 || seqs[3] != 6 {
-		t.Fatalf("Seq = %v, want a gap of 2 after the first", seqs)
+		// the three dropped numbers are skipped before the first delivered one
+		if want := uint64(4 + i); ev.Seq != want {
+			t.Fatalf("completion %d has Seq %d, want %d", w, ev.Seq, want)
+		}
 	}
 	if ev := recv(t, out); ev.Kind != RecoveryEventKindProducerStatus || ev.Seq != 7 {
 		t.Fatalf("status %+v, want the status kept, Seq 7", ev)
+	}
+}
+
+// A status the goroutine already holds, blocked on a full channel, is replaced by a newer
+// status of the same producer: after the consumer resumes it reads only the newer one.
+func TestRecoveryQueue_BlockedStatusIsReplacedByANewerOne(t *testing.T) {
+	var q recoveryQueue
+	out := make(chan RecoveryEvent)
+	t.Cleanup(q.close)
+	q.push(statusEvent(1, true), out) // the head: down, blocked on the send
+	waitFor(t, q.handedOne, "the goroutine to take the first status")
+	q.push(statusEvent(1, false), out) // up replaces it, also while it is the head
+	ev := recv(t, out)
+	if ev.ProducerStatus.IsDown() || ev.Seq != 1 {
+		t.Fatalf("got down=%v Seq %d, want the newer status (up) with Seq 1", ev.ProducerStatus.IsDown(), ev.Seq)
+	}
+	select {
+	case ev := <-out:
+		t.Fatalf("the replaced status was delivered too: %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// The blocked head is replaced even when the goroutine has sat on it for a while and other
+// events queue behind: the order of the others is kept.
+func TestRecoveryQueue_ReplacedHeadKeepsTheOrderBehindIt(t *testing.T) {
+	var q recoveryQueue
+	out := make(chan RecoveryEvent)
+	t.Cleanup(q.close)
+	q.push(statusEvent(1, true), out)
+	waitFor(t, q.handedOne, "the goroutine to take the first status")
+	q.push(completionEvent(7), out)
+	q.push(statusEvent(2, true), out)
+	q.push(statusEvent(1, false), out)
+	var got []string
+	for range 3 {
+		ev := recv(t, out)
+		if ev.Kind == RecoveryEventKindEventRecovery {
+			got = append(got, "c7")
+		} else {
+			got = append(got, fmt.Sprintf("s%d/%v", ev.ProducerStatus.Producer().ID(), ev.ProducerStatus.IsDown()))
+		}
+		if ev.Seq != uint64(len(got)) {
+			t.Fatalf("Seq %d for event %d", ev.Seq, len(got))
+		}
+	}
+	if want := []string{"c7", "s2/true", "s1/false"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// With the head blocked, the waiting completions (the head included) never exceed the cap.
+func TestRecoveryQueue_BlockedHeadCountsTowardTheCompletionCap(t *testing.T) {
+	var q recoveryQueue
+	q.maxCompletions = 4
+	out := make(chan RecoveryEvent)
+	t.Cleanup(q.close)
+	q.push(completionEvent(0), out)
+	waitFor(t, q.handedOne, "the goroutine to take the first completion")
+	for i := 1; i <= 20; i++ {
+		q.push(completionEvent(i), out)
+		q.mu.Lock()
+		n := q.completions
+		items := len(q.items)
+		q.mu.Unlock()
+		if n > 4 || items > 4 {
+			t.Fatalf("after push %d: %d completions waiting, %d items, cap 4", i, n, items)
+		}
 	}
 }
 
@@ -223,6 +291,11 @@ func TestRecoveryQueue_CompletionCapCountsOnlyWaitingCompletions(t *testing.T) {
 	for range 52 { // 50 statuses + 2 completions
 		recv(t, out)
 	}
+	waitFor(t, func() bool { // the last one read leaves the queue a moment after the channel took it
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return len(q.items) == 0
+	}, "the queue to be empty")
 	q.push(completionEvent(3), out)
 	q.push(completionEvent(4), out)
 	if drops != 0 {

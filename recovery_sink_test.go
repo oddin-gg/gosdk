@@ -62,21 +62,21 @@ func TestRecoverySink_BurstBeyondTheOldChannelKeepsEveryCompletionAndTheLastStat
 // skips the dropped numbers.
 func TestRecoverySink_UnreadCompletionsAreBoundedAndTheDropShowsInSeqAndTheLog(t *testing.T) {
 	c, _, rec := newFixtureCountingCatalogClient(t)
-	// the public buffer fills first, one more is in the queue goroutine's hand, then the
-	// queue holds up to the cap; 50 more drop the 50 oldest of those
+	// the public buffer fills first, then the queue holds up to the cap (the event the
+	// goroutine holds blocked on the send included); 50 more drop the 50 oldest of those
 	const drops = 50
-	total := recoveryEventBuffer + 1 + maxPendingCompletions + drops
-	// first the buffer and the goroutine's hand are full: the queue goroutine moves events
-	// concurrently, so the rest is pushed only once it is blocked on the send
-	for i := 1; i <= recoveryEventBuffer+1; i++ {
+	total := recoveryEventBuffer + maxPendingCompletions + drops
+	// first the buffer is full: the queue goroutine moves events concurrently, so the rest
+	// is pushed only once it has handed all of them over
+	for i := 1; i <= recoveryEventBuffer; i++ {
 		c.onRecoveryMessage(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: i}})
 	}
 	waitFor(t, func() bool {
 		c.recvQueue.mu.Lock()
 		defer c.recvQueue.mu.Unlock()
-		return c.recvQueue.seq == uint64(recoveryEventBuffer+1) && len(c.recvQueue.items) == 0
-	}, "the queue goroutine to be blocked on a full buffer with the next event in hand")
-	for i := recoveryEventBuffer + 2; i <= total; i++ {
+		return c.recvQueue.seq == uint64(recoveryEventBuffer) && len(c.recvQueue.items) == 0
+	}, "the queue goroutine to have filled the buffer")
+	for i := recoveryEventBuffer + 1; i <= total; i++ {
 		c.onRecoveryMessage(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: i}})
 	}
 	c.recvQueue.mu.Lock()
@@ -107,7 +107,7 @@ func TestRecoverySink_UnreadCompletionsAreBoundedAndTheDropShowsInSeqAndTheLog(t
 		lastSeq = ev.Seq
 		delivered++
 	}
-	if want := recoveryEventBuffer + 1 + drops + 1; firstGapAfter != want {
+	if want := recoveryEventBuffer + drops + 1; firstGapAfter != want {
 		t.Fatalf("the gap is before request %d, want the oldest waiting ones dropped: before %d", firstGapAfter, want)
 	}
 	if lastSeq != uint64(total) {
