@@ -172,13 +172,13 @@ func TestRecoveryMarker_LateReplayOfAFailedRecoveryArrivesAfterItsMarkerAndIsNot
 	failed, followUp := 7, 8
 	o.processFeedMessage(t.Context(), oddsChangeFM(t0, &failed), types.AllMessageInterest, nil, false, nil, 0, 1)
 	c.onRequestEnd(endOf(failed, false, false, harnessSession))
-	// the broker still delivers replay of the failed request
+	got := make([]types.SessionMessage, 0, 5)
+	got = append(got, readMessage(t, sub), readMessage(t, sub)) // the replay, the failed marker
+	// the broker still delivers replay of the failed request: it arrives after the marker
 	o.processFeedMessage(t.Context(), oddsChangeFM(t0.Add(time.Second), &failed), types.AllMessageInterest, nil, false, nil, 0, 1)
 	// then the follow-up recovery: its replay, then its marker
 	o.processFeedMessage(t.Context(), oddsChangeFM(t0.Add(2*time.Second), &followUp), types.AllMessageInterest, nil, false, nil, 0, 1)
 	c.onRequestEnd(endOf(followUp, false, true, harnessSession))
-
-	got := make([]types.SessionMessage, 0, 5)
 	for len(got) < 5 {
 		got = append(got, readMessage(t, sub))
 	}
