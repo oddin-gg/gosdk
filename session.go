@@ -276,9 +276,13 @@ func (o *oddsFeedSessionImpl) stamp() recovery.Stamp {
 }
 
 func (o *oddsFeedSessionImpl) RespCh() <-chan sessionEnvelope {
-	o.gone.pumpAttach()
 	return o.msgCh
 }
+
+// pumpAttach says the subscription pump is about to read RespCh: the session's end waits for
+// pumpFinished. Only the pump says it; the SDK's own alive session, whose stream the client
+// drains, has no pump to wait for.
+func (o *oddsFeedSessionImpl) pumpAttach() { o.gone.pumpAttach() }
 
 // pumpFinished says the pump that reads RespCh has returned: nothing handed to it will be
 // settled any more, so the session's end may be told (see sessionGone).

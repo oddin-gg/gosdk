@@ -1945,6 +1945,10 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 		close(sub.pumpDone)
 	}()
 
+	// the session's end waits for this pump (pumpFinished above) from here on
+	if p, ok := sub.underlying.(interface{ pumpAttach() }); ok {
+		p.pumpAttach()
+	}
 	respCh := sub.underlying.RespCh()
 	for {
 		select {

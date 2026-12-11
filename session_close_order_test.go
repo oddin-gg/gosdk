@@ -100,6 +100,7 @@ func TestSession_GracefulCloseTellsTheEndAfterTheSnapshotCompleteItDrainsAndBefo
 	}
 	pumpReturned := make(chan struct{})
 	go func() {
+		impl.pumpAttach() // as the subscription pump does
 		for range impl.RespCh() {
 		}
 		impl.pumpFinished()

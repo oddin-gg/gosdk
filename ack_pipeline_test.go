@@ -31,6 +31,12 @@ func (f *pumpFakeSession) afterHandedSettled(fn func()) {
 	fn()
 }
 
+func (f *pumpFakeSession) pumpAttach() {
+	if f.of != nil {
+		f.of.pumpAttach()
+	}
+}
+
 func (f *pumpFakeSession) pumpFinished() {
 	if f.of != nil {
 		f.of.pumpFinished()
