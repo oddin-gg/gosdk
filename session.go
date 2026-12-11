@@ -881,6 +881,15 @@ func (o *oddsFeedSessionImpl) afterSettled(fn func()) {
 	o.gate.after(fn, func() { o.unsettled.Add(1) }, func() { o.unsettled.Add(-1) })
 }
 
+// afterHandedSettled runs fn once every message the session handed to the pump up to now has
+// been admitted to the public buffer and acked: the recovery markers are queued by it, so a
+// marker never overtakes a message of the stream that was handed over before the recovery's end
+// was known. Unlike afterSettled it holds no delivery (nothing is acked later because of it).
+// fn runs at once when nothing is waiting, else on the pump's goroutine; it must not block.
+func (o *oddsFeedSessionImpl) afterHandedSettled(fn func()) {
+	o.gate.after(fn, func() {}, func() {})
+}
+
 // completionGate counts the messages a session hands to the pump and the ones that
 // settled. The pump settles them in the order they were handed, so "the first n have
 // settled" is a count.
@@ -1010,7 +1019,9 @@ func (o *oddsFeedSessionImpl) emitUnparsable(ctx context.Context, unparsable typ
 			return
 		}
 	}
-	o.send(ctx, sessionEnvelope{msg: types.SessionMessage{UnparsableMessage: unparsable}, ack: ack})
+	// counted like any message the client is handed: a snapshot_complete taken after it
+	// waits for it, as it does for a replay message that could be parsed
+	o.sendFinal(ctx, sessionEnvelope{msg: types.SessionMessage{UnparsableMessage: unparsable}, ack: ack, settled: func() {}})
 }
 
 func newSession(
