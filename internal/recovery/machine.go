@@ -1555,14 +1555,14 @@ func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 
 // eventNoneAwaited ends an accepted event recovery that no session is awaited for: as
 // failed for the drop when sessions took it out of it and none that had it closed; as
-// failed, not completed, when no session saw its snapshot_complete (eventNotAwaited); else
-// as completed.
+// failed, not completed, when no session that closed had an accepted receipt and settled
+// through it (delivered; eventNotAwaited); else as completed.
 func (m *machine) eventNoneAwaited(e *eventActive) {
 	switch {
 	case len(e.discarded) > 0 && !e.delivered:
 		m.counters.eventAbandoned++
 		m.failEvent(e, types.RecoveryStatusFailed, errDiscarded)
-	case !e.seenAny:
+	case !e.delivered:
 		m.eventNotAwaited(e)
 	default:
 		m.eventCompleted(e)
@@ -1733,12 +1733,14 @@ func (m *machine) markerSettled(id uuid.UUID, producerID, requestID int) {
 		}
 		return
 	}
-	if e := m.eventRecoveries[requestID]; e != nil && e.producerID == producerID && e.awaited[id] {
+	// a settlement counts only for a receipt the machine accepted from the same session: the
+	// receipt of one whose queue a reset replaces was ignored, and its settlement is no
+	// delivery witness
+	if e := m.eventRecoveries[requestID]; e != nil && e.producerID == producerID && e.awaited[id] && e.seen[id] {
 		if e.settled == nil {
 			e.settled = make(map[uuid.UUID]bool)
 		}
 		e.settled[id] = true
-		e.seenAny = true
 		if e.ready() {
 			m.eventCompleted(e)
 		}
@@ -2853,7 +2855,7 @@ func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool)
 		// gone before a session opened since was bound, and it ends failed (eventNotAwaited);
 		// the ask is a new request, which the sessions that receive the producer now await
 		if e.producerID == producerID && e.eventID == eventID && e.stateful == stateful &&
-			(len(e.awaited) > 0 || e.seenAny) {
+			len(e.awaited) > 0 {
 			return e.requestID, nil
 		}
 	}
@@ -5022,13 +5024,10 @@ type eventActive struct {
 	settled map[uuid.UUID]bool
 	// discarded are the sessions taken out of it because they dropped its messages, kept
 	// after they left awaited: that nobody received it is told the same whichever of a
-	// drop and a close comes first. delivered says a session that saw its snapshot_complete
-	// has closed since.
+	// drop and a close comes first. delivered says a session that had an accepted receipt of its
+	// snapshot_complete and settled through it has closed since: the only witness of delivery.
 	discarded map[uuid.UUID]bool
 	delivered bool
-	// seenAny says a session it awaited saw its snapshot_complete and settled through it,
-	// one that closed since included: only then did its snapshot reach the client.
-	seenAny bool
 	// accepted says the API took it, or a snapshot_complete said so.
 	accepted bool
 	// heardAt is when the API accepted it, or a session that awaits it last took

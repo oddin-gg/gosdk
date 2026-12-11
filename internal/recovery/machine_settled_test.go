@@ -345,3 +345,71 @@ func TestSettled_ClosedUnsettledSessionDoesNotCountAsDeliveredAfterADrop(t *test
 		t.Fatalf("failed for %v, want %v", end.err, errDiscarded)
 	}
 }
+
+// A settlement whose receipt was ignored (the session's queue reset is under way) is no
+// delivery witness: the sole awaited session closing afterwards leaves the event recovery
+// failed, not completed.
+func TestSettled_ASettlementOfAnIgnoredReceiptIsNoWitness(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	f.m.session(sid(1)).underway = 1
+	f.snapshotCompleteReceived(1, pre, id) // ignored: the queue it came from is replaced
+	f.markerSettled(1, pre, id)
+	f.close(1)
+	es := finishesOf(f, id)
+	if len(es) != 1 || es[0].Completed {
+		t.Fatalf("ends = %+v, want one failed: no accepted receipt of the session", es)
+	}
+}
+
+// A late settlement after the reset (receipt ignored while it was under way) does not
+// stand in for the receipt either.
+func TestSettled_ASettlementWithoutAnAcceptedReceiptRecordsNothing(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	f.markerSettled(1, pre, id) // no receipt at all
+	if es := finishesOf(f, id); len(es) != 0 {
+		t.Fatalf("a settlement alone ended the recovery: %+v", es)
+	}
+	f.close(1)
+	if es := finishesOf(f, id); len(es) != 1 || es[0].Completed {
+		t.Fatalf("ends = %+v, want one failed", es)
+	}
+}
+
+// A settlement that came before any accepted receipt is not kept: the receipt arriving
+// later does not complete the recovery without a settlement of its own.
+func TestSettled_ASettlementBeforeTheReceiptIsNotKept(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	f.markerSettled(1, pre, id) // its receipt was ignored
+	f.snapshotCompleteReceived(1, pre, id)
+	if es := finishesOf(f, id); len(es) != 0 {
+		t.Fatalf("the receipt completed the recovery on a stale settlement: %+v", es)
+	}
+	f.markerSettled(1, pre, id)
+	if es := finishesOf(f, id); len(es) != 1 || !es[0].Completed {
+		t.Fatalf("ends = %+v, want one completed", es)
+	}
+}
