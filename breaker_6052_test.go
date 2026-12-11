@@ -67,8 +67,10 @@ func TestBreaker_FailedMarkerDoesNotOvertakeAReplayMessageWaitingForThePump(t *t
 			close(sent)
 		}()
 		// the third message is registered with the gate (under its mutex) before the end is told
-		for !o.gate.handedAtLeast(3) {
-			goruntime.Gosched()
+		for deadline := time.Now().Add(5 * time.Second); !o.gate.handedAtLeast(3); goruntime.Gosched() {
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: the third message was never handed over", i)
+			}
 		}
 		c.onRequestEnd(endOf(req, false, false, harnessSession))
 		var got []types.SessionMessage
@@ -255,19 +257,31 @@ func TestBreaker_QueueBurstKeepsEveryCompletionAndTheLastStatusPerProducer(t *te
 // close with a blocked drain and a pending queue: the goroutine is gone when close returns,
 // a later push is ignored, and the caller can close the channel without a panic.
 func TestBreaker_QueueCloseWithBlockedConsumerLeavesNoGoroutineAndNoSend(t *testing.T) {
-	before := goruntime.NumGoroutine()
 	var q recoveryQueue
 	out := make(chan RecoveryEvent) // nobody reads
 	for i := range 50 {
 		q.push(completionEv(i), out)
 	}
-	q.close()
-	q.push(completionEv(99), out)
-	close(out)
-	time.Sleep(20 * time.Millisecond)
-	if after := goruntime.NumGoroutine(); after > before {
-		t.Fatalf("goroutines %d -> %d after close", before, after)
+	q.close() // returns only when the queue's own goroutine has exited (wg.Wait)
+	q.mu.Lock()
+	running := q.running
+	q.mu.Unlock()
+	if running {
+		t.Fatal("the queue's goroutine still runs after close")
 	}
+	q.push(completionEv(99), out)
+	q.mu.Lock()
+	running, pending := q.running, len(q.items)
+	q.mu.Unlock()
+	if running || pending != 0 {
+		t.Fatalf("a push after close started the goroutine (%v) or kept %d items", running, pending)
+	}
+	select {
+	case ev := <-out:
+		t.Fatalf("an event was sent after close: %+v", ev)
+	default:
+	}
+	close(out)
 }
 
 // Close races with pushes from other goroutines and a reader: no panic, no deadlock, no

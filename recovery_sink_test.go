@@ -122,26 +122,45 @@ func TestRecoverySink_UnreadCompletionsAreBoundedAndTheDropShowsInSeqAndTheLog(t
 func TestRecoveryWiring_ManagerOfTheClientHasTheSinkAndTheEndHandlerAcrossAReset(t *testing.T) {
 	c, _, _ := newFixtureCountingCatalogClient(t, WithRecoveryMarkers(true))
 	_, _, _, sub := wiringSubscription(t, c)
-	check := func(stage string) {
-		t.Helper()
-		m := c.recoveryManager.Load()
-		sink, end := m.RecoverySink(), m.RequestEndHandler()
-		if sink == nil || end == nil {
-			t.Fatalf("%s: sink set = %v, end handler set = %v", stage, sink != nil, end != nil)
-		}
-		sink(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: 41}})
-		if ev := waitEvent(t, c); ev.EventRecovery == nil || ev.EventRecovery.RequestID() != 41 {
-			t.Fatalf("%s: event %+v, want the completion the sink was given", stage, ev)
-		}
-		end(recovery.RequestEnd{ProducerID: 3, RequestID: 41, Event: true, Completed: true, Sessions: []uuid.UUID{sub.underlying.ID()}})
-		mk := sub.takeMarkers()
-		if len(mk) != 1 || mk[0].RecoveryMarker == nil || mk[0].RecoveryMarker.RequestID != 41 {
-			t.Fatalf("%s: markers %+v, want the one of request 41", stage, mk)
-		}
-	}
+	check := func(stage string) { checkRecoveryWiring(t, c, sub, stage) }
 	check("at construction")
 	c.resetConnectionLayer()
 	check("after resetConnectionLayer")
+}
+
+// checkRecoveryWiring exercises both callbacks of the client's current recovery manager: what
+// the sink is given reaches RecoveryEvents(), and the end of a recovery the subscription's
+// session awaited reaches the subscription as a marker.
+func checkRecoveryWiring(t *testing.T, c *Client, sub *Subscription, stage string) {
+	t.Helper()
+	m := c.recoveryManager.Load()
+	sink, end := m.RecoverySink(), m.RequestEndHandler()
+	if sink == nil || end == nil {
+		t.Fatalf("%s: sink set = %v, end handler set = %v", stage, sink != nil, end != nil)
+	}
+	sink(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: 41}})
+	if ev := waitEvent(t, c); ev.EventRecovery == nil || ev.EventRecovery.RequestID() != 41 {
+		t.Fatalf("%s: event %+v, want the completion the sink was given", stage, ev)
+	}
+	end(recovery.RequestEnd{ProducerID: 3, RequestID: 41, Event: true, Completed: true, Sessions: []uuid.UUID{sub.underlying.ID()}})
+	mk := sub.takeMarkers()
+	if len(mk) != 1 || mk[0].RecoveryMarker == nil || mk[0].RecoveryMarker.RequestID != 41 {
+		t.Fatalf("%s: markers %+v, want the one of request 41", stage, mk)
+	}
+}
+
+// The broker-only branch of rollbackPartialNormal replaces the recovery manager directly:
+// the replacement has the sink and the end handler too, so a retry after the rollback
+// publishes to RecoveryEvents() and queues markers.
+func TestRecoveryWiring_BrokerOnlyRollbackReplacementManagerHasTheSinkAndTheEndHandler(t *testing.T) {
+	c, _, _ := newFixtureCountingCatalogClient(t, WithRecoveryMarkers(true))
+	_, _, _, sub := wiringSubscription(t, c)
+	before := c.recoveryManager.Load()
+	c.rollbackPartialNormal(t.Context(), nil, before, c.rabbitMQClient.Load(), modeBrokerOnly)
+	if c.recoveryManager.Load() == before {
+		t.Fatal("the manager was not replaced")
+	}
+	checkRecoveryWiring(t, c, sub, "after the broker-only rollback")
 }
 
 // wiringSubscription registers a subscription of the harness kind on the client.

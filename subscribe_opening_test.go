@@ -101,3 +101,40 @@ func TestSubscribe_OpeningRegistrationBeforeOpenAndRemovedOnEveryPath(t *testing
 		}
 	})
 }
+
+// A subscription the way Subscribe builds it (newSubscription, then openAndAdmit, then the
+// pump) has a marker wake: a marker enqueued on an idle subscription reaches Messages()
+// with no other stream event.
+func TestSubscribe_BuiltSubscriptionWakesAnIdlePumpForAMarker(t *testing.T) {
+	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger(), cfg: Config{shutdownTimeout: time.Second, subscriptionBuffer: 4, recoveryMarkers: true}}
+	respCh := make(chan sessionEnvelope)
+	sess := &wakeSession{openingSession: openingSession{id: uuid.New(), onOpen: func() error { return nil }}, respCh: respCh}
+	sub := c.newSubscription(sess)
+	if sub.markerWake == nil || cap(sub.markerWake) != 1 {
+		t.Fatalf("markerWake = %v, want a channel of capacity 1", sub.markerWake)
+	}
+	if cap(sub.messages) != 4 {
+		t.Fatalf("buffer = %d, want the configured 4", cap(sub.messages))
+	}
+	mi := types.AllMessageInterest
+	if err := c.openAndAdmit(t.Context(), sess, sub, nil, &mi); err != nil {
+		t.Fatal(err)
+	}
+	go c.pumpSubscription(sub)
+	t.Cleanup(func() {
+		close(sub.pumpStop)
+		<-sub.pumpDone
+	})
+	sub.enqueueMarker(types.RecoveryMarker{RequestID: 5, Kind: types.RecoveryMarkerSnapshot, Outcome: types.RecoveryMarkerCompleted})
+	if m := readMessage(t, sub); m.RecoveryMarker == nil || m.RecoveryMarker.RequestID != 5 {
+		t.Fatalf("message = %+v, want the marker of request 5", m)
+	}
+}
+
+// wakeSession is an openingSession with a stream.
+type wakeSession struct {
+	openingSession
+	respCh chan sessionEnvelope
+}
+
+func (s *wakeSession) RespCh() <-chan sessionEnvelope { return s.respCh }
