@@ -265,6 +265,7 @@ type fakeManagerOps struct {
 	registered  []*Handle
 	completed   []completedHandle
 	emittedMsgs []types.RecoveryMessage
+	requestEnds []RequestEnd
 	processing  map[uuid.UUID]time.Duration
 	resetters   map[uuid.UUID]Resetter
 	// onResetterOf, when set, runs as a session's handle is looked up.
@@ -313,6 +314,12 @@ func (f *fakeManagerOps) LookupHandle(id int) (*Handle, bool) {
 func (f *fakeManagerOps) emitRecoveryMessage(msg types.RecoveryMessage) {
 	f.mu.Lock()
 	f.emittedMsgs = append(f.emittedMsgs, msg)
+	f.mu.Unlock()
+}
+
+func (f *fakeManagerOps) emitRequestEnd(e RequestEnd) {
+	f.mu.Lock()
+	f.requestEnds = append(f.requestEnds, e)
 	f.mu.Unlock()
 }
 

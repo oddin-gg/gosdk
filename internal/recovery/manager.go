@@ -174,6 +174,9 @@ type Manager struct {
 	// losing a fresh message instead of an old one.
 	emitMu sync.Mutex
 
+	// requestEnd is told the end of every recovery that sessions awaited.
+	requestEnd atomic.Pointer[func(RequestEnd)]
+
 	// slowProcessingThrottle bounds the "processing message took more
 	// than 1s" warn: a stalled consumer or a slow dependency makes every
 	// message slow, which used to mean one line per message.
@@ -887,6 +890,27 @@ func (m *Manager) emitRecoveryMessage(msg types.RecoveryMessage) {
 	select {
 	case out <- msg:
 	default:
+	}
+}
+
+// SetRequestEndHandler sets what is told the end of every recovery that sessions awaited
+// (see RequestEnd). The handler runs on the recovery's goroutine and must not block. Set
+// it before Open; nil for none.
+func (m *Manager) SetRequestEndHandler(h func(RequestEnd)) {
+	if h == nil {
+		m.requestEnd.Store(nil)
+		return
+	}
+	m.requestEnd.Store(&h)
+}
+
+// emitRequestEnd is the actorManagerOps method to tell the end of a recovery.
+func (m *Manager) emitRequestEnd(e RequestEnd) {
+	if m.state.Load() != mgrStateOpen {
+		return
+	}
+	if h := m.requestEnd.Load(); h != nil {
+		(*h)(e)
 	}
 }
 

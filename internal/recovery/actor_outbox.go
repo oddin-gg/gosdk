@@ -291,6 +291,22 @@ func (a *recoveryActor) status(c statusChange) {
 	a.mgr.emitRecoveryMessage(types.RecoveryMessage{ProducerStatus: impl})
 }
 
+// finished hands the end of a recovery to the manager, with the producer, for the
+// sessions that awaited it.
+func (a *recoveryActor) finished(e RequestEnd) {
+	if len(e.Sessions) == 0 {
+		return
+	}
+	if prod, err := a.pm.GetProducer(a.ctx, e.ProducerID); err == nil {
+		e.Producer = prod
+	} else {
+		a.logger.WithError(err).WithField("producer_id", e.ProducerID).
+			WithField("request_id", e.RequestID).
+			Warn("recovery: the producer of a finished recovery is unavailable")
+	}
+	a.mgr.emitRequestEnd(e)
+}
+
 func (a *recoveryActor) eventEnded(o eventOutcome) {
 	a.requestEnded(o.requestID)
 	if cancel := a.eventCancels[o.requestID]; cancel != nil {

@@ -854,7 +854,7 @@ func validateConfigBounds(cfg *Config) error {
 // because those calls only need the latest, not a generation-paired
 // pair (Subscribe and Connect get coherent pairs via runtime snapshots).
 func (c *Client) resetConnectionLayer() {
-	c.recoveryManager.Store(recovery.NewManager(c.cfgAdpt, c.producerManager, c.apiClient, c.logger, c.cfg.initialSnapshotTime))
+	c.recoveryManager.Store(c.newRecoveryManager())
 	rmq := feed.NewClient(c.cfgAdpt, c.whoAmIManager, c.logger)
 	rmq.SetEventEmitter(c.onFeedEvent)
 	c.rabbitMQClient.Store(rmq)
@@ -929,7 +929,7 @@ func (c *Client) rollbackPartialNormal(
 		// recovery.Manager (it's normal-only; replay never sees it).
 		c.lifecycleMu.Lock()
 		if c.mode != modeClosing && c.mode != modeClosed {
-			c.recoveryManager.Store(recovery.NewManager(c.cfgAdpt, c.producerManager, c.apiClient, c.logger, c.cfg.initialSnapshotTime))
+			c.recoveryManager.Store(c.newRecoveryManager())
 		}
 		c.lifecycleMu.Unlock()
 		return
@@ -1833,6 +1833,7 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 		underlying:      session,
 		pumpDone:        make(chan struct{}),
 		pumpStop:        make(chan struct{}),
+		markerWake:      make(chan struct{}, 1),
 		shutdownTimeout: c.cfg.shutdownTimeout,
 		client:          c,
 	}
@@ -1909,8 +1910,14 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			// deadline-discard path depends on the sender being gone
 			// while Done() is still open (see Subscription.stopPump).
 			return
+		case <-sub.markerWake:
+			if !c.flushMarkers(sub) {
+				return
+			}
 		case env, ok := <-respCh:
 			if !ok {
+				// a marker of a recovery that ended before the stream did still goes out
+				c.flushMarkers(sub)
 				if err := sub.underlying.Err(); err != nil {
 					sub.abortWithErr(err)
 				}
@@ -1921,6 +1928,56 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			}
 		}
 	}
+}
+
+// flushMarkers puts the recovery markers waiting for the subscription into Messages(),
+// in the order they came. The pump calls it between two messages, and so, since the
+// recovery ends only after every session it awaited admitted its replay messages, a
+// marker is never ahead of a replay message of its recovery the session took. Returns
+// false when the pump must exit (pumpStop).
+func (c *Client) flushMarkers(sub *Subscription) bool {
+	for _, m := range sub.takeMarkers() {
+		select {
+		case sub.messages <- m:
+		case <-sub.pumpStop:
+			return false
+		}
+	}
+	return true
+}
+
+// onRequestEnd is told the end of a recovery that sessions awaited: it queues the
+// recovery marker for the subscriptions of those sessions. It runs on the recovery's
+// goroutine and does not block.
+func (c *Client) onRequestEnd(e recovery.RequestEnd) {
+	if !c.cfg.recoveryMarkers {
+		return
+	}
+	marker := types.RecoveryMarker{Producer: e.Producer, RequestID: e.RequestID, Kind: types.RecoveryMarkerSnapshot, Outcome: types.RecoveryMarkerFailed}
+	if e.Event {
+		marker.Kind = types.RecoveryMarkerEvent
+	}
+	if e.Completed {
+		marker.Outcome = types.RecoveryMarkerCompleted
+	}
+	c.subsMu.Lock()
+	targets := make([]*Subscription, 0, len(e.Sessions))
+	for _, sub := range c.subs {
+		if sub.underlying != nil && slices.Contains(e.Sessions, sub.underlying.ID()) {
+			targets = append(targets, sub)
+		}
+	}
+	c.subsMu.Unlock()
+	for _, sub := range targets {
+		sub.enqueueMarker(marker)
+	}
+}
+
+// newRecoveryManager builds the recovery manager of a connection attempt.
+func (c *Client) newRecoveryManager() *recovery.Manager {
+	m := recovery.NewManager(c.cfgAdpt, c.producerManager, c.apiClient, c.logger, c.cfg.initialSnapshotTime)
+	m.SetRequestEndHandler(c.onRequestEnd)
+	return m
 }
 
 // slowConsumerWarnInterval is how long a blocked public-buffer send waits
@@ -2328,10 +2385,28 @@ func (c *Client) ConnectionState() ConnectionState {
 // transitions. Closed on Close.
 func (c *Client) ConnectionEvents() <-chan ConnectionEvent { return c.connEvents }
 
-// RecoveryEvents returns the lossy event channel for recovery state
-// changes. A producer status event is published on every status change,
-// including a change of IsDelayed alone, so a repeated status with the
-// same IsDown and reason is not a new up/down transition. Closed on Close.
+// RecoveryEvents returns the channel of recovery state changes. A producer
+// status event is published on every status change, including a change of
+// IsDelayed alone, so a repeated status with the same IsDown and reason is not a
+// new up/down transition. Closed on Close.
+//
+// What matters is not dropped when the consumer is slow. The status of a producer
+// is coalesced: of the statuses of one producer that wait to be read only the
+// latest is delivered, so the last status read is always the producer's current
+// one. The completion of an event recovery is always delivered. Every event
+// carries Seq, which rises by one with each event delivered, so a gap would show
+// a loss.
+//
+// Ordering against Subscription.Messages(): an event is published only after every
+// session that awaited the recovery has admitted all the replay messages of the
+// recovery into its Messages() buffer, so a producer coming back up, and the
+// completion of an event recovery, are never published ahead of a message the
+// session has not yet been handed. While a consumer is behind (the buffer of a
+// subscription is full), the producer therefore comes up later than the recovery
+// finished. The two channels are still read independently: a message admitted to
+// Messages() may be read after the event is. To order them in the consumer's own
+// loop use WithRecoveryMarkers, which puts the end of each recovery into
+// Messages() behind its replay messages.
 func (c *Client) RecoveryEvents() <-chan RecoveryEvent { return c.recvEvents }
 
 // APIEvents returns the lossy channel for HTTP API call events.

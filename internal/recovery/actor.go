@@ -237,6 +237,8 @@ type actorManagerOps interface {
 	LookupHandle(requestID int) (*Handle, bool)
 	nextRequestID() int
 	emitRecoveryMessage(types.RecoveryMessage)
+	// emitRequestEnd tells the end of a recovery to the sessions that awaited it.
+	emitRequestEnd(RequestEnd)
 	// processingSince is the sessions with a message of the client in processing
 	// now, and since when, on the monotonic clock.
 	processingSince() map[uuid.UUID]time.Duration

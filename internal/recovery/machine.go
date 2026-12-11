@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -2514,6 +2515,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
+	m.out.finished(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Completed: true, Sessions: sortedIDs(a.awaited)})
 	if a.dropped {
 		// what it sent may still be on its way to a session that dropped it, ahead of the
 		// snapshot_complete of the recovery that replaces it, whatever completed it: it is
@@ -2732,6 +2734,7 @@ func (m *machine) ended(t *track, a *active, mono time.Duration, how string, los
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
+	m.out.finished(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Sessions: sortedIDs(a.awaited)})
 	t.remember(m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
 }
@@ -3004,6 +3007,10 @@ func (m *machine) failEvent(e *eventActive, status types.RecoveryRequestStatus, 
 // endEvent takes the event recovery out of flight and reports how it ended.
 func (m *machine) endEvent(e *eventActive, status types.RecoveryRequestStatus, err error) {
 	delete(m.eventRecoveries, e.requestID)
+	m.out.finished(RequestEnd{
+		ProducerID: e.producerID, RequestID: e.requestID, Event: true,
+		Completed: status == types.RecoveryStatusCompleted, Sessions: sortedIDs(e.awaited),
+	})
 	m.out.eventEnded(eventOutcome{
 		producerID: e.producerID, requestID: e.requestID, eventID: e.eventID, status: status, err: err,
 	})
@@ -5029,4 +5036,15 @@ func (j priorJumps) startOf(at time.Time) time.Time {
 		return earlierOf(at, j.from)
 	}
 	return at
+}
+
+// sortedIDs are the sessions of the set, in the order of their ids, so what is reported of
+// several does not depend on the map's order.
+func sortedIDs(set map[uuid.UUID]bool) []uuid.UUID {
+	out := make([]uuid.UUID, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	slices.SortFunc(out, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	return out
 }

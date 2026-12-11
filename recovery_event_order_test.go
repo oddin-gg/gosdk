@@ -78,6 +78,7 @@ func orderHarness(t *testing.T, buffer int) (*oddsFeedSessionImpl, *factLog, *Cl
 		subs:       map[uuid.UUID]*Subscription{},
 		logger:     discardLogger(),
 		recvEvents: make(chan RecoveryEvent, recoveryEventBuffer),
+		cfg:        Config{recoveryMarkers: true},
 	}
 	sub := &Subscription{
 		id:              uuid.New(),
@@ -87,6 +88,7 @@ func orderHarness(t *testing.T, buffer int) (*oddsFeedSessionImpl, *factLog, *Cl
 		client:          c,
 		pumpDone:        make(chan struct{}),
 		pumpStop:        make(chan struct{}),
+		markerWake:      make(chan struct{}, 1),
 		shutdownTimeout: time.Second,
 	}
 	c.subs[sub.id] = sub

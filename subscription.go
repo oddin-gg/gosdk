@@ -98,6 +98,32 @@ type Subscription struct {
 	// Close() to the caller, letting the consumer race the deadline
 	// discard and receive a message after Done() closed.
 	pumpStop chan struct{}
+
+	// markers are the recovery markers waiting for the pump, which puts them into
+	// messages: the pump is the only sender. markerWake (capacity one) wakes it.
+	markerMu   sync.Mutex
+	markers    []types.SessionMessage
+	markerWake chan struct{}
+}
+
+// enqueueMarker hands a recovery marker to the pump. It never blocks.
+func (s *Subscription) enqueueMarker(m types.RecoveryMarker) {
+	s.markerMu.Lock()
+	s.markers = append(s.markers, types.SessionMessage{RecoveryMarker: &m})
+	s.markerMu.Unlock()
+	select {
+	case s.markerWake <- struct{}{}:
+	default:
+	}
+}
+
+// takeMarkers empties the queue of markers.
+func (s *Subscription) takeMarkers() []types.SessionMessage {
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	out := s.markers
+	s.markers = nil
+	return out
 }
 
 // Messages returns the message stream. Closes after termination.

@@ -203,6 +203,7 @@ type fakeOutbox struct {
 	events []eventRequest
 	// ended is the id of every snapshot request that left flight, in order.
 	ended    []int
+	finishes []RequestEnd
 	outcomes []eventOutcome
 	// resets are the sessions the machine asked to reset, with the numbers of
 	// the resets, in order.
@@ -224,7 +225,8 @@ func (o *fakeOutbox) request(call snapshotRequest) {
 		o.onRequest(call)
 	}
 }
-func (o *fakeOutbox) requestEnded(id int) { o.ended = append(o.ended, id) }
+func (o *fakeOutbox) requestEnded(id int)   { o.ended = append(o.ended, id) }
+func (o *fakeOutbox) finished(e RequestEnd) { o.finishes = append(o.finishes, e) }
 func (o *fakeOutbox) recoveryInfo(id int, info types.RecoveryInfo) {
 	o.infos = append(o.infos, publishedInfo{producerID: id, info: info})
 }
