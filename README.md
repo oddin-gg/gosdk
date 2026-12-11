@@ -410,8 +410,8 @@ res := handle.Result()
 if res.Status == types.RecoveryStatusCompleted { ... }
 ```
 
-The handle is reliable — even if the lossy `RecoveryEvents()` channel
-drops the event, `Done()` unblocks correctly.
+The handle is reliable: `Done()` unblocks whether or not the completion is read
+from `RecoveryEvents()`.
 
 One recovery actor runs every producer's recovery state. The rules, per producer:
 
@@ -826,14 +826,45 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   `AliveIntervalViolationProducerStatusReason`. Durations run on the monotonic
   clock, so a step of the system clock fires no deadline and holds none back.
 
-The event-recovery handle is reliable — even if the lossy `RecoveryEvents()`
-channel drops the event, `Done()` unblocks correctly — and a finished handle can
+The event-recovery handle is reliable — `Done()` unblocks whether or not the
+completion is read from `RecoveryEvents()` — and a finished handle can
 be read through `EventRecoveryStatus` for five minutes.
+
+#### Recovery and `Messages()`
+
+A consumer that buffers live messages while a recovery runs needs to know when the
+replay of the recovery has reached it. `Messages()` and `RecoveryEvents()` are two
+channels, read independently, so the SDK orders what it publishes:
+
+- A recovery completes (and `ProducerStatus()` and `RecoveryEvents()` report the
+  producer up, or the completion of an event recovery) only after every subscription
+  that awaited it has admitted every replay message of it into its `Messages()` buffer.
+  While a consumer is behind (the buffer is full) the producer therefore comes up
+  later than before. Admitted is not read: a replay message may still be queued in
+  `Messages()` when the event is read.
+- `WithRecoveryMarkers(true)` puts the end of each recovery into `Messages()` itself:
+  one `SessionMessage` with `RecoveryMarker` set (producer, request id, snapshot or
+  event recovery, completed or failed) after every replay message of the recovery the
+  subscription was handed, for every subscription that awaited it. A consumer that
+  reads `Messages()` in order applies its buffered live messages when it reads the
+  marker. Off by default; nothing new is delivered then.
+- `RecoveryEvents()` no longer drops what matters: the statuses of one producer are
+  coalesced (the latest is delivered), the completion of an event recovery is always
+  delivered, and `RecoveryEvent.Seq` rises by one with every event.
 
 ### Recovery behaviour changes
 
 What a client that relied on the earlier behaviour will see differently:
 
+- **A producer comes up after the replay is admitted.** Was: the recovery could
+  complete, and the producer come up, while its last replay messages were still on
+  their way into a subscription's buffer. Is: it completes after every subscription
+  that awaited it has admitted them, so a consumer that is behind sees the producer
+  come up later.
+- **`RecoveryEvents()` is not lossy for statuses and completions.** Was: drop-oldest
+  when 1024 events waited, which could drop a producer coming back up. Is: the
+  statuses of a producer are coalesced and the completions kept; `Seq` numbers the
+  events.
 - **Completion needs every subscription.** Was: the first `snapshot_complete` of the
   request (one per scope for a live-only or prematch-only subscription) completed
   it, and a client's `SystemAliveOnly` subscription could complete it alone. Is:
@@ -976,13 +1007,15 @@ caps above.
 
 ### Observability
 
-Three lossy event channels plus polling counterparts:
+Three event channels plus polling counterparts (`ConnectionEvents()` and
+`APIEvents()` are lossy; `RecoveryEvents()` keeps the latest status of each producer
+and every event-recovery completion, see "Recovery and `Messages()`"):
 
 ```go
 // One goroutine per channel: the channels stay open until client
 // shutdown, so sequential `for range` loops would drain only the first
-// one — the others overflow (the channels are lossy) and their events
-// are dropped (drop-oldest, with a rate-limited slog warning).
+// one — the others overflow (the lossy ones drop their oldest events, with
+// a rate-limited slog warning).
 go func() {
     for ev := range client.ConnectionEvents() { ... } // Connected/Disconnected/Reconnecting/Closed
 }()
