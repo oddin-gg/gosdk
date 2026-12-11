@@ -257,6 +257,9 @@ type oddsFeedSessionImpl struct {
 	// gate counts the messages handed to the pump and the ones settled: what the
 	// settlement of a snapshot_complete and the recovery markers wait behind.
 	gate completionGate
+	// notices holds the ends of recoveries, told from other goroutines, until the loop
+	// handles them between two deliveries (see afterHandedSettled).
+	notices endNotices
 	// notes posts the settlements to the recovery, in order, off every other goroutine.
 	notes noteQueue
 
@@ -337,7 +340,11 @@ func (o *oddsFeedSessionImpl) loop(loopCtx context.Context, ch <-chan feed.Queue
 	// The goroutine owns msgCh: it's the sole sender and the sole
 	// closer. Close() signals exit via loopCtx; this defer guarantees
 	// msgCh is closed exactly once after the last send completes.
+	o.notices.begin()
 	defer func() {
+		// the ends told while the loop ran, and not handled yet, go through the gate before
+		// the stream closes: the pump flushes its markers when the stream ends
+		o.notices.finish(o.runNotice)
 		close(o.msgCh)
 		// after everything the consumer handed over: a snapshot_complete taken
 		// above is posted before the session's end; and before done, so a close
@@ -362,6 +369,10 @@ func (o *oddsFeedSessionImpl) loop(loopCtx context.Context, ch <-chan feed.Queue
 		select {
 		case <-loopCtx.Done():
 			return
+		case <-o.notices.wake:
+			// only here, between two deliveries, never inside one: what the loop had
+			// started is handed over (and counted) before an end told meanwhile is looked at
+			o.notices.run(o.runNotice)
 		case env, ok := <-ch:
 			if !ok {
 				// Channel consumer closed its outgoing channel — final
@@ -906,13 +917,85 @@ func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerI
 	}, func() {}, func() {})
 }
 
-// afterHandedSettled runs fn once every message the session handed to the pump up to now has
-// been admitted to the public buffer and acked: the recovery markers are queued by it, so a
-// marker never overtakes a message of the stream that was handed over before the recovery's end
-// was known. It holds no delivery (nothing is acked later because of it).
-// fn runs at once when nothing is waiting, else on the pump's goroutine; it must not block.
+// afterHandedSettled runs fn once every message the session handed to the pump up to the
+// time fn is handled has been admitted to the public buffer and acked: the recovery markers
+// are queued by it, so a marker never overtakes a message of the stream that was handed over
+// before the recovery's end was known. It holds no delivery (nothing is acked later because
+// of it). fn must not block.
+//
+// While the session's loop runs, the end is handled on the loop between two deliveries, not
+// at once on the caller's goroutine: a message the loop is building when the end is told is
+// counted (handed over) before the end is looked at, so no replay message the session took
+// can come after the marker. With no loop running (it exited, or the session is a test's) fn
+// is handled directly.
 func (o *oddsFeedSessionImpl) afterHandedSettled(fn func()) {
+	if o.notices.add(fn) {
+		return
+	}
+	o.runNotice(fn)
+}
+
+// runNotice handles an end: fn runs now when nothing is waiting, else on the pump's goroutine
+// after the last message handed over so far.
+func (o *oddsFeedSessionImpl) runNotice(fn func()) {
 	o.gate.after(fn, func() {}, func() {})
+}
+
+// endNotices passes the ends of recoveries to the session's loop.
+type endNotices struct {
+	mu      sync.Mutex
+	running bool
+	pending []func()
+	// wake tells an idle loop there is something to handle; created by begin.
+	wake chan struct{}
+}
+
+// begin says the loop is running.
+func (q *endNotices) begin() {
+	q.mu.Lock()
+	q.running = true
+	q.wake = make(chan struct{}, 1)
+	q.mu.Unlock()
+}
+
+// add queues fn for the loop and reports true, or false when no loop is running.
+func (q *endNotices) add(fn func()) bool {
+	q.mu.Lock()
+	if !q.running {
+		q.mu.Unlock()
+		return false
+	}
+	q.pending = append(q.pending, fn)
+	wake := q.wake
+	q.mu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// run handles what is queued, in order.
+func (q *endNotices) run(handle func(func())) {
+	q.mu.Lock()
+	fns := q.pending
+	q.pending = nil
+	q.mu.Unlock()
+	for _, fn := range fns {
+		handle(fn)
+	}
+}
+
+// finish handles what is left and stops accepting: later ends are handled by their callers.
+func (q *endNotices) finish(handle func(func())) {
+	q.mu.Lock()
+	q.running = false
+	fns := q.pending
+	q.pending = nil
+	q.mu.Unlock()
+	for _, fn := range fns {
+		handle(fn)
+	}
 }
 
 // noteQueue runs functions one after the other, in the order they were posted, on a goroutine
