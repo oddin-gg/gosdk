@@ -270,6 +270,8 @@ type oddsFeedSessionImpl struct {
 
 	errMu sync.RWMutex
 	err   error
+	// errSig is closed when the first terminal error is set; created on first use.
+	errSig chan struct{}
 }
 
 // stamp reads the session's clock: the system's unless one was set.
@@ -307,8 +309,55 @@ func (o *oddsFeedSessionImpl) setErr(err error) {
 	o.errMu.Lock()
 	if o.err == nil {
 		o.err = err
+		if o.errSig == nil {
+			o.errSig = make(chan struct{})
+		}
+		close(o.errSig)
 	}
 	o.errMu.Unlock()
+}
+
+// terminal is closed once the session has a terminal error (StrategyThrow), whatever the
+// pump is doing: a pump blocked on a full Messages() cannot be what tells it.
+func (o *oddsFeedSessionImpl) terminal() <-chan struct{} {
+	o.errMu.Lock()
+	defer o.errMu.Unlock()
+	if o.errSig == nil {
+		o.errSig = make(chan struct{})
+	}
+	return o.errSig
+}
+
+// awaitRecoveryFacts returns once what the session told the recovery has been handled by it,
+// and the markers of the ends that told are queued: the settlements posted to the recovery
+// have reached its actor (notes), and the actor has handled them (a barrier). The pump calls
+// it when the stream has ended, before the last flush of the markers, so that a marker of the
+// last settlement is not left without a sender. It gives up when stop closes or limit has
+// passed, and then reports false: the marker may be lost. A recovery that is closed owes
+// nothing, which is true.
+func (o *oddsFeedSessionImpl) awaitRecoveryFacts(stop <-chan struct{}, limit time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	told := make(chan struct{})
+	o.notes.post(func() { close(told) })
+	select {
+	case <-told:
+	case <-ctx.Done():
+		return false
+	}
+	if b, ok := o.recoveryMessageProcessor.(interface{ Barrier(context.Context) error }); ok {
+		if err := b.Barrier(ctx); err != nil {
+			return errors.Is(err, recovery.ErrManagerClosed)
+		}
+	}
+	return true
 }
 
 func (o *oddsFeedSessionImpl) Open(

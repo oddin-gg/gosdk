@@ -3,6 +3,7 @@ package gosdk
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -104,6 +105,13 @@ type Subscription struct {
 	markerMu   sync.Mutex
 	markers    []types.SessionMessage
 	markerWake chan struct{}
+
+	// graceful is set when a graceful drain starts: only then does the pump wait for the
+	// recovery at the end of the stream, so that the marker of the last settlement is queued
+	// before the stream closes. markersLost is set when that wait did not complete: a marker
+	// may be missing, and Close says so.
+	graceful    atomic.Bool
+	markersLost atomic.Bool
 }
 
 // enqueueMarker hands a recovery marker to the pump. It never blocks.
@@ -241,6 +249,7 @@ func (s *Subscription) runShutdown(terminalErr error, workCtx context.Context) {
 	sessionSettled := true
 	if s.underlying != nil {
 		if graceful {
+			s.graceful.Store(true)
 			// Drain-first: intake stops, the in-flight delivery
 			// completes decode + admit + ack, and admitted messages
 			// flow through the pump into s.messages.
@@ -344,6 +353,13 @@ func (s *Subscription) runShutdown(terminalErr error, workCtx context.Context) {
 	if closeErr == nil && s.underlying != nil {
 		if serr := s.underlying.Err(); serr != nil {
 			closeErr = serr
+		}
+	}
+	// The pump gave up waiting for the recovery at the deadline: the completed marker of the
+	// last settlement may not have been delivered, which a clean close must not claim.
+	if closeErr == nil && s.markersLost.Load() {
+		if closeErr = workCtx.Err(); closeErr == nil {
+			closeErr = context.DeadlineExceeded
 		}
 	}
 	s.closeErr = closeErr

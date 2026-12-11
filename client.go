@@ -1949,6 +1949,19 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 	if p, ok := sub.underlying.(interface{ pumpAttach() }); ok {
 		p.pumpAttach()
 	}
+	// a terminal error of the session reaches the subscription whatever the pump is blocked
+	// on: a full Messages() must not hide it (abortWithErr never blocks)
+	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok {
+		go func() {
+			select {
+			case <-t.terminal():
+				if err := sub.underlying.Err(); err != nil {
+					sub.abortWithErr(err)
+				}
+			case <-sub.pumpDone:
+			}
+		}()
+	}
 	respCh := sub.underlying.RespCh()
 	for {
 		select {
@@ -1964,11 +1977,12 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			}
 		case env, ok := <-respCh:
 			if !ok {
-				// a marker of a recovery that ended before the stream did still goes out
-				c.flushMarkers(sub)
+				// the terminal error first: the send of a marker into a full Messages() waits
+				// for the consumer, and must not keep the abort back
 				if err := sub.underlying.Err(); err != nil {
 					sub.abortWithErr(err)
 				}
+				c.flushEndOfStream(sub)
 				return
 			}
 			if !c.deliverToSubscription(sub, env) {
@@ -1976,6 +1990,22 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			}
 		}
 	}
+}
+
+// flushEndOfStream sends the markers still owed when the stream has ended. In a graceful
+// drain with markers on it first waits for the recovery to have handled what the session told
+// it last (see awaitRecoveryFacts), within the subscription's shutdown budget: the actor may
+// not have handled the final settlement yet, and its marker would have no sender once the
+// stream is closed. When that wait does not complete, the subscription says so at its close.
+func (c *Client) flushEndOfStream(sub *Subscription) {
+	if c.cfg.recoveryMarkers && sub.graceful.Load() {
+		if s, ok := sub.underlying.(interface {
+			awaitRecoveryFacts(stop <-chan struct{}, limit time.Duration) bool
+		}); ok && !s.awaitRecoveryFacts(sub.pumpStop, sub.budget()) {
+			sub.markersLost.Store(true)
+		}
+	}
+	c.flushMarkers(sub)
 }
 
 // flushMarkers puts the recovery markers waiting for the subscription into Messages(),

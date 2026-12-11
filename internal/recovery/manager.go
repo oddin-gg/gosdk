@@ -725,6 +725,18 @@ func (m *Manager) OnSnapshotCompleteSettled(_ context.Context, session uuid.UUID
 	return a.onMarkerSettled(session, producerID, requestID)
 }
 
+// Barrier waits until the recovery has handled every fact told to it before the call, and the
+// ends of recoveries they told have been handed to the end handler. A session uses it to be
+// sure the markers of the settlements it posted are queued before its stream's last flush.
+// It returns ErrManagerClosed when the manager is closed, or ctx's error.
+func (m *Manager) Barrier(ctx context.Context) error {
+	a := m.actor()
+	if a == nil {
+		return ErrManagerClosed
+	}
+	return a.barrier(ctx)
+}
+
 // --- Synchronous commands ---
 
 // InitiateEventOddsRecoveryHandle is the handle-returning variant.

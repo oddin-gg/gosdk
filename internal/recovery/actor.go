@@ -533,6 +533,24 @@ func (a *recoveryActor) onMarkerSettled(session uuid.UUID, producerID, requestID
 	return nil
 }
 
+// barrier waits until the actor has handled every essential fact posted before the call, the
+// ends of recoveries those told included (they are handed to the end handler on the actor's
+// goroutine). It returns ErrManagerClosed when the actor is closed, or ctx's error.
+func (a *recoveryActor) barrier(ctx context.Context) error {
+	f := factSync{done: make(chan struct{})}
+	if !a.postEssential(f) {
+		return ErrManagerClosed
+	}
+	select {
+	case <-f.done:
+		return nil
+	case <-a.done:
+		return ErrManagerClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // remember notes a request id the actor asked for. It is kept until the request
 // ends, and then as long as it is among the last issuedKept that ended.
 func (a *recoveryActor) remember(requestID, producerID int) {
@@ -874,6 +892,8 @@ func (a *recoveryActor) handle(f fact) {
 		m.snapshotComplete(f.session, f.producer, f.requestID, f.taken)
 	case factMarkerSettled:
 		m.markerSettled(f.session, f.producer, f.requestID)
+	case factSync:
+		close(f.done)
 	case factDiscarded:
 		m.recoveryDiscarded(f.session, f.producer, f.requestID)
 	case factChannelLost:

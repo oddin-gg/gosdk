@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/oddin-gg/gosdk/types"
 )
 
@@ -123,11 +125,21 @@ func TestSessionGone_EndWaitsBehindASettlementTheRecoveryHasNotTakenYet(t *testi
 // The client's pump tells its session it has returned: the session's end follows the stream's
 // end, however the loop and the consumer exited before.
 func TestSessionGone_ThePumpOfTheClientTellsItsSessionItHasReturned(t *testing.T) {
-	o, l, _, _ := orderHarness(t, 4)
+	l := &factLog{}
+	o := factSession(l, &stepClock{})
+	o.msgCh = make(chan sessionEnvelope)
 	g := &sessionGone{}
 	o.gone = g
 	g.post = o.postGone
-	g.pumpAttach()
+	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger()}
+	sub := &Subscription{
+		id: uuid.New(), messages: make(chan types.SessionMessage, 4), closed: make(chan struct{}),
+		underlying: &pumpFakeSession{respCh: o.msgCh, of: o}, client: c, pumpDone: make(chan struct{}),
+		pumpStop: make(chan struct{}), markerWake: make(chan struct{}, 1), shutdownTimeout: time.Second,
+	}
+	c.wg.Add(1)
+	go c.pumpSubscription(sub) // attaches itself to the session's end
+	waitFor(t, func() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.pump }, "the pump attached")
 	g.consumerExited()
 	g.loopExited()
 	if n := len(l.of("gone")); n != 0 {

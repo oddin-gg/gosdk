@@ -134,3 +134,30 @@ func TestManager_OnSnapshotCompleteSettled_StrayIsIgnoredAndClosedManagerSaysSo(
 		t.Fatalf("settlement on a closed manager = %v, want ErrManagerClosed", err)
 	}
 }
+
+// The barrier of an open manager returns, and a closed one says so.
+func TestManager_Barrier(t *testing.T) {
+	srv, _ := fixtureSrv(t)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	cfg := &minimalCfg{apiURL: u.Host, token: "tok"}
+	apiClient := api.New(cfg)
+	apiClient.SetHTTPClient(newTestHTTPClient(srv))
+	pm := producer.NewManager(cfg, apiClient, newDiscardLogger())
+	mgr := NewManager(cfg, pm, apiClient, newDiscardLogger(), 0)
+	if err := mgr.Barrier(t.Context()); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("barrier before open = %v, want ErrManagerClosed", err)
+	}
+	if _, err := mgr.Open(t.Context()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := mgr.Barrier(ctx); err != nil {
+		t.Fatalf("barrier on an open manager = %v", err)
+	}
+	mgr.Close()
+	if err := mgr.Barrier(t.Context()); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("barrier after close = %v, want ErrManagerClosed", err)
+	}
+}

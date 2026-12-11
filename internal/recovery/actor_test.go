@@ -3392,3 +3392,41 @@ func TestActor_OnlyARequestInFlightAwaitsASettlement(t *testing.T) {
 		}
 	}
 }
+
+// The barrier returns only once the actor has handled what was posted before it.
+func TestActor_BarrierReturnsOnceEarlierFactsAreHandled(t *testing.T) {
+	r := newActorRig(t)
+	done := make(chan error, 1)
+	go func() { done <- r.a.barrier(t.Context()) }()
+	eventually(t, "the barrier queued", func() bool { r.a.essentialMu.Lock(); defer r.a.essentialMu.Unlock(); return len(r.a.essential) == 1 })
+	select {
+	case err := <-done:
+		t.Fatalf("barrier returned %v before the actor handled it", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	r.drainAll()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("barrier = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("barrier did not return after the actor handled it")
+	}
+}
+
+// A barrier that is cancelled, or on a manager that is closed, returns the reason.
+func TestActor_BarrierEndsWithItsContextAndOnAClosedManager(t *testing.T) {
+	r := newActorRig(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := r.a.barrier(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled barrier = %v, want context.Canceled", err)
+	}
+	r.a.essentialMu.Lock()
+	r.a.closed = true
+	r.a.essentialMu.Unlock()
+	if err := r.a.barrier(t.Context()); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("barrier on a closed actor = %v, want ErrManagerClosed", err)
+	}
+}
