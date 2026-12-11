@@ -3415,6 +3415,73 @@ func TestActor_BarrierReturnsOnceEarlierFactsAreHandled(t *testing.T) {
 	}
 }
 
+// The barrier comes after a settlement queued before it, and after the end of the recovery
+// that settlement tells: with the handler of the end held, the barrier does not return, and it
+// does once the handler lets go.
+func TestActor_BarrierWaitsForTheEndOfARecoveryAnEarlierSettlementTold(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	r.postAlive(liveID, true)
+	r.a.drain()
+	id := r.a.machine.byID[liveID].active.requestID
+	r.a.postAnswer(id, nil)
+	r.clock.advance(time.Second)
+	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: id, taken: r.stamp()})
+	r.drainAll()
+	entered, hold := make(chan struct{}), make(chan struct{})
+	r.ops.onRequestEnd = func() {
+		close(entered)
+		<-hold
+	}
+	r.a.remember(id, liveID)                                        // the actor's request workers do not run in this rig
+	if err := r.a.onMarkerSettled(sid(1), liveID, id); err != nil { // queued ahead of the barrier
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.a.barrier(t.Context()) }()
+	eventually(t, "the settlement and the barrier queued", func() bool {
+		r.a.essentialMu.Lock()
+		defer r.a.essentialMu.Unlock()
+		// the request worker may post its own answer in between
+		settled := -1
+		for i, f := range r.a.essential {
+			switch f.(type) {
+			case factMarkerSettled:
+				settled = i
+			case factSync:
+				return settled >= 0 // the barrier is behind the settlement
+			}
+		}
+		return false
+	})
+	r.run()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the settlement did not end the recovery")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("barrier returned %v while the end of the recovery was still being told", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(hold)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("barrier = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("barrier did not return after the end was told")
+	}
+	r.ops.mu.Lock()
+	ends := slices.Clone(r.ops.requestEnds)
+	r.ops.mu.Unlock()
+	if len(ends) != 1 || !ends[0].Completed {
+		t.Fatalf("ends told = %+v, want one completed", ends)
+	}
+}
+
 // A barrier that is cancelled, or on a manager that is closed, returns the reason.
 func TestActor_BarrierEndsWithItsContextAndOnAClosedManager(t *testing.T) {
 	r := newActorRig(t)

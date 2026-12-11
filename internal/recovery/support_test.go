@@ -268,6 +268,8 @@ type fakeManagerOps struct {
 	requestEnds []RequestEnd
 	processing  map[uuid.UUID]time.Duration
 	resetters   map[uuid.UUID]Resetter
+	// onRequestEnd, when set, runs as the end of a recovery is told, before it is recorded.
+	onRequestEnd func()
 	// onResetterOf, when set, runs as a session's handle is looked up.
 	onResetterOf func()
 	gcs          int
@@ -318,6 +320,9 @@ func (f *fakeManagerOps) emitRecoveryMessage(msg types.RecoveryMessage) {
 }
 
 func (f *fakeManagerOps) emitRequestEnd(e RequestEnd) {
+	if f.onRequestEnd != nil {
+		f.onRequestEnd()
+	}
 	f.mu.Lock()
 	f.requestEnds = append(f.requestEnds, e)
 	f.mu.Unlock()
