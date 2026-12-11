@@ -698,10 +698,15 @@ func (m *Manager) OnRecoveryDiscarded(_ context.Context, session uuid.UUID, prod
 // and the delivery may be acked; a non-nil error says the manager is closed, and
 // the caller must leave the delivery unacked for the broker to redeliver. taken
 // is when the session took the marker: the replay it ends is over from then.
-func (m *Manager) OnSnapshotCompleteReceived(_ context.Context, session uuid.UUID, producerID int, requestID int, taken Stamp) error {
+//
+// awaitsSettlement says whether the recovery waits for the session's settlement through the
+// marker (OnSnapshotCompleteSettled): only a request of this feed that is in flight does. A
+// marker of another client's request, of one never asked for or one that has ended, is acked
+// and nothing is owed for it, so the session keeps no state for it.
+func (m *Manager) OnSnapshotCompleteReceived(_ context.Context, session uuid.UUID, producerID int, requestID int, taken Stamp) (awaitsSettlement bool, err error) {
 	a := m.actor()
 	if a == nil {
-		return ErrManagerClosed
+		return false, ErrManagerClosed
 	}
 	return a.onSnapshotComplete(session, producerID, requestID, taken)
 }

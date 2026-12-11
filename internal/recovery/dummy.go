@@ -34,8 +34,8 @@ func (d DummyManager) OnRecoveryDiscarded(ctx context.Context, session uuid.UUID
 }
 
 // OnSnapshotCompleteReceived ...
-func (d DummyManager) OnSnapshotCompleteReceived(ctx context.Context, session uuid.UUID, producerID int, requestID int, taken Stamp) error {
-	return nil
+func (d DummyManager) OnSnapshotCompleteReceived(ctx context.Context, session uuid.UUID, producerID int, requestID int, taken Stamp) (bool, error) {
+	return false, nil
 }
 
 // OnSnapshotCompleteSettled ...

@@ -492,10 +492,11 @@ func (a *recoveryActor) onDiscarded(session uuid.UUID, producerID, requestID int
 // onSnapshotComplete posts a snapshot_complete a session took. A nil error says
 // it was taken in, or is of a request this feed never asked for, which completes
 // nothing; the delivery may be acked either way. ErrManagerClosed says it was
-// not: the delivery must stay unacked for the broker to redeliver.
-func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, requestID int, taken Stamp) error {
+// not: the delivery must stay unacked for the broker to redeliver. awaitsSettlement says the
+// request is one in flight, whose recovery waits for the session's settlement through it.
+func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, requestID int, taken Stamp) (awaitsSettlement bool, err error) {
 	if a.isClosed() {
-		return ErrManagerClosed
+		return false, ErrManagerClosed
 	}
 	if !a.wasIssued(requestID) {
 		// not a completion of this feed's, but the session took it: its take may end the
@@ -508,12 +509,12 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 				"asked for it, and the broker routes it here too. Give each instance its own node id. "+
 				"They are dropped and counted, and logged at debug", requestID)
 		}
-		return nil
+		return false, nil
 	}
 	if !a.postEssential(factSnapshotComplete{session: session, producer: producerID, requestID: requestID, taken: taken}) {
-		return ErrManagerClosed
+		return false, ErrManagerClosed
 	}
-	return nil
+	return a.isInFlight(requestID), nil
 }
 
 // onMarkerSettled posts that a session has settled through the snapshot_complete it took
@@ -595,6 +596,13 @@ func (a *recoveryActor) admitDiscard(session uuid.UUID, producerID, requestID in
 	}
 	told[session] = struct{}{}
 	return true
+}
+
+func (a *recoveryActor) isInFlight(requestID int) bool {
+	a.issuedMu.Lock()
+	defer a.issuedMu.Unlock()
+	_, ok := a.inFlight[requestID]
+	return ok
 }
 
 func (a *recoveryActor) wasIssued(requestID int) bool {

@@ -210,9 +210,9 @@ func (c *callLog) OnRecoveryDiscarded(context.Context, uuid.UUID, int, int) erro
 	c.add("discarded")
 	return nil
 }
-func (c *callLog) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+func (c *callLog) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
 	c.add("snapshot complete")
-	return nil
+	return true, nil
 }
 
 func (c *callLog) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error { return nil }

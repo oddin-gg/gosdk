@@ -204,8 +204,11 @@ type recoveryMessageProcessor interface {
 	// leave the AMQP delivery UNACKED so the broker redelivers. A nil error
 	// means the completion was admitted and the delivery may be acked. taken is
 	// when the session took the marker: the replay it ends is over from then,
-	// whenever the recovery handles the fact.
-	OnSnapshotCompleteReceived(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int, taken recovery.Stamp) error
+	// whenever the recovery handles the fact. awaitsSettlement says the recovery waits for
+	// the session's settlement through the marker (OnSnapshotCompleteSettled): false for a
+	// marker of another client's request, of one never asked for or one that has ended, which
+	// is acked with nothing owed, so the session registers no settlement for it.
+	OnSnapshotCompleteReceived(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int, taken recovery.Stamp) (awaitsSettlement bool, err error)
 	// OnSnapshotCompleteSettled tells the recovery that the session has settled through the
 	// snapshot-complete it took: every message the session handed to its subscription before
 	// it has been admitted to the subscription's buffer (and, with extended data, the
@@ -262,6 +265,8 @@ type oddsFeedSessionImpl struct {
 	notices endNotices
 	// notes posts the settlements to the recovery, in order, off every other goroutine.
 	notes noteQueue
+	// pending holds the requests whose settlement waits in the gate.
+	pending pendingSettlements
 
 	errMu sync.RWMutex
 	err   error
@@ -584,7 +589,7 @@ func (o *oddsFeedSessionImpl) reportDiscard(ctx context.Context, producerID int,
 			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
 			return false
 		}
-		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID, taken); err != nil {
+		if _, err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID, taken); err != nil {
 			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
 			return false
 		}
@@ -725,7 +730,8 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 		// cannot make a snapshot that arrived in time look lost. That the replay before it
 		// has reached the subscriptions is a second fact (settled, below), which the
 		// recovery waits for before it completes and the producer comes up.
-		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID, taken); err != nil {
+		settle, err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID, taken)
+		if err != nil {
 			o.logger.WithError(err).
 				WithField("producer_id", producerID).
 				WithField("request_id", msg.RequestID).
@@ -738,7 +744,7 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 		// envelope is handed over like a message of the stream: it counts for the gate, so
 		// the settlement below waits for its admission too (and its ack, which fires on
 		// admission, never precedes it).
-		o.settleThroughMarker(ctx, producerID, msg.RequestID, emitRaw, rawMsg, ack)
+		o.settleThroughMarker(ctx, producerID, msg.RequestID, settle, emitRaw, rawMsg, ack)
 		return
 	}
 
@@ -899,13 +905,41 @@ func (o *oddsFeedSessionImpl) sendFinal(ctx context.Context, env sessionEnvelope
 	return false
 }
 
+// pendingSettlements are the requests whose settlement through a snapshot_complete is
+// registered with the gate and not posted yet, at most one each. The recovery tells which
+// requests it awaits, so at most one per request in flight is held.
+type pendingSettlements struct {
+	mu  sync.Mutex
+	ids map[int]struct{}
+}
+
+// add registers the request and reports whether it was not registered already.
+func (p *pendingSettlements) add(requestID int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, dup := p.ids[requestID]; dup {
+		return false
+	}
+	if p.ids == nil {
+		p.ids = make(map[int]struct{})
+	}
+	p.ids[requestID] = struct{}{}
+	return true
+}
+
+func (p *pendingSettlements) remove(requestID int) {
+	p.mu.Lock()
+	delete(p.ids, requestID)
+	p.mu.Unlock()
+}
+
 // settleThroughMarker finishes the delivery of a snapshot_complete whose receipt was told: it
 // hands over the raw envelope (extended data), which carries the ack, as a message of the
 // stream, or acks at once without one; then, once every message handed to the pump up to and
 // including it has been admitted to the subscription's buffer, it has the recovery told that
 // the session has settled through the marker. That is posted from the session's ordered
 // worker, never from the pump's goroutine, which it must not be able to wedge (see notes).
-func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerID, requestID int, emitRaw bool, rawMsg *types.RawFeedMessage, ack func()) {
+func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerID, requestID int, settle, emitRaw bool, rawMsg *types.RawFeedMessage, ack func()) {
 	if emitRaw {
 		raw := sessionEnvelope{msg: types.SessionMessage{RawFeedMessage: cloneRawEnvelope(rawMsg)}, ack: ack, settled: func() {}}
 		if !o.sendFinal(ctx, raw) {
@@ -914,8 +948,15 @@ func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerI
 	} else {
 		runAck(ack)
 	}
+	// a settlement is registered only for a request the recovery awaits, and once per request
+	// while it is pending: a marker of another client's request, or a repeat, changes
+	// nothing, and cannot grow the gate behind a slow subscriber
+	if !settle || !o.pending.add(requestID) {
+		return
+	}
 	o.gate.after(func() {
 		o.notes.post(func() {
+			defer o.pending.remove(requestID)
 			if err := o.recoveryMessageProcessor.OnSnapshotCompleteSettled(ctx, o.sessionID, producerID, requestID); err != nil {
 				o.logger.WithError(err).
 					WithField("producer_id", producerID).

@@ -16,8 +16,8 @@ import (
 // failingProcessor refuses the snapshot_complete, as a closed recovery manager does.
 type failingProcessor struct{ *factLog }
 
-func (failingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
-	return errors.New("closed")
+func (failingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
+	return false, errors.New("closed")
 }
 
 // The recovery is told the receipt of a snapshot_complete at once and the delivery is acked

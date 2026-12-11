@@ -20,6 +20,8 @@ import (
 type factLog struct {
 	mu     sync.Mutex
 	events []factEvent
+	// unawaited are the request ids whose receipt is told as awaiting no settlement
+	unawaited map[int]bool
 }
 
 type factEvent struct {
@@ -87,9 +89,11 @@ func (l *factLog) OnAliveReceived(p int, ts types.MessageTimestamp, received rec
 	l.add(factEvent{kind: "system-alive", producer: p, generatedAt: ts.Created, taken: received, subscribed: subscribed})
 }
 func (*factLog) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
-func (l *factLog) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, req int, taken recovery.Stamp) error {
+func (l *factLog) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, req int, taken recovery.Stamp) (bool, error) {
 	l.add(factEvent{kind: "snapshot-complete", session: s, producer: p, requestID: req, taken: taken})
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.unawaited[req], nil
 }
 
 func (l *factLog) OnSnapshotCompleteSettled(_ context.Context, s uuid.UUID, p, req int) error {

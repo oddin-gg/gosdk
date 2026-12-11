@@ -29,11 +29,11 @@ type closeOrderProcessor struct {
 	order                      []string
 }
 
-func (p *closeOrderProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+func (p *closeOrderProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
 	close(p.markerTaken)
 	<-p.markerRelease
 	p.record("snapshot_complete")
-	return nil
+	return true, nil
 }
 
 func (p *closeOrderProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {

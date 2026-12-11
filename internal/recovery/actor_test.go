@@ -650,7 +650,7 @@ func TestActor_FloodOfStraySnapshotCompletesQueuesNothingEssentialAndLogsNothing
 	sink := &lockedBuffer{}
 	r.a.logger = debugLogger(sink)
 	for i := range 1000 {
-		if err := r.a.onSnapshotComplete(sid(1), liveID, 1000+i, r.stamp()); err != nil {
+		if _, err := r.a.onSnapshotComplete(sid(1), liveID, 1000+i, r.stamp()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -692,7 +692,7 @@ func TestActor_AskedForRequestsAreRememberedUpToTheCap(t *testing.T) {
 			t.Errorf("wasIssued(%d) = %v, want %v", id, got, want)
 		}
 	}
-	if err := r.a.onSnapshotComplete(sid(1), liveID, 4, r.stamp()); err != nil {
+	if _, err := r.a.onSnapshotComplete(sid(1), liveID, 4, r.stamp()); err != nil {
 		t.Fatal(err)
 	}
 	r.a.essentialMu.Lock()
@@ -714,7 +714,7 @@ func TestActor_RequestInFlightIsRememberedWhileLaterOnesEnd(t *testing.T) {
 		r.a.remember(id, liveID)
 		r.a.eventEnded(eventOutcome{producerID: liveID, requestID: id, status: types.RecoveryStatusFailed})
 	}
-	if err := r.a.onSnapshotComplete(sid(1), liveID, inFlight, r.stamp()); err != nil {
+	if _, err := r.a.onSnapshotComplete(sid(1), liveID, inFlight, r.stamp()); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.a.counters.strayCompletions.Load(); got != 0 {
@@ -987,7 +987,7 @@ func TestActor_FactsPostedAfterTheCloseAreRefused(t *testing.T) {
 	if r.a.postEssential(factChannelLost{session: sid(1), gen: 1}) {
 		t.Fatal("an essential fact was taken after the close")
 	}
-	if err := r.a.onSnapshotComplete(sid(1), liveID, 1, r.stamp()); !errors.Is(err, ErrManagerClosed) {
+	if _, err := r.a.onSnapshotComplete(sid(1), liveID, 1, r.stamp()); !errors.Is(err, ErrManagerClosed) {
 		t.Fatalf("snapshot_complete after the close = %v, want ErrManagerClosed", err)
 	}
 	c := &recoverEventCommand{producerID: liveID, eventID: matchURN(1), reply: make(chan recoverEventReply, 1)}
@@ -3153,7 +3153,7 @@ func TestActor_MarkerOfAnotherClientsRequestEndsTheTimeOfTheReplayedMessageBefor
 	now = r.stamp() // another client's replayed message
 	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall().Add(-time.Hour), taken: now, requestID: 99999})
 	r.clock.advance(100 * time.Millisecond)
-	if err := r.a.onSnapshotComplete(sid(1), liveID, 99999, r.stamp()); err != nil { // its marker
+	if _, err := r.a.onSnapshotComplete(sid(1), liveID, 99999, r.stamp()); err != nil { // its marker
 		t.Fatal(err)
 	}
 	r.drainAll()
@@ -3368,5 +3368,27 @@ func TestActor_StraySettlementQueuesNothing(t *testing.T) {
 	r.a.essentialMu.Unlock()
 	if queued != 0 {
 		t.Fatalf("%d essential facts queued for stray settlements", queued)
+	}
+}
+
+// Only a request in flight is awaited for its settlement: a marker of a request never asked
+// for, or one that has ended, is told as nothing owed (and is still admitted as before).
+func TestActor_OnlyARequestInFlightAwaitsASettlement(t *testing.T) {
+	r := newActorRig(t)
+	r.a.remember(10, liveID)
+	r.a.remember(11, liveID)
+	r.a.eventEnded(eventOutcome{producerID: liveID, requestID: 11, status: types.RecoveryStatusFailed})
+	for _, tc := range []struct {
+		name string
+		id   int
+		want bool
+	}{{"in flight", 10, true}, {"ended", 11, false}, {"never asked for", 12, false}} {
+		got, err := r.a.onSnapshotComplete(sid(1), liveID, tc.id, r.stamp())
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: awaitsSettlement = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -530,7 +530,7 @@ func (r *rig) snapshotComplete(session uuid.UUID, producerID, requestID int) {
 // snapshotCompleteReceived is only the receipt of the marker.
 func (r *rig) snapshotCompleteReceived(session uuid.UUID, producerID, requestID int) {
 	r.t.Helper()
-	if err := r.mgr.OnSnapshotCompleteReceived(r.t.Context(), session, producerID, requestID, r.clock.Now()); err != nil {
+	if _, err := r.mgr.OnSnapshotCompleteReceived(r.t.Context(), session, producerID, requestID, r.clock.Now()); err != nil {
 		r.t.Fatalf("OnSnapshotCompleteReceived: %v", err)
 	}
 }
