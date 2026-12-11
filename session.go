@@ -1047,11 +1047,19 @@ func (q *noteQueue) run() {
 // completionGate counts the messages a session hands to the pump and the ones that
 // settled. The pump settles them in the order they were handed, so "the first n have
 // settled" is a count.
+//
+// What waits for a count runs in one order: the waiters a settlement makes ready run on the
+// pump's goroutine, one after the other, and a function asked for while that runs, even one
+// the gate would run at once, goes behind them, run by the same goroutine. Nothing overtakes
+// a waiter that was ready first.
 type completionGate struct {
 	mu      sync.Mutex
 	handed  uint64
 	settled uint64
 	waiting []gateWaiter
+	// runq is what is to run, in order; running says a goroutine is running it.
+	runq    []gateWaiter
+	running bool
 }
 
 type gateWaiter struct {
@@ -1076,27 +1084,43 @@ func (g *completionGate) handBack() {
 func (g *completionGate) settle() {
 	g.mu.Lock()
 	g.settled++
-	var ready []gateWaiter
 	for len(g.waiting) > 0 && g.waiting[0].until <= g.settled {
-		ready = append(ready, g.waiting[0])
+		g.runq = append(g.runq, g.waiting[0])
 		g.waiting = g.waiting[1:]
 	}
-	g.mu.Unlock()
-	for _, w := range ready {
-		w.fn()
-		w.done()
-	}
+	g.drain()
 }
 
 func (g *completionGate) after(fn func(), hold, release func()) {
 	g.mu.Lock()
 	if g.settled >= g.handed {
-		g.mu.Unlock()
-		fn()
+		g.runq = append(g.runq, gateWaiter{fn: fn, done: func() {}})
+		g.drain()
 		return
 	}
 	hold()
 	g.waiting = append(g.waiting, gateWaiter{until: g.handed, fn: fn, done: release})
+	g.mu.Unlock()
+}
+
+// drain runs what is queued, in order, unless another goroutine already does; g.mu is held on
+// entry and released on return.
+func (g *completionGate) drain() {
+	if g.running {
+		g.mu.Unlock()
+		return
+	}
+	g.running = true
+	for len(g.runq) > 0 {
+		w := g.runq[0]
+		g.runq[0] = gateWaiter{}
+		g.runq = g.runq[1:]
+		g.mu.Unlock()
+		w.fn()
+		w.done()
+		g.mu.Lock()
+	}
+	g.running = false
 	g.mu.Unlock()
 }
 
