@@ -1843,8 +1843,21 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 		client:          c,
 	}
 
-	// Findable by its session from before the session is open: a recovery may end for it
-	// before it is admitted, and its marker is queued for this subscription all the same.
+	mi := subCfg.messageInterest
+	if err := c.openAndAdmit(ctx, session, sub, routingKeys, &mi); err != nil {
+		return nil, err
+	}
+
+	go c.pumpSubscription(sub) //nolint:contextcheck // abort path is the documented Background-rooted shutdown chain
+
+	return sub, nil
+}
+
+// openAndAdmit opens the session and admits its subscription. The subscription is findable by
+// the session's id (c.opening) from before the session opens until it is admitted or the
+// attempt failed: a recovery may end for the session in that window, and its marker is queued
+// for this subscription all the same (see onRequestEnd).
+func (c *Client) openAndAdmit(ctx context.Context, session sdkOddsFeedSession, sub *Subscription, routingKeys []string, mi *types.MessageInterest) error {
 	c.subsMu.Lock()
 	if c.opening == nil {
 		c.opening = make(map[uuid.UUID]*Subscription)
@@ -1857,9 +1870,8 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 		c.subsMu.Unlock()
 	}()
 
-	mi := subCfg.messageInterest
-	if err := session.Open(ctx, routingKeys, &mi, c.cfg.reportExtendedData); err != nil {
-		return nil, fmt.Errorf("gosdk: session open: %w", err)
+	if err := session.Open(ctx, routingKeys, mi, c.cfg.reportExtendedData); err != nil {
+		return fmt.Errorf("gosdk: session open: %w", err)
 	}
 
 	if err := c.admitSubscription(sub); err != nil {
@@ -1870,12 +1882,9 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.shutdownTimeout)
 		session.Close(shutdownCtx)
 		cancel()
-		return nil, err
+		return err
 	}
-
-	go c.pumpSubscription(sub) //nolint:contextcheck // abort path is the documented Background-rooted shutdown chain
-
-	return sub, nil
+	return nil
 }
 
 // admitSubscription is the atomic admission step: re-checks the
