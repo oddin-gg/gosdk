@@ -1516,6 +1516,10 @@ func (m *machine) takeOutOfRecovery(t *track, a *active, s *session) {
 	m.retryWhatWasDropped(s.lane(t.id), m.retryRangeOf(t, a))
 	delete(a.awaited, s.id)
 	a.dropped = true
+	if a.takenOut == nil {
+		a.takenOut = make(map[uuid.UUID]bool)
+	}
+	a.takenOut[s.id] = true
 	if p := s.pending; p != nil && p.asked[t.id] == a {
 		m.cancelResetQuietly(s, mono)
 	}
@@ -2515,7 +2519,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
-	m.out.finished(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Completed: true, Sessions: sortedIDs(a.awaited)})
+	m.out.finished(endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Completed: true}, a.awaited, a.takenOut))
 	if a.dropped {
 		// what it sent may still be on its way to a session that dropped it, ahead of the
 		// snapshot_complete of the recovery that replaces it, whatever completed it: it is
@@ -2734,7 +2738,7 @@ func (m *machine) ended(t *track, a *active, mono time.Duration, how string, los
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
-	m.out.finished(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Sessions: sortedIDs(a.awaited)})
+	m.out.finished(endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID}, a.awaited, a.takenOut))
 	t.remember(m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
 }
@@ -3007,10 +3011,10 @@ func (m *machine) failEvent(e *eventActive, status types.RecoveryRequestStatus, 
 // endEvent takes the event recovery out of flight and reports how it ended.
 func (m *machine) endEvent(e *eventActive, status types.RecoveryRequestStatus, err error) {
 	delete(m.eventRecoveries, e.requestID)
-	m.out.finished(RequestEnd{
+	m.out.finished(endOfRecovery(RequestEnd{
 		ProducerID: e.producerID, RequestID: e.requestID, Event: true,
-		Completed: status == types.RecoveryStatusCompleted, Sessions: sortedIDs(e.awaited),
-	})
+		Completed: status == types.RecoveryStatusCompleted,
+	}, e.awaited, e.discarded))
 	m.out.eventEnded(eventOutcome{
 		producerID: e.producerID, requestID: e.requestID, eventID: e.eventID, status: status, err: err,
 	})
@@ -4898,6 +4902,9 @@ type active struct {
 	causes []statusCause
 	// dropped says a session was taken out of it because it dropped what it sent.
 	dropped bool
+	// takenOut are those sessions: they left awaited, but still hold what it replayed to
+	// them, so the end of the recovery is told to them too, as failed (RequestEnd.Dropped).
+	takenOut map[uuid.UUID]bool
 
 	accepted bool
 	// acceptedAt is when the API accepted it, or a snapshot_complete said so, on
@@ -5036,6 +5043,21 @@ func (j priorJumps) startOf(at time.Time) time.Time {
 		return earlierOf(at, j.from)
 	}
 	return at
+}
+
+// endOfRecovery fills in who is told the end: the sessions still awaited, and those taken out
+// of it, which are told it failed whatever became of it (Dropped).
+func endOfRecovery(e RequestEnd, awaited, takenOut map[uuid.UUID]bool) RequestEnd {
+	all := make(map[uuid.UUID]bool, len(awaited)+len(takenOut))
+	for id := range awaited {
+		all[id] = true
+	}
+	for id := range takenOut {
+		all[id] = true
+	}
+	e.Sessions = sortedIDs(all)
+	e.Dropped = sortedIDs(takenOut)
+	return e
 }
 
 // sortedIDs are the sessions of the set, in the order of their ids, so what is reported of

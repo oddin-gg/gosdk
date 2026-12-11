@@ -141,8 +141,13 @@ type RequestEnd struct {
 	// Event says it was an event recovery, not the snapshot recovery of a producer.
 	Event     bool
 	Completed bool
-	// Sessions are the sessions that awaited it when it ended, in the order of their ids.
+	// Sessions are the sessions that awaited it when it ended, and those taken out of it
+	// before, in the order of their ids.
 	Sessions []uuid.UUID
+	// Dropped are the sessions among them that were taken out of the recovery because they
+	// dropped a message of it (the producer was disabled while it arrived): they are told it
+	// failed for them, whatever its outcome for the others.
+	Dropped []uuid.UUID
 }
 
 // snapshotRequest is one recovery request.
