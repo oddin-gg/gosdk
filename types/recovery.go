@@ -107,6 +107,8 @@ const (
 	// RecoveryMarkerFailed: the recovery ended without reaching the session (refused
 	// by the API, timed out, given up or lost with a queue). Its replay messages that
 	// came are not the whole of what was asked for; the SDK asks again where it can.
+	// More replay messages of it may still arrive after this marker, as ordinary
+	// messages carrying its RequestID.
 	RecoveryMarkerFailed
 )
 
@@ -127,6 +129,12 @@ func (o RecoveryMarkerOutcome) String() string {
 // WithRecoveryMarkers(true). It comes after every replay message of the recovery that
 // the session was handed, so a consumer reading Messages() in order knows the replay
 // is over for it when it reads the marker.
+//
+// That holds for a completed recovery. A failed marker says the SDK stopped waiting for the
+// recovery, not that the broker stopped sending it: replay messages of it that are
+// delivered afterwards are valid feed data, are not dropped, and arrive as ordinary
+// messages after the marker (they carry RequestID where the message type has one). The
+// recovery the SDK asks for next has its own marker, which comes after its own replay.
 type RecoveryMarker struct {
 	// Producer is the producer the recovery was for; nil when the SDK could not
 	// look it up.

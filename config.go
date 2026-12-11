@@ -449,6 +449,13 @@ func WithExtendedDataReporting(b bool) Option {
 // so a consumer that buffers live messages while a recovery runs can apply them when
 // it reads the marker, in the order of its own loop, without reading
 // Client.RecoveryEvents(). A subscription that did not await the recovery gets none.
+//
+// A completed marker says every replay message of the recovery that reached the session
+// has been handed over. A failed marker says the SDK stopped waiting for the recovery:
+// replay messages of it that the broker still delivers afterwards are valid feed data and
+// are not dropped, so they arrive as ordinary messages after the marker (they carry the
+// request id of the recovery where the message type has one), and the follow-up recovery
+// the SDK asks for has its own marker, which comes after its own replay.
 // Default false: Messages() carries nothing new.
 func WithRecoveryMarkers(b bool) Option {
 	return func(c *Config) { c.recoveryMarkers = b }

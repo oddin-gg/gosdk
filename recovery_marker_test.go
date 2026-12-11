@@ -1,6 +1,7 @@
 package gosdk
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -160,3 +161,50 @@ type recoveryTestProducer struct {
 }
 
 func (p recoveryTestProducer) ID() int { return p.id }
+
+// Pins the documented behaviour of a failed marker: it says the SDK stopped waiting for the
+// recovery, not that the broker stopped sending it. A replay message of it that is delivered
+// afterwards is not dropped; it arrives as an ordinary message after the marker, carrying
+// the request id, and the follow-up recovery's own marker comes after its own replay.
+func TestRecoveryMarker_LateReplayOfAFailedRecoveryArrivesAfterItsMarkerAndIsNotDropped(t *testing.T) {
+	o, l, c, sub := orderHarness(t, 8)
+	t0 := time.Unix(1_700_000_000, 0)
+	failed, followUp := 7, 8
+	o.processFeedMessage(t.Context(), oddsChangeFM(t0, &failed), types.AllMessageInterest, nil, false, nil, 0, 1)
+	c.onRequestEnd(endOf(failed, false, false, harnessSession))
+	// the broker still delivers replay of the failed request
+	o.processFeedMessage(t.Context(), oddsChangeFM(t0.Add(time.Second), &failed), types.AllMessageInterest, nil, false, nil, 0, 1)
+	// then the follow-up recovery: its replay, then its marker
+	o.processFeedMessage(t.Context(), oddsChangeFM(t0.Add(2*time.Second), &followUp), types.AllMessageInterest, nil, false, nil, 0, 1)
+	c.onRequestEnd(endOf(followUp, false, true, harnessSession))
+
+	got := make([]types.SessionMessage, 0, 5)
+	for len(got) < 5 {
+		got = append(got, readMessage(t, sub))
+	}
+	if !replayOf(got[0]) {
+		t.Fatalf("message 0 = %+v, want the replay of request %d", got[0], failed)
+	}
+	if m := got[1].RecoveryMarker; m == nil || m.RequestID != failed || m.Outcome != types.RecoveryMarkerFailed {
+		t.Fatalf("message 1 = %+v, want the failed marker of request %d", got[1], failed)
+	}
+	if !replayOf(got[2]) {
+		t.Fatalf("message 2 = %+v, want the late replay of request %d as an ordinary message", got[2], failed)
+	}
+	if !replayOf(got[3]) {
+		t.Fatalf("message 3 = %+v, want the replay of request %d", got[3], followUp)
+	}
+	// the three messages carried the ids the broker gave them: the late one the failed id
+	waitFor(t, func() bool { return len(l.of("processed")) == 3 }, "the processed facts of the three replay messages")
+	processed := l.of("processed")
+	ids := make([]int, 0, len(processed))
+	for _, e := range processed {
+		ids = append(ids, e.requestID)
+	}
+	if !slices.Equal(ids, []int{failed, failed, followUp}) {
+		t.Fatalf("request ids of the replay messages = %v, want %v", ids, []int{failed, failed, followUp})
+	}
+	if m := got[4].RecoveryMarker; m == nil || m.RequestID != followUp || m.Outcome != types.RecoveryMarkerCompleted {
+		t.Fatalf("message 4 = %+v, want the completed marker of request %d after its replay", got[4], followUp)
+	}
+}

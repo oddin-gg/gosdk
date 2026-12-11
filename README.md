@@ -847,7 +847,11 @@ channels, read independently, so the SDK orders what it publishes:
   event recovery, completed or failed) after every replay message of the recovery the
   subscription was handed, for every subscription that awaited it. A consumer that
   reads `Messages()` in order applies its buffered live messages when it reads the
-  marker. Off by default; nothing new is delivered then.
+  marker. A failed marker means the SDK stopped waiting for that recovery: replay
+  messages of it that the broker still delivers afterwards are not dropped, they arrive
+  as ordinary messages after the marker (carrying its request id where the message type
+  has one), and the follow-up recovery has its own marker after its own replay. Off by
+  default; nothing new is delivered then.
 - `RecoveryEvents()` no longer drops what matters: the statuses of one producer are
   coalesced (the latest is delivered), the completion of an event recovery is delivered
   (at most 4096 wait for a channel nobody reads; past that the oldest is dropped with a
