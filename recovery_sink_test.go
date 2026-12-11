@@ -66,7 +66,17 @@ func TestRecoverySink_UnreadCompletionsAreBoundedAndTheDropShowsInSeqAndTheLog(t
 	// queue holds up to the cap; 50 more drop the 50 oldest of those
 	const drops = 50
 	total := recoveryEventBuffer + 1 + maxPendingCompletions + drops
-	for i := 1; i <= total; i++ {
+	// first the buffer and the goroutine's hand are full: the queue goroutine moves events
+	// concurrently, so the rest is pushed only once it is blocked on the send
+	for i := 1; i <= recoveryEventBuffer+1; i++ {
+		c.onRecoveryMessage(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: i}})
+	}
+	waitFor(t, func() bool {
+		c.recvQueue.mu.Lock()
+		defer c.recvQueue.mu.Unlock()
+		return c.recvQueue.seq == uint64(recoveryEventBuffer+1) && len(c.recvQueue.items) == 0
+	}, "the queue goroutine to be blocked on a full buffer with the next event in hand")
+	for i := recoveryEventBuffer + 2; i <= total; i++ {
 		c.onRecoveryMessage(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: i}})
 	}
 	c.recvQueue.mu.Lock()
