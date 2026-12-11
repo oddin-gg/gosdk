@@ -25,14 +25,14 @@ import (
 // public buffer; see machine.snapshotComplete).
 type completingProcessor struct {
 	*factLog
-	out chan<- types.RecoveryMessage
+	out func(types.RecoveryMessage)
 }
 
 func (p completingProcessor) OnSnapshotCompleteReceived(ctx context.Context, s uuid.UUID, prod, req int, taken recovery.Stamp) error {
 	if err := p.factLog.OnSnapshotCompleteReceived(ctx, s, prod, req, taken); err != nil {
 		return err
 	}
-	p.out <- types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: req}}
+	p.out(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: req}})
 	return nil
 }
 
@@ -70,9 +70,7 @@ func (fakeStatus) ProducerStatusReason() types.ProducerStatusReason { return 0 }
 func orderHarness(t *testing.T, buffer int) (*oddsFeedSessionImpl, *factLog, *Client, *Subscription) {
 	t.Helper()
 	l := &factLog{}
-	rec := make(chan types.RecoveryMessage, 1024)
 	o := factSession(l, &stepClock{})
-	o.recoveryMessageProcessor = completingProcessor{factLog: l, out: rec}
 	o.msgCh = make(chan sessionEnvelope) // as in production: a rendezvous with the pump
 	c := &Client{
 		subs:       map[uuid.UUID]*Subscription{},
@@ -94,12 +92,8 @@ func orderHarness(t *testing.T, buffer int) (*oddsFeedSessionImpl, *factLog, *Cl
 	c.subs[sub.id] = sub
 	c.wg.Add(1)
 	go c.pumpSubscription(sub)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); c.pumpRecovery(ctx, rec) }()
+	o.recoveryMessageProcessor = completingProcessor{factLog: l, out: c.onRecoveryMessage}
 	t.Cleanup(func() {
-		cancel()
-		<-done
 		close(sub.pumpStop)
 		<-sub.pumpDone
 	})

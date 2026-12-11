@@ -302,6 +302,8 @@ type Client struct {
 	// Stored as UnixNano to allow lock-free CompareAndSwap-based gating.
 	lastDropWarnConn atomic.Int64
 	lastDropWarnAPI  atomic.Int64
+	// lastDropWarnRecovery throttles the warning of a dropped completion.
+	lastDropWarnRecovery atomic.Int64
 }
 
 // RecoveryEventKind discriminates the populated payload on a
@@ -347,8 +349,10 @@ type RecoveryEvent struct {
 	At             time.Time
 	// Seq numbers the events of the client in the order they are delivered:
 	// the first is 1, and each next one is one more. The channel is not lossy for
-	// what matters (see RecoveryEvents), so a gap in Seq is never expected; a
-	// consumer that sees one knows an event did not reach it.
+	// what matters (see RecoveryEvents), so a gap in Seq is not expected in normal
+	// operation; a consumer that sees one knows an event-recovery completion was
+	// dropped because RecoveryEvents() was not read (see RecoveryEvents). A status
+	// that was replaced by a newer one of the same producer is not a gap.
 	Seq uint64
 }
 
@@ -370,6 +374,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		closed:     make(chan struct{}),
 	}
 	c.mode = modeNew
+	c.recvQueue.onDrop = c.warnRecoveryDrop
 	c.connectState.Store(int32(ConnectionStateNotConnected))
 
 	// Construction-lifetime ctx (see field doc): survives the caller's
@@ -1189,8 +1194,9 @@ func (c *Client) ensureNormal(ctx context.Context) (rt runtime, err error) {
 		return runtime{}, err
 	}
 
-	// internalCtx is the lifetime ctx for the pumpRecovery goroutine
-	// and is cancelled on Close (via internalCancel). It's NOT given
+	// The attempt's internal ctx (its cancel is published as internalCancel and
+	// run on Close; nothing runs on it since the recovery manager hands its messages to
+	// a sink, see newRecoveryManager). It's NOT given
 	// to recoveryManager.Open — Open derives its own actor lifecycle
 	// ctx internally and uses the user-bounded ctx for its bootstrap
 	// HTTP fetch (active-producer list). Pre-fix this same internal
@@ -1204,7 +1210,7 @@ func (c *Client) ensureNormal(ctx context.Context) (rt runtime, err error) {
 	// ownership defer releases the ctx on every path that does NOT
 	// publish it (failure paths, Close-raced tail); publication
 	// transfers ownership to runShutdown.
-	internalCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	_, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	cancelPublished := false
 	defer func() {
 		if !cancelPublished {
@@ -1213,7 +1219,9 @@ func (c *Client) ensureNormal(ctx context.Context) (rt runtime, err error) {
 	}()
 
 	rmgr := c.recoveryManager.Load()
-	recoveryCh, recErr := rmgr.Open(ctx)
+	// the manager hands its messages to c.onRecoveryMessage (see newRecoveryManager), so
+	// the channel Open returns stays empty and nothing reads it
+	_, recErr := rmgr.Open(ctx)
 	if recErr != nil {
 		// AMQP is up; rollback the normal-only pieces. When
 		// priorMode == modeBrokerOnly, rmq is preserved so existing
@@ -1275,7 +1283,6 @@ func (c *Client) ensureNormal(ctx context.Context) (rt runtime, err error) {
 				runAck(env.ack)
 			}
 		})
-		c.wg.Go(func() { c.pumpRecovery(internalCtx, recoveryCh) })
 		c.setMode(modeNormalReady)
 	}
 	rt = c.snapshotRuntime()
@@ -2026,6 +2033,7 @@ func (c *Client) subOfSession(id uuid.UUID) *Subscription {
 func (c *Client) newRecoveryManager() *recovery.Manager {
 	m := recovery.NewManager(c.cfgAdpt, c.producerManager, c.apiClient, c.logger, c.cfg.initialSnapshotTime)
 	m.SetRequestEndHandler(c.onRequestEnd)
+	m.SetRecoverySink(c.onRecoveryMessage)
 	return m
 }
 
@@ -2117,32 +2125,26 @@ func (c *Client) settleAck(sub *Subscription, ack func()) bool {
 	}
 }
 
-func (c *Client) pumpRecovery(ctx context.Context, in <-chan types.RecoveryMessage) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case msg, ok := <-in:
-			if !ok {
-				return
-			}
-			ev := RecoveryEvent{
-				ProducerStatus: msg.ProducerStatus,
-				EventRecovery:  msg.EventRecoveryMessage,
-				At:             time.Now(),
-			}
-			// types.RecoveryMessage uses interface fields so the
-			// EventRecoveryMessage interface is the only nil-detectable
-			// discriminator on the wire. Translate to an explicit Kind
-			// at the public boundary.
-			if msg.EventRecoveryMessage != nil {
-				ev.Kind = RecoveryEventKindEventRecovery
-			} else {
-				ev.Kind = RecoveryEventKindProducerStatus
-			}
-			c.pushRecovery(ev)
-		}
+// onRecoveryMessage is the recovery manager's sink (see newRecoveryManager): it turns a
+// recovery message into the public event and queues it. It runs on the recovery's goroutine
+// and never blocks: the queue coalesces statuses and keeps completions (see recoveryQueue),
+// so no bounded drop-oldest hop sits between the recovery and RecoveryEvents().
+func (c *Client) onRecoveryMessage(msg types.RecoveryMessage) {
+	ev := RecoveryEvent{
+		ProducerStatus: msg.ProducerStatus,
+		EventRecovery:  msg.EventRecoveryMessage,
+		At:             time.Now(),
 	}
+	// types.RecoveryMessage uses interface fields so the
+	// EventRecoveryMessage interface is the only nil-detectable
+	// discriminator on the wire. Translate to an explicit Kind
+	// at the public boundary.
+	if msg.EventRecoveryMessage != nil {
+		ev.Kind = RecoveryEventKindEventRecovery
+	} else {
+		ev.Kind = RecoveryEventKindProducerStatus
+	}
+	c.pushRecovery(ev)
 }
 
 // pushDropOldest is the generic lossy-push primitive: try push; on
@@ -2209,6 +2211,19 @@ func (c *Client) pushRecovery(ev RecoveryEvent) {
 		return
 	}
 	c.recvQueue.push(ev, c.recvEvents)
+}
+
+// warnRecoveryDrop is told that RecoveryEvents() was left unread so long that the oldest
+// waiting event-recovery completion was dropped (see recoveryQueue): one throttled WARN, and
+// the Seq of the events that follow skips its number.
+func (c *Client) warnRecoveryDrop(int) {
+	now := time.Now().UnixNano()
+	prev := c.lastDropWarnRecovery.Load()
+	if now-prev >= int64(dropWarnInterval) && c.lastDropWarnRecovery.CompareAndSwap(prev, now) {
+		c.logger.WithField("channel", "recovery").
+			WithField("capacity", maxPendingCompletions).
+			Warn("RecoveryEvents() is not being read; dropped the oldest event-recovery completion (Seq skips it); the recovery handle still ends")
+	}
 }
 
 func (c *Client) emitConn(kind ConnectionEventKind, err error) {
@@ -2442,9 +2457,14 @@ func (c *Client) ConnectionEvents() <-chan ConnectionEvent { return c.connEvents
 // What matters is not dropped when the consumer is slow. The status of a producer
 // is coalesced: of the statuses of one producer that wait to be read only the
 // latest is delivered, so the last status read is always the producer's current
-// one. The completion of an event recovery is always delivered. Every event
-// carries Seq, which rises by one with each event delivered, so a gap would show
-// a loss.
+// one, and no stage between the recovery and the channel drops anything. The
+// completion of an event recovery is delivered too, with one bound: if the channel
+// is not read at all, at most 4096 completions wait for it; beyond that the OLDEST
+// waiting completion is dropped, never silently: a WARN is logged (throttled),
+// and Seq skips the dropped event's number, so a consumer that reads again sees the
+// gap. The Done() of an event recovery's handle ends whatever becomes of the event on
+// this channel, so the channel is not the only source of the outcome. Every event
+// carries Seq, which rises by one with each event delivered.
 //
 // Ordering against Subscription.Messages(): an event is published only after every
 // session that awaited the recovery has admitted all the replay messages of the

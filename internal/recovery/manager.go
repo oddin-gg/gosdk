@@ -177,6 +177,10 @@ type Manager struct {
 	// requestEnd is told the end of every recovery that sessions awaited.
 	requestEnd atomic.Pointer[func(RequestEnd)]
 
+	// sink, when set, takes every recovery message in place of the bounded
+	// channel Open returns: nothing is dropped between the actor and the sink.
+	sink atomic.Pointer[func(types.RecoveryMessage)]
+
 	// slowProcessingThrottle bounds the "processing message took more
 	// than 1s" warn: a stalled consumer or a slow dependency makes every
 	// message slow, which used to mean one line per message.
@@ -877,6 +881,13 @@ func (m *Manager) emitRecoveryMessage(msg types.RecoveryMessage) {
 		return
 	}
 
+	// With a sink the message goes there, in order and whole: no drop-oldest hop between
+	// the actor and whoever publishes it (see SetRecoverySink).
+	if h := m.sink.Load(); h != nil {
+		(*h)(msg)
+		return
+	}
+
 	select {
 	case out <- msg:
 		return
@@ -891,6 +902,36 @@ func (m *Manager) emitRecoveryMessage(msg types.RecoveryMessage) {
 	case out <- msg:
 	default:
 	}
+}
+
+// SetRecoverySink makes the manager hand every recovery message (a producer status, an
+// event recovery completion) to h, in the order the recovery published them, instead of
+// to the 1,024-entry drop-oldest channel Open returns, which then carries nothing. h runs
+// on the recovery's goroutine under the manager's emit lock and MUST NOT block: whoever
+// sets it owns what a slow reader may lose (the client's queue never drops a status or
+// a completion silently). Set it before Open; nil for none.
+func (m *Manager) SetRecoverySink(h func(types.RecoveryMessage)) {
+	if h == nil {
+		m.sink.Store(nil)
+		return
+	}
+	m.sink.Store(&h)
+}
+
+// RecoverySink is the sink set with SetRecoverySink, nil for none.
+func (m *Manager) RecoverySink() func(types.RecoveryMessage) {
+	if h := m.sink.Load(); h != nil {
+		return *h
+	}
+	return nil
+}
+
+// RequestEndHandler is the handler set with SetRequestEndHandler, nil for none.
+func (m *Manager) RequestEndHandler() func(RequestEnd) {
+	if h := m.requestEnd.Load(); h != nil {
+		return *h
+	}
+	return nil
 }
 
 // SetRequestEndHandler sets what is told the end of every recovery that sessions awaited

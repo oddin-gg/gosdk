@@ -1388,3 +1388,45 @@ func TestManager_ASessionOpenedLaterKeepsUpAProducerLearnedAfterTheStart(t *test
 		t.Fatalf("snapshot recoveries = %d, want the first alone", got)
 	}
 }
+
+// With a sink set the manager hands every message to it, in order, however many: the
+// 1,024-entry drop-oldest channel is not in the way, so nothing is lost before the sink.
+func TestManager_SinkTakesEveryMessageInOrderWithoutTheBoundedChannel(t *testing.T) {
+	r := newRig(t)
+	var mu sync.Mutex
+	var got []int
+	r.mgr.SetRecoverySink(func(m types.RecoveryMessage) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, m.EventRecoveryMessage.RequestID())
+	})
+	r.open()
+	const burst = 3 * 1024
+	for i := range burst {
+		r.mgr.emitRecoveryMessage(types.RecoveryMessage{EventRecoveryMessage: &eventRecoveryMessageImpl{requestID: i + 1}})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != burst {
+		t.Fatalf("the sink took %d of %d", len(got), burst)
+	}
+	for i, id := range got {
+		if id != i+1 {
+			t.Fatalf("message %d is request %d: out of order", i, id)
+		}
+	}
+	if n := len(r.streamed()); n != 0 {
+		t.Fatalf("%d messages on the channel although a sink is set", n)
+	}
+}
+
+// Without a sink the channel is used, as before.
+func TestManager_WithoutASinkTheChannelCarriesTheMessages(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	r.mgr.emitRecoveryMessage(types.RecoveryMessage{EventRecoveryMessage: &eventRecoveryMessageImpl{requestID: 5}})
+	r.collect()
+	if n := len(r.streamed()); n != 1 {
+		t.Fatalf("%d messages on the channel, want 1", n)
+	}
+}

@@ -849,8 +849,10 @@ channels, read independently, so the SDK orders what it publishes:
   reads `Messages()` in order applies its buffered live messages when it reads the
   marker. Off by default; nothing new is delivered then.
 - `RecoveryEvents()` no longer drops what matters: the statuses of one producer are
-  coalesced (the latest is delivered), the completion of an event recovery is always
-  delivered, and `RecoveryEvent.Seq` rises by one with every event.
+  coalesced (the latest is delivered), the completion of an event recovery is delivered
+  (at most 4096 wait for a channel nobody reads; past that the oldest is dropped with a
+  throttled WARN and a gap in `Seq`, never silently), and `RecoveryEvent.Seq` rises by
+  one with every event.
 
 ### Recovery behaviour changes
 
@@ -863,8 +865,9 @@ What a client that relied on the earlier behaviour will see differently:
   come up later.
 - **`RecoveryEvents()` is not lossy for statuses and completions.** Was: drop-oldest
   when 1024 events waited, which could drop a producer coming back up. Is: the
-  statuses of a producer are coalesced and the completions kept; `Seq` numbers the
-  events.
+  statuses of a producer are coalesced and the completions kept (4096 at most while
+  nobody reads; the oldest beyond that is dropped with a WARN and a gap in `Seq`);
+  `Seq` numbers the events.
 - **Completion needs every subscription.** Was: the first `snapshot_complete` of the
   request (one per scope for a live-only or prematch-only subscription) completed
   it, and a client's `SystemAliveOnly` subscription could complete it alone. Is:

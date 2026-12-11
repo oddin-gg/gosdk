@@ -11,21 +11,37 @@ import (
 //   - a producer status replaces the status of the same producer that is still
 //     waiting, so the latest status of a producer is always delivered, and an
 //     outdated one never is;
-//   - an event recovery completion always waits for its turn. The number of them
-//     is bounded by the requests the recovery lets out.
+//   - an event recovery completion waits for its turn. At most maxPendingCompletions
+//     of them wait for the consumer: past that the OLDEST waiting completion is
+//     dropped, never silently: Seq skips its number (a gap the consumer sees), and
+//     onDrop is told. A consumer that never reads RecoveryEvents() cannot make the
+//     client's memory grow without bound this way; the handle of an event recovery
+//     still ends on its own, so the channel is not the only source of the outcome.
 //
 // A goroutine runs only while something waits: it hands the events over in order,
 // blocking on the channel when the consumer is behind, and stamps each with the
 // next sequence number. The zero value is ready to use.
 type recoveryQueue struct {
-	mu      sync.Mutex
-	items   []RecoveryEvent
+	mu    sync.Mutex
+	items []RecoveryEvent
+	// completions is how many of items are completions.
+	completions int
+	// maxCompletions is the cap on waiting completions; zero means maxPendingCompletions.
+	maxCompletions int
+	// onDrop is told, outside the lock, how many completions a push dropped (always 1).
+	onDrop  func(dropped int)
 	running bool
 	stopped bool
 	stop    chan struct{}
 	seq     uint64
 	wg      sync.WaitGroup
 }
+
+// maxPendingCompletions is the number of event-recovery completions that may wait
+// for a consumer that does not read RecoveryEvents(). A completion is a few words, so
+// the cap holds the memory of an unread channel to a fixed, small size, and it is far
+// above what a consumer that reads, however slowly, ever leaves waiting.
+const maxPendingCompletions = 4096
 
 // stopCh is closed by close; created on first use so the zero value works.
 // Called with mu held.
@@ -40,10 +56,19 @@ func (q *recoveryQueue) stopCh() chan struct{} {
 // producer still waiting: it goes to the back of the queue, behind what happened
 // before it.
 func (q *recoveryQueue) push(ev RecoveryEvent, out chan<- RecoveryEvent) {
+	dropped := q.add(ev, out)
+	if dropped && q.onDrop != nil {
+		q.onDrop(1)
+	}
+}
+
+// add queues ev and starts the goroutine when it is not running; it reports whether the
+// oldest waiting completion had to be dropped for it.
+func (q *recoveryQueue) add(ev RecoveryEvent, out chan<- RecoveryEvent) (dropped bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.stopped {
-		return
+		return false
 	}
 	if ev.Kind == RecoveryEventKindProducerStatus {
 		if id, ok := statusProducerID(ev); ok {
@@ -53,14 +78,30 @@ func (q *recoveryQueue) push(ev RecoveryEvent, out chan<- RecoveryEvent) {
 			})
 		}
 	}
+	if ev.Kind == RecoveryEventKindEventRecovery {
+		limit := q.maxCompletions
+		if limit <= 0 {
+			limit = maxPendingCompletions
+		}
+		if q.completions >= limit {
+			if i := slices.IndexFunc(q.items, func(w RecoveryEvent) bool { return w.Kind == RecoveryEventKindEventRecovery }); i >= 0 {
+				q.items = slices.Delete(q.items, i, i+1)
+				q.completions--
+				q.seq++ // its number is never delivered: the consumer sees the gap
+				dropped = true
+			}
+		}
+		q.completions++
+	}
 	q.items = append(q.items, ev)
 	if q.running {
-		return
+		return dropped
 	}
 	q.running = true
 	q.wg.Add(1)
 	stop := q.stopCh()
 	go q.drain(out, stop)
+	return dropped
 }
 
 // drain hands the queued events to out, in order, until the queue is empty or the
@@ -75,6 +116,9 @@ func (q *recoveryQueue) drain(out chan<- RecoveryEvent, stop <-chan struct{}) {
 			return
 		}
 		ev := q.items[0]
+		if ev.Kind == RecoveryEventKindEventRecovery {
+			q.completions--
+		}
 		q.items[0] = RecoveryEvent{}
 		q.items = q.items[1:]
 		q.seq++
@@ -97,6 +141,8 @@ func (q *recoveryQueue) close() {
 	q.mu.Lock()
 	if !q.stopped {
 		q.stopped = true
+		// nothing is delivered after the close: what waits is released, not kept alive
+		q.items, q.completions = nil, 0
 		close(q.stopCh())
 	}
 	q.mu.Unlock()

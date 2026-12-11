@@ -164,3 +164,91 @@ func (q *recoveryQueue) handedOne() bool {
 	defer q.mu.Unlock()
 	return q.seq >= 1
 }
+
+// With nobody reading, completions past the cap drop the OLDEST one, never silently: Seq
+// skips its number, and onDrop is told. Statuses are never dropped.
+func TestRecoveryQueue_CompletionCapDropsTheOldestAndSeqShowsTheGap(t *testing.T) {
+	var q recoveryQueue
+	q.maxCompletions = 3
+	drops := 0
+	q.onDrop = func(n int) { drops += n }
+	out := make(chan RecoveryEvent) // nobody reads: everything waits
+	t.Cleanup(q.close)
+
+	q.push(completionEvent(1), out) // in the goroutine's hand: no longer waiting
+	waitFor(t, q.handedOne, "the goroutine to take the first completion")
+	for i := 2; i <= 6; i++ { // 5 waiting completions against a cap of 3: 2 and 3 go
+		q.push(completionEvent(i), out)
+	}
+	q.push(statusEvent(1, false), out)
+	if drops != 2 {
+		t.Fatalf("onDrop told of %d drops, want 2", drops)
+	}
+	wantReq := []int{1, 4, 5, 6}
+	var seqs []uint64
+	for _, w := range wantReq {
+		ev := recv(t, out)
+		if ev.EventRecovery.RequestID() != w {
+			t.Fatalf("completion %d, want %d", ev.EventRecovery.RequestID(), w)
+		}
+		seqs = append(seqs, ev.Seq)
+	}
+	// the drops bump the counter when they happen, so the first delivered after them
+	// jumps over two numbers
+	if seqs[0] != 1 || seqs[1] != 4 || seqs[2] != 5 || seqs[3] != 6 {
+		t.Fatalf("Seq = %v, want a gap of 2 after the first", seqs)
+	}
+	if ev := recv(t, out); ev.Kind != RecoveryEventKindProducerStatus || ev.Seq != 7 {
+		t.Fatalf("status %+v, want the status kept, Seq 7", ev)
+	}
+}
+
+// The cap counts waiting completions only: statuses do not use it, and what was read frees
+// room.
+func TestRecoveryQueue_CompletionCapCountsOnlyWaitingCompletions(t *testing.T) {
+	var q recoveryQueue
+	q.maxCompletions = 2
+	drops := 0
+	q.onDrop = func(n int) { drops += n }
+	out := make(chan RecoveryEvent)
+	t.Cleanup(q.close)
+	for i := range 50 {
+		q.push(statusEvent(i, true), out)
+	}
+	q.push(completionEvent(1), out)
+	q.push(completionEvent(2), out)
+	if drops != 0 {
+		t.Fatalf("%d drops with statuses and two completions against a cap of 2", drops)
+	}
+	for range 52 { // 50 statuses + 2 completions
+		recv(t, out)
+	}
+	q.push(completionEvent(3), out)
+	q.push(completionEvent(4), out)
+	if drops != 0 {
+		t.Fatalf("%d drops after the queue was read empty", drops)
+	}
+}
+
+// Closing releases what waits, and a push after it is not kept.
+func TestRecoveryQueue_CloseClearsWhatWaits(t *testing.T) {
+	var q recoveryQueue
+	out := make(chan RecoveryEvent)
+	for i := range 10 {
+		q.push(completionEvent(i), out)
+	}
+	q.close()
+	q.mu.Lock()
+	n, c := len(q.items), q.completions
+	q.mu.Unlock()
+	if n != 0 || c != 0 {
+		t.Fatalf("%d items, %d completions kept after close", n, c)
+	}
+	q.push(completionEvent(99), out)
+	q.mu.Lock()
+	n = len(q.items)
+	q.mu.Unlock()
+	if n != 0 {
+		t.Fatal("a push after close was kept")
+	}
+}
