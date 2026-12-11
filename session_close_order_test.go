@@ -36,6 +36,10 @@ func (p *closeOrderProcessor) OnSnapshotCompleteReceived(context.Context, uuid.U
 	return nil
 }
 
+func (p *closeOrderProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
 func (p *closeOrderProcessor) OnFeedSessionGone(uuid.UUID) {
 	p.record("gone")
 	close(p.goneTaken)

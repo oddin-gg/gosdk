@@ -465,8 +465,21 @@ func (f *feed) sessionAlive(n, p int) {
 	f.m.sessionAlive(sid(n), f.gen(n), p, f.now(), f.now(), f.stamp(), true, false)
 }
 
+// snapshotComplete is a session taking the marker and, at once, settling through it (nothing
+// of its own was waiting in its subscription's hand-over).
 func (f *feed) snapshotComplete(n, p, requestID int) {
+	f.snapshotCompleteReceived(n, p, requestID)
+	f.markerSettled(n, p, requestID)
+}
+
+// snapshotCompleteReceived is only the receipt of the marker.
+func (f *feed) snapshotCompleteReceived(n, p, requestID int) {
 	f.m.snapshotComplete(sid(n), p, requestID, f.stamp())
+}
+
+// markerSettled is a session having settled through the marker of the request.
+func (f *feed) markerSettled(n, p, requestID int) {
+	f.m.markerSettled(sid(n), p, requestID)
 }
 
 func (f *feed) resume(p int) (time.Time, bool) {

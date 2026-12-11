@@ -38,6 +38,11 @@ func (d DummyManager) OnSnapshotCompleteReceived(ctx context.Context, session uu
 	return nil
 }
 
+// OnSnapshotCompleteSettled ...
+func (d DummyManager) OnSnapshotCompleteSettled(ctx context.Context, session uuid.UUID, producerID int, requestID int) error {
+	return nil
+}
+
 // OnMessageProcessed ...
 func (d DummyManager) OnMessageProcessed(uuid.UUID, int, time.Time, Stamp, uint64, int) {}
 

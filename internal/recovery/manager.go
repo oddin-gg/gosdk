@@ -706,6 +706,20 @@ func (m *Manager) OnSnapshotCompleteReceived(_ context.Context, session uuid.UUI
 	return a.onSnapshotComplete(session, producerID, requestID, taken)
 }
 
+// OnSnapshotCompleteSettled tells the actor that a session has settled through the
+// snapshot_complete it took: every message the session handed to its subscription before it
+// is admitted to the subscription's buffer. The recovery the marker ends completes, and the
+// producer comes up, only when every awaited session has taken the marker (the receipt,
+// OnSnapshotCompleteReceived) and settled through it. It is a correctness event like the
+// receipt; a non-nil error says the manager is closed.
+func (m *Manager) OnSnapshotCompleteSettled(_ context.Context, session uuid.UUID, producerID int, requestID int) error {
+	a := m.actor()
+	if a == nil {
+		return ErrManagerClosed
+	}
+	return a.onMarkerSettled(session, producerID, requestID)
+}
+
 // --- Synchronous commands ---
 
 // InitiateEventOddsRecoveryHandle is the handle-returning variant.

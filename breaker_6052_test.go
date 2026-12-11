@@ -13,6 +13,13 @@ import (
 	"github.com/oddin-gg/gosdk/types"
 )
 
+// handedAtLeast reports whether the gate has registered at least n hand-overs, under its mutex.
+func (g *completionGate) handedAtLeast(n uint64) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.handed >= n
+}
+
 // Breaker cases for the recovery ordering: the gate, the markers, the recovery queue.
 
 // failingBuilder cannot build a message: the session emits an unparsable one.
@@ -38,8 +45,9 @@ func TestBreaker_UnparsableReplayMessageHoldsTheSnapshotComplete(t *testing.T) {
 	req := 7
 	o.processFeedMessage(t.Context(), oddsChangeFM(t0.Add(time.Second), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
 	takeSnapshotComplete(t, o, req)
-	if n := len(l.of("snapshot-complete")); n != 0 {
-		t.Fatalf("snapshot_complete admitted to recovery (%d) while the unparsable replay message is not in Messages(): buffer holds %d", n, len(sub.Messages()))
+	time.Sleep(30 * time.Millisecond)
+	if n := len(l.of("snapshot-settled")); n != 0 {
+		t.Fatalf("settled through the snapshot_complete (%d) while the unparsable replay message is not in Messages(): buffer holds %d", n, len(sub.Messages()))
 	}
 }
 
@@ -58,10 +66,10 @@ func TestBreaker_FailedMarkerDoesNotOvertakeAReplayMessageWaitingForThePump(t *t
 			o.processFeedMessage(t.Context(), oddsChangeFM(t0.Add(2*time.Second), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
 			close(sent)
 		}()
-		for o.unsettled.Load() < 2 { // the waiting one is counted just before its hand-over blocks
+		// the third message is registered with the gate (under its mutex) before the end is told
+		for !o.gate.handedAtLeast(3) {
 			goruntime.Gosched()
 		}
-		goruntime.Gosched()
 		c.onRequestEnd(endOf(req, false, false, harnessSession))
 		var got []types.SessionMessage
 		for len(got) < 4 {
@@ -86,8 +94,9 @@ func TestBreaker_PumpStoppedWithTheReplayUnadmittedNeverAdmitsTheSnapshotComplet
 	sub.stopPump()
 	<-sub.pumpDone
 	sub.pumpStop = make(chan struct{}) // the harness cleanup closes it again
-	if n := len(l.of("snapshot-complete")); n != 0 {
-		t.Fatalf("snapshot_complete admitted (%d) although the replay message was never admitted", n)
+	time.Sleep(30 * time.Millisecond)
+	if n := len(l.of("snapshot-settled")); n != 0 {
+		t.Fatalf("settled (%d) although the replay message was never admitted", n)
 	}
 	if _, ok := <-sub.messages; !ok {
 		t.Fatal("buffer closed with the filler lost")
@@ -123,7 +132,7 @@ func TestBreaker_GateOrderUnderConcurrencyAndASlowConsumer(t *testing.T) {
 		takeSnapshotComplete(t, o, round)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for len(l.of("snapshot-complete")) < 150 && time.Now().Before(deadline) {
+	for len(l.of("snapshot-settled")) < 150 && time.Now().Before(deadline) {
 		goruntime.Gosched()
 	}
 	processed := map[int]int{}
@@ -131,14 +140,14 @@ func TestBreaker_GateOrderUnderConcurrencyAndASlowConsumer(t *testing.T) {
 		switch e.kind {
 		case "processed":
 			processed[e.requestID]++
-		case "snapshot-complete":
+		case "snapshot-settled":
 			if processed[e.requestID] != 3 {
-				t.Fatalf("snapshot_complete of %d posted after %d of its 3 replay messages settled", e.requestID, processed[e.requestID])
+				t.Fatalf("settlement through the snapshot_complete of %d posted after %d of its 3 replay messages settled", e.requestID, processed[e.requestID])
 			}
 		}
 	}
-	if n := len(l.of("snapshot-complete")); n != 150 {
-		t.Fatalf("%d snapshot_completes admitted, want 150", n)
+	if n := len(l.of("snapshot-settled")); n != 150 {
+		t.Fatalf("%d settlements, want 150", n)
 	}
 }
 

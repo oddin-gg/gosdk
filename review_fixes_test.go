@@ -350,6 +350,10 @@ func (r *recordingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context,
 	return nil
 }
 
+func (r *recordingRecoveryProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
 func (r *recordingRecoveryProcessor) OnFeedChannelLost(uuid.UUID, uint64)                  {}
 func (r *recordingRecoveryProcessor) OnFeedChannelRestored(uuid.UUID, uint64)              {}
 func (r *recordingRecoveryProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter) {}
@@ -538,6 +542,10 @@ func (noopRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recove
 }
 func (noopRecoveryProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (noopRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+	return nil
+}
+
+func (noopRecoveryProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
 	return nil
 }
 
@@ -1781,6 +1789,10 @@ func (c *countingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp,
 }
 func (*countingRecoveryProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
 func (c *countingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+	return nil
+}
+
+func (c *countingRecoveryProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
 	return nil
 }
 

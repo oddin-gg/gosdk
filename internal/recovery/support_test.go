@@ -517,8 +517,18 @@ func (r *rig) processed(session uuid.UUID, producerID int) time.Time {
 	return now.Wall()
 }
 
-// snapshotComplete is the session taking the snapshot_complete of the request.
+// snapshotComplete is the session taking the snapshot_complete of the request and settling
+// through it at once.
 func (r *rig) snapshotComplete(session uuid.UUID, producerID, requestID int) {
+	r.t.Helper()
+	r.snapshotCompleteReceived(session, producerID, requestID)
+	if err := r.mgr.OnSnapshotCompleteSettled(r.t.Context(), session, producerID, requestID); err != nil {
+		r.t.Fatalf("OnSnapshotCompleteSettled: %v", err)
+	}
+}
+
+// snapshotCompleteReceived is only the receipt of the marker.
+func (r *rig) snapshotCompleteReceived(session uuid.UUID, producerID, requestID int) {
 	r.t.Helper()
 	if err := r.mgr.OnSnapshotCompleteReceived(r.t.Context(), session, producerID, requestID, r.clock.Now()); err != nil {
 		r.t.Fatalf("OnSnapshotCompleteReceived: %v", err)

@@ -62,6 +62,10 @@ func (*sessionHookRecorder) OnSnapshotCompleteReceived(context.Context, uuid.UUI
 	return nil
 }
 
+func (*sessionHookRecorder) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
 // openFailing opens a session whose channel consumer cannot get a channel
 // (the context is already done, so no broker is needed) and returns the
 // session id with the error of Open.

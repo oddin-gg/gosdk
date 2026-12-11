@@ -215,6 +215,8 @@ func (c *callLog) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, in
 	return nil
 }
 
+func (c *callLog) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error { return nil }
+
 // Everything else of a disabled producer is dropped and acked, nothing told to the recovery of
 // its status: the machine ignores the alives of a disabled producer, and a lane whose checkpoint
 // stays where it was only makes the recovery after enabling start earlier. The alive of the

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/oddin-gg/gosdk/internal/api"
+	"github.com/oddin-gg/gosdk/internal/config"
 	"github.com/oddin-gg/gosdk/internal/feed"
 	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
 	log "github.com/oddin-gg/gosdk/internal/log"
@@ -79,7 +80,19 @@ type disabledProducerFixture struct {
 
 func newDisabledProducerFixture(t *testing.T) *disabledProducerFixture {
 	t.Helper()
-	cfg := &fakeOFC{}
+	return newProducerFixtureCfg(t, &fakeOFC{})
+}
+
+// shortDeadlineOFC is fakeOFC with a snapshot-complete deadline of its own.
+type shortDeadlineOFC struct {
+	fakeOFC
+	deadline time.Duration
+}
+
+func (c *shortDeadlineOFC) SnapshotCompleteDeadline() time.Duration { return c.deadline }
+
+func newProducerFixtureCfg(t *testing.T, cfg config.Config) *disabledProducerFixture {
+	t.Helper()
 	api0 := newRecoveryAPI(t)
 	apiClient := api.New(cfg)
 	apiClient.SetHTTPClient(newTestHTTPClient(api0.srv))
@@ -162,9 +175,8 @@ func TestSession_DisabledMarkerTakesTheSessionOutOfTheRecoveryAndAReplacementBri
 	if !f.isDown() {
 		t.Fatal("the producer is up before the replacement recovery completed")
 	}
-	if err := f.mgr.OnSnapshotCompleteReceived(t.Context(), f.o.sessionID, 1, second, f.o.stamp()); err != nil {
-		t.Fatalf("complete: %v", err)
-	}
+	// through the session: the receipt, then the settlement from its worker
+	f.sendMessage(t, &feedXML.SnapshotComplete{ProductID: 1, RequestID: second})
 	waitUntil(t, "the producer up", func() bool { return !f.isDown() })
 }
 
@@ -185,9 +197,8 @@ func TestSession_RecoveryMessageDroppedWhileDisabledAndMarkerAfterEnablingDoesNo
 	if !f.isDown() {
 		t.Fatal("the producer is up on a recovery whose messages were dropped")
 	}
-	if err := f.mgr.OnSnapshotCompleteReceived(t.Context(), f.o.sessionID, 1, second, f.o.stamp()); err != nil {
-		t.Fatalf("complete: %v", err)
-	}
+	// through the session: the receipt, then the settlement from its worker
+	f.sendMessage(t, &feedXML.SnapshotComplete{ProductID: 1, RequestID: second})
 	waitUntil(t, "the producer up", func() bool { return !f.isDown() })
 }
 
@@ -208,5 +219,39 @@ func TestSession_DisabledMarkerAndNoEnablingAsksForNothingAndLeavesTheProducerDo
 	}
 	if !f.isDown() {
 		t.Fatal("the producer is up though it was never recovered")
+	}
+}
+
+// A consumer that is blocked (the subscription pump does not settle the replay message) for
+// longer than the snapshot-complete deadline must not make the recovery look lost: the
+// snapshot_complete was received in time, so the real recovery manager asks for nothing
+// again and does not fail it, the producer stays down while the replay waits, and it comes up
+// once the consumer drains.
+func TestSession_ConsumerBlockedLongerThanTheSnapshotDeadlineTimesNothingOutAndTheProducerComesUpWhenItDrains(t *testing.T) {
+	f := newProducerFixtureCfg(t, &shortDeadlineOFC{deadline: 2 * time.Second})
+	f.o.feedMessageFactory = &fakeMessageBuilder{builtMessage: oddsChangeStub{}}
+	req := f.first
+	mi := types.AllMessageInterest
+	replay := &feedXML.OddsChange{ProductID: 1, EventID: "od:match:1", RequestID: &req}
+	f.o.processMessage(t.Context(), feed.QueueEnvelope{Msg: deliveryOf(replay), Ack: func() {}}, &mi, false)
+	if len(f.o.msgCh) != 1 {
+		t.Fatalf("%d envelopes handed to the pump, want the replay message", len(f.o.msgCh))
+	}
+	f.sendMessage(t, &feedXML.SnapshotComplete{ProductID: 1, RequestID: f.first}) // received; the consumer is blocked
+	// more than the deadline, with the producer alive throughout
+	for range 6 {
+		f.alive()
+		time.Sleep(time.Second)
+	}
+	if n := len(f.api.requests()); n != 1 {
+		t.Fatalf("%d recoveries asked for while the consumer was only slow, want the first alone", n)
+	}
+	if !f.isDown() {
+		t.Fatal("the producer is up while the replay is not admitted")
+	}
+	(<-f.o.msgCh).settled() // the consumer drains
+	waitUntil(t, "the producer up after the consumer drained", func() bool { return !f.isDown() })
+	if n := len(f.api.requests()); n != 1 {
+		t.Fatalf("%d recoveries asked for in all, want 1", n)
 	}
 }

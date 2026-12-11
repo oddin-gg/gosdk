@@ -92,6 +92,11 @@ func (l *factLog) OnSnapshotCompleteReceived(_ context.Context, s uuid.UUID, p, 
 	return nil
 }
 
+func (l *factLog) OnSnapshotCompleteSettled(_ context.Context, s uuid.UUID, p, req int) error {
+	l.add(factEvent{kind: "snapshot-settled", session: s, producer: p, requestID: req})
+	return nil
+}
+
 func (l *factLog) OnRecoveryDiscarded(_ context.Context, s uuid.UUID, p, req int) error {
 	l.add(factEvent{kind: "discarded", session: s, producer: p, requestID: req})
 	return nil

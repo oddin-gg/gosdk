@@ -1261,6 +1261,7 @@ func (w *world) take(s *mSession, it qItem) {
 		}
 		s.markers[it.request] = true
 		w.call(func() { w.f.m.snapshotComplete(sid(s.n), it.producer, it.request, stamp) })
+		w.call(func() { w.f.m.markerSettled(sid(s.n), it.producer, it.request) })
 	default:
 		if s.pump != nil {
 			w.settlePump(s)

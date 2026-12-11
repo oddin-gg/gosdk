@@ -120,3 +120,17 @@ func TestManager_DispatchRecoverEvent_CancelledCtxNeverStartsRecovery(t *testing
 		t.Fatalf("%d event-recovery POST(s) executed despite every call returning nil handle + error", n)
 	}
 }
+
+// The settlement is admitted like the receipt: a request this feed never asked for is safe
+// to ignore, and a closed manager says so.
+func TestManager_OnSnapshotCompleteSettled_StrayIsIgnoredAndClosedManagerSaysSo(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	if err := r.mgr.OnSnapshotCompleteSettled(t.Context(), uuid.New(), 9999, 1); err != nil {
+		t.Fatalf("stray settlement on an open manager = %v, want nil", err)
+	}
+	r.mgr.Close()
+	if err := r.mgr.OnSnapshotCompleteSettled(t.Context(), uuid.New(), 1, 2); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("settlement on a closed manager = %v, want ErrManagerClosed", err)
+	}
+}

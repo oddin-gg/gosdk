@@ -54,6 +54,10 @@ func (f *fakeSnapshotProcessor) OnSnapshotCompleteReceived(_ context.Context, s 
 	return f.err
 }
 
+func (f *fakeSnapshotProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
 func (f *fakeSnapshotProcessor) OnFeedChannelLost(uuid.UUID, uint64)                            {}
 func (f *fakeSnapshotProcessor) OnFeedChannelRestored(uuid.UUID, uint64)                        {}
 func (f *fakeSnapshotProcessor) RegisterSessionResetter(uuid.UUID, recovery.Resetter)           {}

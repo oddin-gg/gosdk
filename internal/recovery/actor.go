@@ -516,6 +516,22 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 	return nil
 }
 
+// onMarkerSettled posts that a session has settled through the snapshot_complete it took
+// of a request. A request this feed did not ask for has nothing to settle. A non-nil
+// error says the manager is closed.
+func (a *recoveryActor) onMarkerSettled(session uuid.UUID, producerID, requestID int) error {
+	if a.isClosed() {
+		return ErrManagerClosed
+	}
+	if !a.wasIssued(requestID) {
+		return nil
+	}
+	if !a.postEssential(factMarkerSettled{session: session, producer: producerID, requestID: requestID}) {
+		return ErrManagerClosed
+	}
+	return nil
+}
+
 // remember notes a request id the actor asked for. It is kept until the request
 // ends, and then as long as it is among the last issuedKept that ended.
 func (a *recoveryActor) remember(requestID, producerID int) {
@@ -848,6 +864,8 @@ func (a *recoveryActor) handle(f fact) {
 		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
 	case factSnapshotComplete:
 		m.snapshotComplete(f.session, f.producer, f.requestID, f.taken)
+	case factMarkerSettled:
+		m.markerSettled(f.session, f.producer, f.requestID)
 	case factDiscarded:
 		m.recoveryDiscarded(f.session, f.producer, f.requestID)
 	case factChannelLost:

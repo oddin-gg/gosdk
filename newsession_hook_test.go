@@ -66,6 +66,10 @@ func (*lossRecordingProcessor) OnSnapshotCompleteReceived(context.Context, uuid.
 	return nil
 }
 
+func (*lossRecordingProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
+	return nil
+}
+
 // TestNewSession_ChannelLostHookDelegatesToRecovery pins the one line of
 // wiring between a lost consumer queue and the recovery that closes its
 // gap: a live session's consumer reports a channel loss to the recovery

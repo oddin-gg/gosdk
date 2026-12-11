@@ -571,6 +571,7 @@ func TestActor_SlotOfAlivesOfAProducerUpTakesNothingBack(t *testing.T) {
 	r.a.postAnswer(id, nil)
 	r.clock.advance(time.Second)
 	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: id, taken: r.stamp()})
+	r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: id})
 	r.a.drain()
 	if r.a.machine.byID[liveID].down {
 		t.Fatal("the producer is not up after its first recovery")
@@ -1058,7 +1059,9 @@ func TestActor_SessionsCloseQueuedWhenTheActorClosesMovesThePointNoFurther(t *te
 	r.a.drain()
 	first := r.a.machine.byID[liveID].active.requestID
 	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
 	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: first})
 	if r.a.machine.byID[liveID].active != nil {
 		t.Fatal("the first recovery did not complete")
 	}
@@ -1651,6 +1654,7 @@ func TestActor_StartTheClientSetAndLeftUnhandledAtTheCloseTakesThePointBackToIt(
 		r.a.drain()
 		first := r.a.machine.byID[liveID].active.requestID
 		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
 		r.clock.advance(10 * time.Second)
 		r.postAlive(liveID, true)
 		taken := r.stamp()
@@ -1686,7 +1690,9 @@ func TestActor_ChannelLossLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapW
 		r.a.drain()
 		first := r.a.machine.byID[liveID].active.requestID
 		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
 		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: first})
 		r.clock.advance(5 * time.Second)
 		taken := r.stamp()
 		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
@@ -1706,7 +1712,9 @@ func TestActor_ChannelLossLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapW
 		// session 1 takes a delivery it does not report yet, then the marker
 		r.clock.advance(time.Second)
 		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: second})
 		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: second})
 		r.a.finishWait = finishWait
 		r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
 		r.closeBeforeRunning()
@@ -1734,7 +1742,9 @@ func TestActor_ReplacedResetLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGa
 		r.a.drain()
 		first := r.a.machine.byID[liveID].active.requestID
 		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
 		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: first})
 		r.clock.advance(5 * time.Second)
 		taken := r.stamp()
 		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
@@ -1751,7 +1761,9 @@ func TestActor_ReplacedResetLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGa
 		second := r.a.machine.byID[liveID].active.requestID
 		r.clock.advance(time.Second)
 		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: second})
 		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: second})
 		// the net's reset of session 1 is with the transport (made as by the net)
 		const number = 7
 		r.a.machine.session(sid(1)).underway = number
@@ -1795,7 +1807,9 @@ func TestActor_FreshAliveQueuedAtTheCloseKeepsWhereALaneTurnedQuietWasLateFrom(t
 		r.a.drain()
 		first := r.a.machine.byID[liveID].active.requestID
 		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
 		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: first})
 		r.clock.advance(5 * time.Second)
 		taken := r.stamp()
 		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
@@ -1810,7 +1824,9 @@ func TestActor_FreshAliveQueuedAtTheCloseKeepsWhereALaneTurnedQuietWasLateFrom(t
 		r.a.drain()
 		second := r.a.machine.byID[liveID].active.requestID
 		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: second})
 		r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: second, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: second})
 		if cp := r.a.machine.session(sid(1)).lane(liveID).checkpoint; !cp.After(want) {
 			t.Fatalf("the completion left session 1's checkpoint at %v, want past its last take %v", cp, want)
 		}
@@ -2207,6 +2223,7 @@ func TestActor_EarliestOfTheStartsAndAlivesLeftUnhandledTakesThePointBack(t *tes
 		r.a.drain()
 		first := r.a.machine.byID[liveID].active.requestID
 		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
 		r.clock.advance(10 * time.Second)
 		r.postAlive(liveID, true)
 		taken := r.stamp()
@@ -2328,7 +2345,9 @@ func TestActor_CloseSignalledDuringTheDrainLeavesTheQueuedClosuresToTheClose(t *
 	r.a.drain()
 	first := r.a.machine.byID[liveID].active.requestID
 	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
 	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: first})
 	r.clock.advance(10 * time.Second)
 	r.postAlive(liveID, true)
 	behind := r.stamp()
@@ -2374,7 +2393,9 @@ func TestActor_CloseSignalledBetweenTheLookAndTheTakeLeavesTheClosureToTheClose(
 	r.a.drain()
 	first := r.a.machine.byID[liveID].active.requestID
 	r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
 	r.a.handle(factSnapshotComplete{session: sid(2), producer: liveID, requestID: first, taken: r.stamp()})
+	r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: first})
 	r.clock.advance(10 * time.Second)
 	r.postAlive(liveID, true)
 	behind := r.stamp()
@@ -2748,6 +2769,7 @@ func TestActor_RefusalThatOvertakesQueuedSamplesChangesNothingOfTheirOrder(t *te
 				if a := tr.active; a != nil {
 					r.a.postAnswer(a.requestID, nil)
 					r.a.postEssential(factSnapshotComplete{session: sid(1), producer: tr.id, requestID: a.requestID, taken: r.stamp()})
+					r.a.postEssential(factMarkerSettled{session: sid(1), producer: tr.id, requestID: a.requestID})
 				}
 			}
 			r.drainAll()
@@ -3006,6 +3028,7 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 		r.a.postAnswer(a.requestID, nil)
 		for _, n := range sessions {
 			r.a.postEssential(factSnapshotComplete{session: sid(n), producer: tr.id, requestID: a.requestID, taken: taken})
+			r.a.postEssential(factMarkerSettled{session: sid(n), producer: tr.id, requestID: a.requestID})
 		}
 	}
 	for _, p := range producers {
@@ -3114,6 +3137,7 @@ func TestActor_MarkerOfAnotherClientsRequestEndsTheTimeOfTheReplayedMessageBefor
 		if a := tr.active; a != nil {
 			r.a.postAnswer(a.requestID, nil)
 			r.a.postEssential(factSnapshotComplete{session: sid(1), producer: tr.id, requestID: a.requestID, taken: r.stamp()})
+			r.a.postEssential(factMarkerSettled{session: sid(1), producer: tr.id, requestID: a.requestID})
 		}
 	}
 	r.drainAll()
@@ -3328,4 +3352,21 @@ func TestActor_ClosureOfASessionJudgesOnlyItsOwnStaleSamples(t *testing.T) {
 	}
 	r.a.readStaleSamplesBeforeClosure(sid(1))
 	expect(t, len(r.a.staleAtClose), 0, "stale samples left after the closure of session 1")
+}
+
+// A settlement of a request this feed never asked for queues nothing: there is nothing to
+// settle, and no fact is posted for it.
+func TestActor_StraySettlementQueuesNothing(t *testing.T) {
+	r := newActorRig(t)
+	for i := range 100 {
+		if err := r.a.onMarkerSettled(sid(1), liveID, 1000+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.a.essentialMu.Lock()
+	queued := len(r.a.essential)
+	r.a.essentialMu.Unlock()
+	if queued != 0 {
+		t.Fatalf("%d essential facts queued for stray settlements", queued)
+	}
 }

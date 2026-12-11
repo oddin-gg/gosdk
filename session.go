@@ -206,6 +206,15 @@ type recoveryMessageProcessor interface {
 	// when the session took the marker: the replay it ends is over from then,
 	// whenever the recovery handles the fact.
 	OnSnapshotCompleteReceived(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int, taken recovery.Stamp) error
+	// OnSnapshotCompleteSettled tells the recovery that the session has settled through the
+	// snapshot-complete it took: every message the session handed to its subscription before
+	// it has been admitted to the subscription's buffer (and, with extended data, the
+	// snapshot-complete's own raw envelope). The receipt above is what the recovery's
+	// acceptance and deadline go by; the recovery completes, and the producer comes up, only
+	// when every session that awaits it has reported both. It is posted off the session's
+	// and the pump's goroutines, in the order of the snapshot_completes; a non-nil error
+	// says the manager is closed, and nothing more is owed.
+	OnSnapshotCompleteSettled(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int) error
 }
 
 type oddsFeedSessionImpl struct {
@@ -245,9 +254,11 @@ type oddsFeedSessionImpl struct {
 	// stays counted: its delivery is not acked, so no checkpoint passes it.
 	unsettled atomic.Int64
 
-	// gate holds the snapshot_complete facts that wait for the messages handed to the
-	// pump before them to settle (see afterSettled).
+	// gate counts the messages handed to the pump and the ones settled: what the
+	// settlement of a snapshot_complete and the recovery markers wait behind.
 	gate completionGate
+	// notes posts the settlements to the recovery, in order, off every other goroutine.
+	notes noteQueue
 
 	errMu sync.RWMutex
 	err   error
@@ -689,28 +700,25 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 		// (default 6h), so if admission fails (ctx cancelled / recovery
 		// manager shutting down) we leave the delivery unacked and let
 		// the broker redeliver.
-		// The completion is the fact that ends the replay for this session, and the
-		// recovery may complete on it: so it is posted only after every message the
-		// session handed to the pump before it has been admitted to the public buffer
-		// (and acked), never ahead of a replay message the consumer has not been handed.
-		// The raw side-channel of the delivery, if any, goes first and without the ack:
-		// the ack follows the fact.
-		if emitRaw && !o.sendRawSideChannel(ctx, rawMsg) {
+		// The receipt is told at once, whatever the consumer is doing: the recovery's
+		// acceptance and its deadline go by it, so a consumer that is slow to read Messages()
+		// cannot make a snapshot that arrived in time look lost. That the replay before it
+		// has reached the subscriptions is a second fact (settled, below), which the
+		// recovery waits for before it completes and the producer comes up.
+		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID, taken); err != nil {
+			o.logger.WithError(err).
+				WithField("producer_id", producerID).
+				WithField("request_id", msg.RequestID).
+				Warn("session: snapshot_complete not admitted to recovery; leaving delivery unacked for redelivery")
 			endProcessing(time.Time{})
-			return // delivery stays unacked
+			return
 		}
-		requestID := msg.RequestID
 		endProcessing(time.Time{})
-		o.afterSettled(func() {
-			if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, requestID, taken); err != nil {
-				o.logger.WithError(err).
-					WithField("producer_id", producerID).
-					WithField("request_id", requestID).
-					Warn("session: snapshot_complete not admitted to recovery; leaving delivery unacked for redelivery")
-				return
-			}
-			runAck(ack)
-		})
+		// Reads of feedMessage are done; raw side-channel may carry the ack. The raw
+		// envelope is handed over like a message of the stream: it counts for the gate, so
+		// the settlement below waits for its admission too (and its ack, which fires on
+		// admission, never precedes it).
+		o.settleThroughMarker(ctx, producerID, msg.RequestID, emitRaw, rawMsg, ack)
 		return
 	}
 
@@ -871,23 +879,77 @@ func (o *oddsFeedSessionImpl) sendFinal(ctx context.Context, env sessionEnvelope
 	return false
 }
 
-// afterSettled runs fn once every message handed to the pump before this call has
-// settled: it is admitted to the public buffer, acked, and its fact posted. At once
-// when nothing is waiting; otherwise on the pump's goroutine after the last of them.
-// Messages handed later do not hold it, so a stream of live messages cannot starve it.
-// The wait counts as unsettled for the alives the session reports: the delivery it
-// stands for is not acked yet.
-func (o *oddsFeedSessionImpl) afterSettled(fn func()) {
-	o.gate.after(fn, func() { o.unsettled.Add(1) }, func() { o.unsettled.Add(-1) })
+// settleThroughMarker finishes the delivery of a snapshot_complete whose receipt was told: it
+// hands over the raw envelope (extended data), which carries the ack, as a message of the
+// stream, or acks at once without one; then, once every message handed to the pump up to and
+// including it has been admitted to the subscription's buffer, it has the recovery told that
+// the session has settled through the marker. That is posted from the session's ordered
+// worker, never from the pump's goroutine, which it must not be able to wedge (see notes).
+func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerID, requestID int, emitRaw bool, rawMsg *types.RawFeedMessage, ack func()) {
+	if emitRaw {
+		raw := sessionEnvelope{msg: types.SessionMessage{RawFeedMessage: cloneRawEnvelope(rawMsg)}, ack: ack, settled: func() {}}
+		if !o.sendFinal(ctx, raw) {
+			return // shutdown: delivery stays unacked and the marker unsettled; the session is going
+		}
+	} else {
+		runAck(ack)
+	}
+	o.gate.after(func() {
+		o.notes.post(func() {
+			if err := o.recoveryMessageProcessor.OnSnapshotCompleteSettled(ctx, o.sessionID, producerID, requestID); err != nil {
+				o.logger.WithError(err).
+					WithField("producer_id", producerID).
+					WithField("request_id", requestID).
+					Debug("session: settlement of a snapshot_complete not admitted to recovery")
+			}
+		})
+	}, func() {}, func() {})
 }
 
 // afterHandedSettled runs fn once every message the session handed to the pump up to now has
 // been admitted to the public buffer and acked: the recovery markers are queued by it, so a
 // marker never overtakes a message of the stream that was handed over before the recovery's end
-// was known. Unlike afterSettled it holds no delivery (nothing is acked later because of it).
+// was known. It holds no delivery (nothing is acked later because of it).
 // fn runs at once when nothing is waiting, else on the pump's goroutine; it must not block.
 func (o *oddsFeedSessionImpl) afterHandedSettled(fn func()) {
 	o.gate.after(fn, func() {}, func() {})
+}
+
+// noteQueue runs functions one after the other, in the order they were posted, on a goroutine
+// that exists only while something waits. post never blocks, so it is safe to call from the
+// subscription pump, which a blocked call (the recovery's inbox full) must not wedge.
+type noteQueue struct {
+	mu      sync.Mutex
+	pending []func()
+	running bool
+}
+
+func (q *noteQueue) post(fn func()) {
+	q.mu.Lock()
+	q.pending = append(q.pending, fn)
+	if q.running {
+		q.mu.Unlock()
+		return
+	}
+	q.running = true
+	q.mu.Unlock()
+	go q.run()
+}
+
+func (q *noteQueue) run() {
+	for {
+		q.mu.Lock()
+		if len(q.pending) == 0 {
+			q.running = false
+			q.mu.Unlock()
+			return
+		}
+		fn := q.pending[0]
+		q.pending[0] = nil
+		q.pending = q.pending[1:]
+		q.mu.Unlock()
+		fn()
+	}
 }
 
 // completionGate counts the messages a session hands to the pump and the ones that

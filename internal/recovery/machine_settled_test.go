@@ -1,0 +1,225 @@
+package recovery
+
+import "testing"
+
+// A snapshot_complete has two facts per session: its receipt, which is what the acceptance
+// and the deadline go by, and the settlement, that the session has admitted every message it
+// handed before it. The recovery completes, and the producer comes up, only when every
+// awaited session has both.
+
+// The receipt alone completes nothing: the producer stays down until the session settled.
+func TestSettled_ReceiptAloneDoesNotCompleteAndTheSettlementDoes(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotCompleteReceived(1, pre, r.requestID)
+	if !f.isDown(pre) || len(finishesOf(f, r.requestID)) != 0 {
+		t.Fatalf("completed on the receipt alone: down=%v ends=%+v", f.isDown(pre), finishesOf(f, r.requestID))
+	}
+	f.markerSettled(1, pre, r.requestID)
+	if f.isDown(pre) {
+		t.Fatal("producer still down after the session settled")
+	}
+	if es := finishesOf(f, r.requestID); len(es) != 1 || !es[0].Completed {
+		t.Fatalf("ends = %+v, want one completed", es)
+	}
+}
+
+// With two sessions the recovery waits for the one that has not settled, whichever order
+// the facts come in.
+func TestSettled_WaitsForEveryAwaitedSessionToHaveBoth(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	f.snapshotCompleteReceived(2, pre, r.requestID)
+	if !f.isDown(pre) {
+		t.Fatal("up while session 2 had not settled")
+	}
+	f.markerSettled(1, pre, r.requestID) // a repeat changes nothing
+	if !f.isDown(pre) {
+		t.Fatal("up on a repeated settlement of session 1")
+	}
+	f.markerSettled(2, pre, r.requestID)
+	if f.isDown(pre) {
+		t.Fatal("down although both sessions have the marker and settled")
+	}
+}
+
+// A settlement of a session that has not received the marker (a reset's replaced queue)
+// completes nothing.
+func TestSettled_WithoutAReceiptCompletesNothing(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.markerSettled(1, pre, r.requestID)
+	if !f.isDown(pre) || len(finishesOf(f, r.requestID)) != 0 {
+		t.Fatal("completed on a settlement with no receipt")
+	}
+	f.snapshotCompleteReceived(1, pre, r.requestID)
+	if f.isDown(pre) {
+		t.Fatal("not completed once the receipt came after the settlement")
+	}
+}
+
+// A consumer that is slow to settle must not make the snapshot-complete deadline expire:
+// the deadline goes by the receipt. No second request, no failure; the producer comes up
+// when the session settles, however long after.
+func TestSettled_SlowSettlementIsNoDeadlineAndAsksForNothingAgain(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	asked := len(f.snapshots(pre))
+	f.snapshotCompleteReceived(1, pre, r.requestID)
+	f.runWithAlives(3 * f.m.settings.snapshotCompleteTimeout)
+	if got := len(f.snapshots(pre)); got != asked {
+		t.Fatalf("%d requests after a slow settlement, want the %d asked", got, asked)
+	}
+	if es := finishesOf(f, r.requestID); len(es) != 0 {
+		t.Fatalf("the recovery ended while the session was only slow to settle: %+v", es)
+	}
+	f.markerSettled(1, pre, r.requestID)
+	if f.isDown(pre) {
+		t.Fatal("producer down after the slow session settled")
+	}
+	if es := finishesOf(f, r.requestID); len(es) != 1 || !es[0].Completed {
+		t.Fatalf("ends = %+v, want one completed", es)
+	}
+}
+
+// A session that closes while the others have settled lets the recovery complete, as it did
+// when only the receipt counted.
+func TestSettled_ClosingTheLastUnsettledSessionCompletes(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	f.snapshotCompleteReceived(2, pre, r.requestID)
+	f.close(2)
+	if f.isDown(pre) {
+		t.Fatal("producer down although the only session that had not settled closed")
+	}
+}
+
+// For an event recovery: the receipt alone leaves it in flight, the settlement ends it as
+// completed; and a slow settlement is no deadline.
+func TestSettled_EventRecoveryWaitsForTheSettlement(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	f.snapshotCompleteReceived(1, pre, id)
+	f.runWithAlives(3 * f.m.settings.snapshotCompleteTimeout)
+	if es := finishesOf(f, id); len(es) != 0 {
+		t.Fatalf("the event recovery ended before the session settled: %+v", es)
+	}
+	f.markerSettled(1, pre, id)
+	if es := finishesOf(f, id); len(es) != 1 || !es[0].Completed || !es[0].Event {
+		t.Fatalf("ends = %+v, want one completed event recovery", es)
+	}
+}
+
+// A session that closes, or is taken out of the recovery, while another has taken the marker
+// and not settled, does not complete the recovery: the unsettled session still holds it.
+func TestSettled_ACloseOrADropOfAnotherSessionLeavesTheUnsettledOneHoldingIt(t *testing.T) {
+	for _, how := range []string{"close", "drop"} {
+		f := newFeed(t)
+		f.open(1, all)
+		f.open(2, all)
+		f.startFeed()
+		f.alive(pre)
+		r := f.lastSnapshot(pre)
+		f.accept(r)
+		f.snapshotCompleteReceived(1, pre, r.requestID) // received, not settled
+		if how == "close" {
+			f.snapshotComplete(2, pre, r.requestID)
+		}
+		switch how {
+		case "close":
+			f.close(2)
+		case "drop":
+			f.cat.disabled[pre] = true
+			f.m.recoveryDiscarded(sid(2), pre, r.requestID)
+		}
+		if how == "close" && !f.isDown(pre) || how == "drop" && len(finishesOf(f, r.requestID)) != 0 {
+			t.Fatalf("%s: the recovery ended while session 1 had not settled: down=%v ends=%+v", how, f.isDown(pre), finishesOf(f, r.requestID))
+		}
+		f.markerSettled(1, pre, r.requestID)
+		if len(finishesOf(f, r.requestID)) != 1 {
+			t.Fatalf("%s: ends = %+v after session 1 settled, want one", how, finishesOf(f, r.requestID))
+		}
+	}
+}
+
+// The same for an event recovery.
+func TestSettled_ACloseOrADropOfAnotherSessionLeavesTheUnsettledOneHoldingAnEventRecovery(t *testing.T) {
+	for _, how := range []string{"close", "drop"} {
+		f := newFeed(t)
+		f.open(1, all)
+		f.open(2, all)
+		f.startFeed()
+		f.alive(pre)
+		first := f.lastSnapshot(pre)
+		f.accept(first)
+		f.snapshotComplete(1, pre, first.requestID)
+		f.snapshotComplete(2, pre, first.requestID)
+		id := f.recoverEvent(pre)
+		f.acceptEvent(id)
+		f.snapshotCompleteReceived(1, pre, id)
+		if how == "close" {
+			f.snapshotComplete(2, pre, id)
+		}
+		switch how {
+		case "close":
+			f.close(2)
+		case "drop":
+			f.cat.disabled[pre] = true
+			f.m.recoveryDiscarded(sid(2), pre, id)
+		}
+		if n := len(finishesOf(f, id)); n != 0 {
+			t.Fatalf("%s: the event recovery ended (%+v) while session 1 had not settled", how, finishesOf(f, id))
+		}
+		f.markerSettled(1, pre, id)
+		if es := finishesOf(f, id); len(es) != 1 || !es[0].Completed {
+			t.Fatalf("%s: ends = %+v after session 1 settled, want one completed", how, es)
+		}
+	}
+}
+
+// A recovery that no session awaits any more and has no snapshot_complete heard is still
+// judged by the deadline: "received by every awaited session" is not true of nobody.
+func TestSettled_NobodyAwaitedStillTimesOut(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	delete(f.m.byID[pre].active.awaited, sid(1))
+	f.runWithAlives(2 * f.m.settings.snapshotCompleteTimeout)
+	if es := finishesOf(f, r.requestID); len(es) != 1 || es[0].Completed {
+		t.Fatalf("ends = %+v, want the recovery failed by the deadline", es)
+	}
+}

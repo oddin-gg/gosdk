@@ -68,6 +68,15 @@ type factSnapshotComplete struct {
 	taken Stamp
 }
 
+// factMarkerSettled is a session having settled through the snapshot_complete of a request:
+// every message it handed to its subscription before the marker is admitted to the
+// subscription's buffer. The receipt of the marker is factSnapshotComplete.
+type factMarkerSettled struct {
+	session   uuid.UUID
+	producer  int
+	requestID int
+}
+
 // factDiscarded is a session dropping, for a producer the client has disabled, a message of
 // a recovery, or its snapshot_complete: what the recovery sent did not reach the client.
 type factDiscarded struct {
@@ -179,6 +188,7 @@ func (factForeignMarker) isFact()    {}
 func (factStart) isFact()            {}
 func (factAlives) isFact()           {}
 func (factSnapshotComplete) isFact() {}
+func (factMarkerSettled) isFact()    {}
 func (factChannelLost) isFact()      {}
 func (factDiscarded) isFact()        {}
 func (factChannelReopened) isFact()  {}

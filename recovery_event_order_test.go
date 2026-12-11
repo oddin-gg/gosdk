@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 
 	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
-	"github.com/oddin-gg/gosdk/internal/recovery"
 	"github.com/oddin-gg/gosdk/types"
 )
 
@@ -19,17 +18,17 @@ import (
 // is not ahead of what it has been handed on Messages(). They describe the intended
 // behaviour and fail on the current code.
 
-// completingProcessor stands for the recovery actor: when the session takes a
-// snapshot_complete it publishes the completion of that request at once, as the actor does
-// (the machine does not wait for the session's earlier messages to be admitted to the
-// public buffer; see machine.snapshotComplete).
+// completingProcessor stands for the recovery actor: when the session reports that it has
+// settled through a snapshot_complete (every message handed before it admitted to its buffer)
+// it publishes the completion of that request, as the actor does once every awaited session
+// has both the receipt and the settlement.
 type completingProcessor struct {
 	*factLog
 	out func(types.RecoveryMessage)
 }
 
-func (p completingProcessor) OnSnapshotCompleteReceived(ctx context.Context, s uuid.UUID, prod, req int, taken recovery.Stamp) error {
-	if err := p.factLog.OnSnapshotCompleteReceived(ctx, s, prod, req, taken); err != nil {
+func (p completingProcessor) OnSnapshotCompleteSettled(ctx context.Context, s uuid.UUID, prod, req int) error {
+	if err := p.factLog.OnSnapshotCompleteSettled(ctx, s, prod, req); err != nil {
 		return err
 	}
 	p.out(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: req}})

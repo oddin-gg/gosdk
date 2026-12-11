@@ -1430,3 +1430,93 @@ func TestManager_WithoutASinkTheChannelCarriesTheMessages(t *testing.T) {
 		t.Fatalf("%d messages on the channel, want 1", n)
 	}
 }
+
+// Through the real manager and actor: the receipt of the snapshot_complete does not bring the
+// producer up; the settlement of every session does, and with it the end of the recovery is
+// told to the handler.
+func TestManager_ProducerUpOnlyAfterEverySessionSettledThroughTheMarker(t *testing.T) {
+	r := newRig(t)
+	var mu sync.Mutex
+	var ends []RequestEnd
+	r.mgr.SetRequestEndHandler(func(e RequestEnd) {
+		mu.Lock()
+		ends = append(ends, e)
+		mu.Unlock()
+	})
+	r.open()
+	s1, s2 := uuid.New(), uuid.New()
+	r.openSession(s1, types.AllMessageInterest)
+	r.openSession(s2, types.AllMessageInterest)
+	r.alive(liveID)
+	id := r.waitSnapshots(1)[0].requestID
+	r.snapshotCompleteReceived(s1, liveID, id)
+	r.snapshotCompleteReceived(s2, liveID, id)
+	r.sync()
+	if _, ok := r.status(liveID); ok {
+		t.Fatal("the producer came up on the receipts alone")
+	}
+	if err := r.mgr.OnSnapshotCompleteSettled(t.Context(), s1, liveID, id); err != nil {
+		t.Fatal(err)
+	}
+	r.sync()
+	if _, ok := r.status(liveID); ok {
+		t.Fatal("the producer came up with one session settled of two")
+	}
+	if err := r.mgr.OnSnapshotCompleteSettled(t.Context(), s2, liveID, id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the live producer up", func() bool { s, ok := r.status(liveID); return ok && !s.IsDown() })
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ends) != 1 || !ends[0].Completed || len(ends[0].Sessions) != 2 {
+		t.Fatalf("ends = %+v, want one completed end for both sessions", ends)
+	}
+	if ends[0].Producer == nil || ends[0].Producer.ID() != liveID {
+		t.Fatalf("the end carries producer %v, want the live producer", ends[0].Producer)
+	}
+}
+
+// The path from the actor's finished through the manager to the handler, with a real actor
+// and manager: the end reaches the handler; one with no session is not told; a producer the
+// catalog cannot find is still told, with no producer; and nothing is told once the manager is
+// not open.
+func TestManager_FinishedReachesTheHandlerOnlyForSessionsAndWithoutAProducerWhenItIsUnknown(t *testing.T) {
+	r := newRig(t)
+	var mu sync.Mutex
+	var ends []RequestEnd
+	r.mgr.SetRequestEndHandler(func(e RequestEnd) {
+		mu.Lock()
+		ends = append(ends, e)
+		mu.Unlock()
+	})
+	r.open()
+	a := r.mgr.actor()
+	told := func() []RequestEnd { mu.Lock(); defer mu.Unlock(); return append([]RequestEnd(nil), ends...) }
+	s := uuid.New()
+
+	a.finished(RequestEnd{ProducerID: liveID, RequestID: 1, Completed: true}) // no session
+	if n := len(told()); n != 0 {
+		t.Fatalf("%d ends told for an end no session awaited", n)
+	}
+	a.finished(RequestEnd{ProducerID: liveID, RequestID: 2, Completed: true, Sessions: []uuid.UUID{s}})
+	if got := told(); len(got) != 1 || got[0].RequestID != 2 || got[0].Producer == nil || got[0].Producer.ID() != liveID {
+		t.Fatalf("ends = %+v, want request 2 with the live producer", got)
+	}
+	a.finished(RequestEnd{ProducerID: 987654, RequestID: 3, Sessions: []uuid.UUID{s}}) // unknown producer
+	got := told()
+	if len(got) != 2 || got[1].RequestID != 3 || got[1].Producer != nil {
+		t.Fatalf("ends = %+v, want request 3 told with no producer", got)
+	}
+	r.mgr.Close()
+	a.finished(RequestEnd{ProducerID: liveID, RequestID: 4, Sessions: []uuid.UUID{s}})
+	if n := len(told()); n != 2 {
+		t.Fatalf("%d ends told, want none once the manager is closed", n-2)
+	}
+}
+
+// A handler set after Open is told too (it is read at each end), and none set is no failure.
+func TestManager_EndWithNoHandlerIsNoFailure(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	r.mgr.actor().finished(RequestEnd{ProducerID: liveID, RequestID: 1, Sessions: []uuid.UUID{uuid.New()}})
+}
