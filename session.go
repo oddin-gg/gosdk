@@ -276,8 +276,13 @@ func (o *oddsFeedSessionImpl) stamp() recovery.Stamp {
 }
 
 func (o *oddsFeedSessionImpl) RespCh() <-chan sessionEnvelope {
+	o.gone.pumpAttach()
 	return o.msgCh
 }
+
+// pumpFinished says the pump that reads RespCh has returned: nothing handed to it will be
+// settled any more, so the session's end may be told (see sessionGone).
+func (o *oddsFeedSessionImpl) pumpFinished() { o.gone.pumpExited() }
 
 func (o *oddsFeedSessionImpl) IsReplay() bool {
 	return o.isReplay
@@ -1221,13 +1226,13 @@ func newSessionOver(
 		})
 		consumer.SetChannelBoundHook(func(gen uint64) { recoverMessageProcessor.OnFeedChannelRestored(sessionID, gen) })
 		consumer.SetChannelRestoredHook(func(gen uint64) { recoverMessageProcessor.OnFeedChannelRestored(sessionID, gen) })
-		gone = &sessionGone{post: func() { recoverMessageProcessor.OnFeedSessionGone(sessionID) }}
+		gone = &sessionGone{}
 		consumer.SetConsumerGoneHook(gone.consumerExited)
 		consumer.SetChannelResetDoneHook(func(number uint64, replaced bool, ended, gen uint64) {
 			recoverMessageProcessor.OnFeedChannelResetDone(sessionID, number, replaced, ended, gen)
 		})
 	}
-	return &oddsFeedSessionImpl{
+	impl := &oddsFeedSessionImpl{
 		channelConsumer:          consumer,
 		producerManager:          producerManager,
 		cacheManager:             cacheManager,
@@ -1242,17 +1247,37 @@ func newSessionOver(
 		msgCh:                    make(chan sessionEnvelope),
 		gone:                     gone,
 	}
+	if gone != nil {
+		gone.post = impl.postGone
+	}
+	return impl
 }
 
-// sessionGone tells the recovery that a session has ended once both its channel
-// consumer has exited and its loop has processed what the consumer handed over:
-// a graceful close stops the consumer first and the loop drains after it, and a
-// snapshot_complete among what it drains must reach the recovery before the end,
-// or a recovery that waits only for the session would end without it. nil does
-// nothing: a replay session tells nothing.
+// postGone tells the recovery the session's end, through the ordered worker: a settlement
+// the pump's last deliveries posted reaches the recovery before it. It returns when the end
+// is told, as the end always was: a close that waited for the loop or the pump returns
+// with it told.
+func (o *oddsFeedSessionImpl) postGone() {
+	done := make(chan struct{})
+	o.notes.post(func() {
+		defer close(done)
+		o.recoveryMessageProcessor.OnFeedSessionGone(o.sessionID)
+	})
+	<-done
+}
+
+// sessionGone tells the recovery that a session has ended once its channel consumer has
+// exited, its loop has processed what the consumer handed over, and the pump that reads
+// the stream (if one does) has returned: a graceful close stops the consumer first, the
+// loop drains after it and the pump after the loop, and a snapshot_complete among what
+// they drain must reach the recovery, together with the settlement through it, before
+// the end, or a recovery that waits only for the session would end without it, or take a
+// close for a delivery it was not. nil does nothing: a replay session tells nothing.
 type sessionGone struct {
 	mu                 sync.Mutex
 	consumer, loopDone bool
+	pump, pumpDone     bool
+	posted             bool
 	post               func()
 }
 
@@ -1262,13 +1287,30 @@ func (g *sessionGone) consumerExited() { g.arrive(func() { g.consumer = true }) 
 // loopExited says the session's loop has exited.
 func (g *sessionGone) loopExited() { g.arrive(func() { g.loopDone = true }) }
 
+// pumpAttach says a pump reads the stream: the end waits for it to return. A session no
+// pump reads (one whose subscription was never admitted) has nothing to settle.
+func (g *sessionGone) pumpAttach() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.pump = true
+	g.mu.Unlock()
+}
+
+// pumpExited says the pump has returned.
+func (g *sessionGone) pumpExited() { g.arrive(func() { g.pumpDone = true }) }
+
 func (g *sessionGone) arrive(mark func()) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	mark()
-	both := g.consumer && g.loopDone
+	both := g.consumer && g.loopDone && (!g.pump || g.pumpDone) && !g.posted
+	if both {
+		g.posted = true
+	}
 	g.mu.Unlock()
 	if both {
 		g.post()

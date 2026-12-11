@@ -1827,11 +1827,26 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 	c.lifecycleMu.Unlock()
 	defer c.sessionSetupWG.Done()
 
+	sub := c.newSubscription(session)
+
+	mi := subCfg.messageInterest
+	if err := c.openAndAdmit(ctx, session, sub, routingKeys, &mi); err != nil {
+		return nil, err
+	}
+
+	go c.pumpSubscription(sub) //nolint:contextcheck // abort path is the documented Background-rooted shutdown chain
+
+	return sub, nil
+}
+
+// newSubscription builds the subscription over a session, with the buffer the client is
+// configured for. markerWake is what wakes an idle pump for a recovery marker.
+func (c *Client) newSubscription(session sdkOddsFeedSession) *Subscription {
 	bufSize := c.cfg.subscriptionBuffer
 	if bufSize <= 0 {
 		bufSize = defaultSubscriptionBuffer
 	}
-	sub := &Subscription{
+	return &Subscription{
 		id:              uuid.New(),
 		messages:        make(chan types.SessionMessage, bufSize),
 		closed:          make(chan struct{}),
@@ -1842,15 +1857,6 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 		shutdownTimeout: c.cfg.shutdownTimeout,
 		client:          c,
 	}
-
-	mi := subCfg.messageInterest
-	if err := c.openAndAdmit(ctx, session, sub, routingKeys, &mi); err != nil {
-		return nil, err
-	}
-
-	go c.pumpSubscription(sub) //nolint:contextcheck // abort path is the documented Background-rooted shutdown chain
-
-	return sub, nil
 }
 
 // openAndAdmit opens the session and admits its subscription. The subscription is findable by
@@ -1931,6 +1937,11 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 	// caller waiting on pumpDone sees a fully-closed message stream.
 	defer func() {
 		close(sub.messages)
+		// the session tells its end after the pump: what the pump settled is told first,
+		// and before a close that waits for the pump returns
+		if p, ok := sub.underlying.(interface{ pumpFinished() }); ok {
+			p.pumpFinished()
+		}
 		close(sub.pumpDone)
 	}()
 

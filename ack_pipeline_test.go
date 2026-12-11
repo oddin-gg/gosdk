@@ -31,6 +31,12 @@ func (f *pumpFakeSession) afterHandedSettled(fn func()) {
 	fn()
 }
 
+func (f *pumpFakeSession) pumpFinished() {
+	if f.of != nil {
+		f.of.pumpFinished()
+	}
+}
+
 func (f *pumpFakeSession) ID() uuid.UUID                      { return uuid.UUID{} }
 func (f *pumpFakeSession) RespCh() <-chan sessionEnvelope     { return f.respCh }
 func (f *pumpFakeSession) IsReplay() bool                     { return false }
