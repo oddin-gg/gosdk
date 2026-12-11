@@ -6,12 +6,12 @@ module github.com/oddin-gg/gosdk
 // of the modern stdlib without `//go:build go1.x` shims.
 go 1.26.0
 
-// Toolchain: 1.26.11 — the latest patch of the 1.26 line, pulled in when
-// building/testing this module. 1.26.10 leaves GO-2026-6859 (net/http)
-// reachable from the REST client, so `make govulncheck` fails on anything
-// older. Consumers using their own toolchain (their go.mod's `go`
+// Toolchain: 1.26.12 — the latest patch of the 1.26 line, pulled in when
+// building/testing this module. 1.26.11 leaves GO-2026-7049, GO-2026-7051
+// and GO-2026-7052 (net/http) in the build, so `make govulncheck` fails on
+// anything older. Consumers using their own toolchain (their go.mod's `go`
 // directive) are not affected.
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/cenkalti/backoff/v5 v5.0.3
