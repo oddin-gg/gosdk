@@ -1227,14 +1227,23 @@ func (q *endNotices) run(handle func(func())) {
 }
 
 // finish handles what is left and stops accepting: later ends are handled by their callers.
+// An end told while the batch is being handed over is queued behind it and handled here too:
+// the queue stops accepting only when it is seen empty under its lock, so no end of a caller
+// can get ahead of one that was told before it.
 func (q *endNotices) finish(handle func(func())) {
-	q.mu.Lock()
-	q.running = false
-	fns := q.pending
-	q.pending = nil
-	q.mu.Unlock()
-	for _, fn := range fns {
-		handle(fn)
+	for {
+		q.mu.Lock()
+		fns := q.pending
+		q.pending = nil
+		if len(fns) == 0 {
+			q.running = false
+			q.mu.Unlock()
+			return
+		}
+		q.mu.Unlock()
+		for _, fn := range fns {
+			handle(fn)
+		}
 	}
 }
 

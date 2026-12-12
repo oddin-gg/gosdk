@@ -124,3 +124,33 @@ func TestRecoveryNotice_FinishHandlesWhatIsQueuedAndRefusesLaterEnds(t *testing.
 		t.Fatal("an end was accepted after the loop finished")
 	}
 }
+
+// An end told while the loop's exit is still handing over the ends queued before it goes
+// behind them: it is not handled directly ahead of the rest of the batch.
+func TestRecoveryNotice_AnEndToldWhileTheLoopExitsStaysBehindTheQueuedOnes(t *testing.T) {
+	var q endNotices
+	q.begin()
+	var got []string
+	var handle func(fn func())
+	late := false
+	handle = func(fn func()) {
+		fn()
+		if !late {
+			late = true
+			// told by another goroutine's recovery, in the middle of the exit's hand-over
+			if !q.add(func() { got = append(got, "late") }) {
+				got = append(got, "late") // refused: its caller handles it directly, now
+			}
+		}
+	}
+	q.add(func() { got = append(got, "a") })
+	q.add(func() { got = append(got, "b") })
+	q.finish(handle)
+	want := []string{"a", "late", "b"}
+	if len(got) != 3 || got[0] != "a" || got[1] != "b" || got[2] != "late" {
+		t.Fatalf("handled %v, want a b late (not %v)", got, want)
+	}
+	if q.add(func() {}) {
+		t.Fatal("an end was accepted after the loop finished")
+	}
+}
