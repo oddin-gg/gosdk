@@ -53,6 +53,12 @@ func (f *pumpFakeSession) terminal() <-chan struct{} {
 	return nil
 }
 
+func (f *pumpFakeSession) requestEnded(producerID, requestID int) {
+	if f.of != nil {
+		f.of.requestEnded(producerID, requestID)
+	}
+}
+
 func (f *pumpFakeSession) pumpFinished() {
 	if f.of != nil {
 		f.of.pumpFinished()
