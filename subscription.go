@@ -2,6 +2,7 @@ package gosdk
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -409,8 +410,13 @@ func (s *Subscription) runShutdown(terminalErr error, workCtx context.Context) {
 	}
 	// the subscription went over its bound of markers (a graceful close won the race against
 	// the abort that says so): markers were released, which a clean close must not claim
-	if closeErr == nil && s.markersOverflow.Load() {
-		closeErr = ErrRecoveryMarkersOverflow
+	// whatever ended it before (the drain's deadline, say), the overflow stays reported
+	if s.markersOverflow.Load() && !errors.Is(closeErr, ErrRecoveryMarkersOverflow) {
+		if closeErr == nil {
+			closeErr = ErrRecoveryMarkersOverflow
+		} else {
+			closeErr = errors.Join(closeErr, ErrRecoveryMarkersOverflow)
+		}
 	}
 	// The pump gave up waiting for the recovery at the deadline, or stopped with markers
 	// unsent: a marker owed may not have been delivered, which a clean close must not claim.

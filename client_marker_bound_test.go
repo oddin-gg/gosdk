@@ -1,6 +1,7 @@
 package gosdk
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -165,5 +166,30 @@ func TestFinalMarker_AnIdlePumpStoppedWithMarkersQueuedRecordsThemLost(t *testin
 	}
 	if !sub.markersLost.Load() {
 		t.Fatal("a marker queued when the pump stopped was not recorded as lost")
+	}
+}
+
+// A graceful Close has started and waits for a consumer that does not read; the markers go
+// over their bound during the drain (the abort cannot start another shutdown) and the drain
+// deadline then expires: Close reports both causes, so the discarded markers are not hidden
+// behind the deadline.
+func TestMarkerBound_AnOverflowDuringAGracefulDrainIsReportedWithTheDeadline(t *testing.T) {
+	_, _, c, sub := finalMarkerHarness(t, 1, 300*time.Millisecond)
+	sub.messages <- types.SessionMessage{} // full, and nobody reads
+	closed := make(chan error, 1)
+	go func() { closed <- sub.Close(t.Context()) }()
+	waitFor(t, func() bool { return sub.graceful.Load() }, "the graceful drain started")
+	for i := range maxPendingMarkers + 5 {
+		c.onRequestEnd(refusedEventRecovery(i))
+	}
+	if !sub.markersOverflow.Load() {
+		t.Fatal("the subscription did not go over its bound")
+	}
+	err := <-closed
+	if !errors.Is(err, ErrRecoveryMarkersOverflow) {
+		t.Fatalf("Close = %v, want ErrRecoveryMarkersOverflow among its causes", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close = %v, want the drain deadline among its causes", err)
 	}
 }
