@@ -1970,6 +1970,9 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			// stop+join the pump BEFORE it publishes Done() — the
 			// deadline-discard path depends on the sender being gone
 			// while Done() is still open (see Subscription.stopPump).
+			if sub.markersQueued() {
+				sub.markersLost.Store(true) // owed, and no sender left
+			}
 			return
 		case <-sub.markerWake:
 			if !c.flushMarkers(sub) {
@@ -2001,7 +2004,7 @@ func (c *Client) flushEndOfStream(sub *Subscription) {
 	if c.cfg.recoveryMarkers && sub.graceful.Load() {
 		if s, ok := sub.underlying.(interface {
 			awaitRecoveryFacts(stop <-chan struct{}, limit time.Duration) bool
-		}); ok && !s.awaitRecoveryFacts(sub.pumpStop, sub.budget()) {
+		}); ok && !s.awaitRecoveryFacts(sub.pumpStop, sub.drainLeft()) {
 			sub.markersLost.Store(true)
 		}
 	}
@@ -2012,12 +2015,18 @@ func (c *Client) flushEndOfStream(sub *Subscription) {
 // in the order they came. A marker is queued only after every message its session had handed
 // to the pump when the recovery ended has been admitted (see onRequestEnd), so whatever the
 // pump does first, it is never ahead of a replay message of its recovery the session took.
-// Returns false when the pump must exit (pumpStop).
+// Returns false when the pump must exit (pumpStop); the markers it did not send (the one it
+// blocked on and the rest of the batch) are recorded as lost, for the close to report.
 func (c *Client) flushMarkers(sub *Subscription) bool {
-	for _, m := range sub.takeMarkers() {
+	batch := sub.takeMarkers()
+	for i, m := range batch {
 		select {
 		case sub.messages <- m:
+			sub.markersOutstanding.Add(-1)
 		case <-sub.pumpStop:
+			if len(batch[i:]) > 0 {
+				sub.markersLost.Store(true)
+			}
 			return false
 		}
 	}
@@ -2056,6 +2065,9 @@ func (c *Client) onRequestEnd(e recovery.RequestEnd) {
 	}
 	c.subsMu.Unlock()
 	for _, t := range targets {
+		if !t.sub.reserveMarker() {
+			continue // over its bound: the subscription ends with ErrRecoveryMarkersOverflow
+		}
 		m := marker
 		if !t.failed {
 			m.Outcome = types.RecoveryMarkerCompleted

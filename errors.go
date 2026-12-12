@@ -104,6 +104,14 @@ var (
 	// Match with errors.Is.
 	ErrSportLocaleIncomplete = cache.ErrSportLocaleIncomplete
 
+	// ErrRecoveryMarkersOverflow is the terminal cause on Subscription.Err() of a
+	// subscription that WithRecoveryMarkers owed more recovery markers than its consumer
+	// took: Messages() was not read while recoveries kept ending, and the markers waiting
+	// reached the bound (1024). The subscription is ended, its waiting markers released, and
+	// its stream closed; the consumer reads what Messages() holds, then subscribes again.
+	// Match with errors.Is.
+	ErrRecoveryMarkersOverflow = errors.New("gosdk: too many recovery markers waiting: Messages() is not being read")
+
 	// ErrLocaleNotLoaded signals that a localized lookup was asked for a
 	// locale that was not requested/preloaded. Public entity VALUE
 	// accessors no longer return it directly — they expose per-locale data

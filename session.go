@@ -329,12 +329,20 @@ func (o *oddsFeedSessionImpl) terminal() <-chan struct{} {
 }
 
 // awaitRecoveryFacts returns once what the session told the recovery has been handled by it,
-// and the markers of the ends that told are queued: the settlements posted to the recovery
-// have reached its actor (notes), and the actor has handled them (a barrier). The pump calls
-// it when the stream has ended, before the last flush of the markers, so that a marker of the
-// last settlement is not left without a sender. It gives up when stop closes or limit has
-// passed, and then reports false: the marker may be lost. A recovery that is closed owes
-// nothing, which is true.
+// and the markers of the ends that told are queued. The pump calls it when the stream has
+// ended, before the last flush of the markers, so that a marker owed is not left without a
+// sender. In order:
+//
+//  1. the settlements posted to the recovery have reached its actor (notes);
+//  2. the session's departure is told (it follows the last settlement, for the pump has
+//     nothing left to settle) and the actor has handled it: a recovery that ends afterwards
+//     no longer awaits this session, so it owes this subscription no marker, and one that
+//     ended before queued its marker already;
+//  3. the actor has handled everything told before (a barrier), the ends of the recoveries
+//     those told included.
+//
+// It gives up when stop closes or limit has passed, and then reports false: a marker may be
+// lost. A recovery that is closed owes nothing, which is true.
 func (o *oddsFeedSessionImpl) awaitRecoveryFacts(stop <-chan struct{}, limit time.Duration) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
@@ -351,6 +359,16 @@ func (o *oddsFeedSessionImpl) awaitRecoveryFacts(stop <-chan struct{}, limit tim
 	case <-told:
 	case <-ctx.Done():
 		return false
+	}
+	if o.gone != nil {
+		// the stream has ended: the pump settles nothing more, so the departure may be told now
+		// (it waits for the consumer and the loop too); the actor handles it before the barrier
+		o.gone.pumpExited()
+		select {
+		case <-o.gone.toldCh():
+		case <-ctx.Done():
+			return false
+		}
 	}
 	if b, ok := o.recoveryMessageProcessor.(interface{ Barrier(context.Context) error }); ok {
 		if err := b.Barrier(ctx); err != nil {
@@ -1397,6 +1415,18 @@ type sessionGone struct {
 	pump, pumpDone     bool
 	posted             bool
 	post               func()
+	// told is closed once the end has been told (post returned); created on first use.
+	told chan struct{}
+}
+
+// toldCh is closed when the end has been told to the recovery.
+func (g *sessionGone) toldCh() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.told == nil {
+		g.told = make(chan struct{})
+	}
+	return g.told
 }
 
 // consumerExited says the channel consumer has exited for good.
@@ -1432,5 +1462,11 @@ func (g *sessionGone) arrive(mark func()) {
 	g.mu.Unlock()
 	if both {
 		g.post()
+		g.mu.Lock()
+		if g.told == nil {
+			g.told = make(chan struct{})
+		}
+		close(g.told)
+		g.mu.Unlock()
 	}
 }

@@ -108,15 +108,57 @@ type Subscription struct {
 
 	// graceful is set when a graceful drain starts: only then does the pump wait for the
 	// recovery at the end of the stream, so that the marker of the last settlement is queued
-	// before the stream closes. markersLost is set when that wait did not complete: a marker
-	// may be missing, and Close says so.
+	// before the stream closes. markersLost is set when a marker that was owed was not sent:
+	// the wait did not complete, or the pump stopped with markers unsent; Close says so.
 	graceful    atomic.Bool
 	markersLost atomic.Bool
+	// drainBy is the deadline of the graceful drain (the shared shutdown budget), set when it
+	// starts: what the pump waits for at the end of the stream is bounded by it.
+	drainBy atomic.Pointer[time.Time]
+
+	// markersOutstanding counts the markers owed to this subscription that Messages() has
+	// not taken: in the notice queue of the session's loop, behind the completion gate, in
+	// markers, or in the pump's hand. At most maxPendingMarkers (see reserveMarker).
+	markersOutstanding atomic.Int64
+	// markersOverflow is set once the subscription went over that bound.
+	markersOverflow atomic.Bool
 }
 
-// enqueueMarker hands a recovery marker to the pump. It never blocks.
+// maxPendingMarkers is how many recovery markers may be owed to one subscription whose
+// consumer does not read Messages(): each failed or completed recovery of a producer its
+// session awaited adds one, and a consumer that does not read lets them pile up. Past it the
+// subscription ends with ErrRecoveryMarkersOverflow and releases them, so a stalled consumer
+// cannot make the process's memory grow with the recoveries asked for. A consumer that reads,
+// however slowly, never has near that many waiting.
+const maxPendingMarkers = 1024
+
+// reserveMarker counts one more marker owed to the subscription; it reports false when the
+// subscription is over the bound (it is then ended with ErrRecoveryMarkersOverflow, once) or
+// already was: no marker is to be queued for it. It never blocks.
+func (s *Subscription) reserveMarker() bool {
+	if s.markersOverflow.Load() {
+		return false
+	}
+	if s.markersOutstanding.Add(1) <= maxPendingMarkers {
+		return true
+	}
+	if s.markersOverflow.CompareAndSwap(false, true) {
+		s.markerMu.Lock()
+		s.markers = nil // released: nothing more is sent
+		s.markerMu.Unlock()
+		s.abortWithErr(ErrRecoveryMarkersOverflow)
+	}
+	return false
+}
+
+// enqueueMarker hands a recovery marker to the pump. It never blocks. A subscription that went
+// over the bound takes none.
 func (s *Subscription) enqueueMarker(m types.RecoveryMarker) {
 	s.markerMu.Lock()
+	if s.markersOverflow.Load() {
+		s.markerMu.Unlock()
+		return
+	}
 	s.markers = append(s.markers, types.SessionMessage{RecoveryMarker: &m})
 	s.markerMu.Unlock()
 	select {
@@ -132,6 +174,13 @@ func (s *Subscription) takeMarkers() []types.SessionMessage {
 	out := s.markers
 	s.markers = nil
 	return out
+}
+
+// markersQueued reports whether markers wait for the pump.
+func (s *Subscription) markersQueued() bool {
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	return len(s.markers) > 0
 }
 
 // Messages returns the message stream. Closes after termination.
@@ -249,6 +298,9 @@ func (s *Subscription) runShutdown(terminalErr error, workCtx context.Context) {
 	sessionSettled := true
 	if s.underlying != nil {
 		if graceful {
+			if dl, ok := workCtx.Deadline(); ok {
+				s.drainBy.Store(&dl)
+			}
 			s.graceful.Store(true)
 			// Drain-first: intake stops, the in-flight delivery
 			// completes decode + admit + ack, and admitted messages
@@ -355,8 +407,13 @@ func (s *Subscription) runShutdown(terminalErr error, workCtx context.Context) {
 			closeErr = serr
 		}
 	}
-	// The pump gave up waiting for the recovery at the deadline: the completed marker of the
-	// last settlement may not have been delivered, which a clean close must not claim.
+	// the subscription went over its bound of markers (a graceful close won the race against
+	// the abort that says so): markers were released, which a clean close must not claim
+	if closeErr == nil && s.markersOverflow.Load() {
+		closeErr = ErrRecoveryMarkersOverflow
+	}
+	// The pump gave up waiting for the recovery at the deadline, or stopped with markers
+	// unsent: a marker owed may not have been delivered, which a clean close must not claim.
 	if closeErr == nil && s.markersLost.Load() {
 		if closeErr = workCtx.Err(); closeErr == nil {
 			closeErr = context.DeadlineExceeded
@@ -468,4 +525,14 @@ func (s *Subscription) discardBuffered() {
 			return
 		}
 	}
+}
+
+// drainLeft is how long the graceful drain has left of the shared shutdown budget: what the
+// pump waits for at the end of the stream is bounded by it, so that the whole drain stays
+// within the one deadline. A drain with no deadline known gets the whole budget.
+func (s *Subscription) drainLeft() time.Duration {
+	if dl := s.drainBy.Load(); dl != nil {
+		return max(time.Until(*dl), 0)
+	}
+	return s.budget()
 }

@@ -22,8 +22,10 @@ type delayedActor struct {
 	mu      sync.Mutex
 	settled []int
 	release chan struct{}
-	// barrierCalls counts the barrier calls
-	barrierCalls int
+	// barrierCalls counts the barrier calls; goneAtBarrier says the session's departure had been
+	// told when the first one came.
+	barrierCalls  int
+	goneAtBarrier bool
 	// hold, when set, holds the posting of a settlement to the actor until it is closed
 	hold chan struct{}
 }
@@ -43,6 +45,9 @@ func (a *delayedActor) OnSnapshotCompleteSettled(ctx context.Context, s uuid.UUI
 func (a *delayedActor) Barrier(ctx context.Context) error {
 	a.mu.Lock()
 	a.barrierCalls++
+	if a.barrierCalls == 1 {
+		a.goneAtBarrier = len(a.factLog.of("gone")) > 0
+	}
 	a.mu.Unlock()
 	select {
 	case <-a.release:
@@ -61,8 +66,19 @@ func (a *delayedActor) Barrier(ctx context.Context) error {
 
 func finalMarkerHarness(t *testing.T, buffer int, timeout time.Duration) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
 	t.Helper()
+	return finalMarkerHarnessWith(t, buffer, timeout, false)
+}
+
+// finalMarkerHarnessWith is finalMarkerHarness, with the session's departure wired as a real
+// session wires it when withGone: the test says when the consumer and the loop have exited
+// (o.gone.consumerExited, o.gone.loopExited).
+func finalMarkerHarnessWith(t *testing.T, buffer int, timeout time.Duration, withGone bool) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
+	t.Helper()
 	l := &factLog{}
 	o := factSession(l, &stepClock{})
+	if withGone {
+		o.gone = &sessionGone{post: o.postGone}
+	}
 	o.msgCh = make(chan sessionEnvelope)
 	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger(), cfg: Config{recoveryMarkers: true}}
 	a := &delayedActor{factLog: l, c: c, release: make(chan struct{})}
@@ -117,25 +133,24 @@ func TestFinalMarker_GracefulCloseDeliversTheMarkerOfTheLastSettlement(t *testin
 }
 
 // An actor that never catches up: the wait ends at the subscription's shutdown deadline, the
-// marker is lost, and Close says so.
+// marker is lost, and Close says so. The drain's flag is set by hand and Close is called only
+// once the replay is admitted and the pump waits on the actor, so that the deadline cannot
+// expire before the replay is handed over: the test does not depend on how fast it runs.
 func TestFinalMarker_AnActorThatNeverCatchesUpIsReportedByClose(t *testing.T) {
 	o, a, _, sub := finalMarkerHarness(t, 8, 300*time.Millisecond)
-	closeErr := make(chan error, 1)
-	go func() { closeErr <- sub.Close(t.Context()) }()
-	waitFor(t, func() bool { return sub.graceful.Load() }, "the graceful drain started")
+	sub.graceful.Store(true)
 	req := 7
 	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
 	takeSnapshotComplete(t, o, req)
 	waitFor(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return len(a.settled) == 1 }, "the settlement told to the actor")
 	close(o.msgCh)
 	readMessage(t, sub)
-	select {
-	case err := <-closeErr:
-		if err == nil {
-			t.Fatal("Close = nil, but the completed marker was lost")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not return: the wait for the actor is unbounded")
+	waitFor(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.barrierCalls == 1 }, "the pump waiting for the actor")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := sub.Close(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close = %v, want the deadline: the completed marker was lost", err)
 	}
 	select {
 	case <-sub.pumpDone:
@@ -235,5 +250,188 @@ func TestTerminalError_IsLookedAtBeforeTheMarkersAreFlushedAtTheEndOfTheStream(t
 	}
 	if !errors.Is(sub.Err(), boom) {
 		t.Fatalf("Err() = %v, want the terminal error", sub.Err())
+	}
+}
+
+// The session's departure is told after its last settlement, and the actor has it before the
+// pump takes the markers of its final flush: the pump waits for the departure, which waits for
+// the consumer and the loop to have exited, and the barrier it asks for comes after it. A
+// recovery that ends after that no longer awaits the session.
+func TestFinalMarker_TheDepartureFollowsTheSettlementAndPrecedesTheBarrier(t *testing.T) {
+	o, a, _, sub := finalMarkerHarnessWith(t, 8, 10*time.Second, true)
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- sub.Close(t.Context()) }()
+	waitFor(t, func() bool { return sub.graceful.Load() }, "the graceful drain started")
+	req := 7
+	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
+	takeSnapshotComplete(t, o, req)
+	waitFor(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return len(a.settled) == 1 }, "the settlement told to the actor")
+	close(o.msgCh) // the stream ends; the consumer and the loop have not reported their exit yet
+	readMessage(t, sub)
+	time.Sleep(100 * time.Millisecond)
+	a.mu.Lock()
+	early := a.barrierCalls
+	a.mu.Unlock()
+	if early != 0 {
+		t.Fatalf("barrier asked for %d times before the departure of the session could be told", early)
+	}
+	o.gone.consumerExited()
+	o.gone.loopExited()
+	waitFor(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.barrierCalls == 1 }, "the pump asking for the barrier")
+	a.mu.Lock()
+	seen := a.goneAtBarrier
+	a.mu.Unlock()
+	if !seen {
+		t.Fatal("the barrier was asked for before the departure of the session was told")
+	}
+	kinds := a.factLog.kinds()
+	settled, gone := -1, -1
+	for i, k := range kinds {
+		switch k {
+		case "snapshot-settled":
+			settled = i
+		case "gone":
+			gone = i
+		}
+	}
+	if settled < 0 || gone < settled {
+		t.Fatalf("facts %v: the departure must come after the settlement", kinds)
+	}
+	close(a.release)
+	m, ok := <-sub.Messages()
+	if !ok || m.RecoveryMarker == nil || m.RecoveryMarker.RequestID != req {
+		t.Fatalf("message = %+v, open = %v, want the marker of request %d", m, ok, req)
+	}
+	if err := <-closeErr; err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+}
+
+// A consumer or loop that never reports its exit holds the departure back; the wait ends at the
+// shutdown deadline, and Close says a marker may be missing.
+func TestFinalMarker_ADepartureThatCannotBeToldIsBoundedByTheDeadline(t *testing.T) {
+	o, a, _, sub := finalMarkerHarnessWith(t, 8, 300*time.Millisecond, true)
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- sub.Close(t.Context()) }()
+	waitFor(t, func() bool { return sub.graceful.Load() }, "the graceful drain started")
+	close(o.msgCh) // the consumer and the loop never report
+	select {
+	case err := <-closeErr:
+		if err == nil {
+			t.Fatal("Close = nil although the departure could not be told")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return: the wait for the departure is unbounded")
+	}
+	if a.barrierCalls != 0 {
+		t.Fatalf("barrier asked for %d times without the departure", a.barrierCalls)
+	}
+}
+
+// What the pump of a graceful drain waits for is bounded by what the drain has left of its
+// budget, not by a whole budget started at the end of the stream.
+func TestFinalMarker_TheWaitIsBoundedByWhatTheDrainHasLeft(t *testing.T) {
+	_, _, _, sub := finalMarkerHarness(t, 8, 10*time.Second)
+	if got := sub.drainLeft(); got != 10*time.Second {
+		t.Fatalf("drainLeft without a drain = %s, want the whole budget", got)
+	}
+	dl := time.Now().Add(250 * time.Millisecond)
+	sub.drainBy.Store(&dl)
+	if got := sub.drainLeft(); got <= 0 || got > 250*time.Millisecond {
+		t.Fatalf("drainLeft = %s, want what is left of 250ms", got)
+	}
+	past := time.Now().Add(-time.Second)
+	sub.drainBy.Store(&past)
+	if got := sub.drainLeft(); got != 0 {
+		t.Fatalf("drainLeft past the deadline = %s, want 0", got)
+	}
+}
+
+// A marker the pump was sending into a full Messages() when it was stopped is lost: it is
+// recorded, so that a close that finds the buffer empty afterwards (the consumer read it all
+// after the pump was gone) does not report a clean drain.
+func TestFinalMarker_AMarkerUnsentWhenThePumpStopsIsReportedByClose(t *testing.T) {
+	_, _, _, sub := finalMarkerHarness(t, 1, 5*time.Second)
+	sub.messages <- types.SessionMessage{} // full
+	sub.enqueueMarker(types.RecoveryMarker{RequestID: 5, Outcome: types.RecoveryMarkerCompleted})
+	waitFor(t, func() bool { return !sub.markersQueued() }, "the pump taking the marker in hand")
+	if !sub.stopPump() { // the pump is blocked on the marker send and stops
+		t.Fatal("the pump did not stop")
+	}
+	if !sub.markersLost.Load() {
+		t.Fatal("the unsent marker was not recorded")
+	}
+	<-sub.messages // the consumer reads the last message: the buffer is empty
+	if err := sub.Close(t.Context()); err == nil {
+		t.Fatal("Close = nil, but a marker was owed and never sent")
+	}
+}
+
+// Markers still waiting in the queue when the pump is stopped are lost too.
+func TestFinalMarker_MarkersQueuedWhenThePumpStopsAreReportedByClose(t *testing.T) {
+	_, _, _, sub := finalMarkerHarness(t, 1, 5*time.Second)
+	sub.messages <- types.SessionMessage{}
+	sub.enqueueMarker(types.RecoveryMarker{RequestID: 1})
+	waitFor(t, func() bool { return !sub.markersQueued() }, "the pump taking the first marker in hand")
+	sub.enqueueMarker(types.RecoveryMarker{RequestID: 2}) // behind the one the pump is stuck on
+	sub.stopPump()
+	<-sub.messages
+	if err := sub.Close(t.Context()); err == nil {
+		t.Fatal("Close = nil, but two markers were owed and never sent")
+	}
+}
+
+// closedActor stands for a recovery manager that is closed: its barrier says so.
+type closedActor struct{ *factLog }
+
+func (closedActor) Barrier(context.Context) error { return recovery.ErrManagerClosed }
+
+// A closed recovery owes no marker: the wait for it is over, true, and a graceful close is clean.
+func TestAwaitRecoveryFacts_AClosedManagerOwesNothing(t *testing.T) {
+	o, _, _, sub := finalMarkerHarness(t, 8, 5*time.Second)
+	o.recoveryMessageProcessor = closedActor{&factLog{}}
+	if !o.awaitRecoveryFacts(make(chan struct{}), time.Second) {
+		t.Fatal("awaitRecoveryFacts = false for a closed manager, which owes nothing")
+	}
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- sub.Close(t.Context()) }()
+	waitFor(t, func() bool { return sub.graceful.Load() }, "the graceful drain started")
+	close(o.msgCh)
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatalf("Close = %v, want a clean drain on a closed manager", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return")
+	}
+}
+
+// A pump that is stopped while it waits for the actor is released at once, and the wait says
+// false: a marker may be missing.
+func TestAwaitRecoveryFacts_AStoppedPumpIsReleasedFromTheWait(t *testing.T) {
+	o, a, _, _ := finalMarkerHarness(t, 8, 5*time.Second) // the actor's barrier is never released
+	stop := make(chan struct{})
+	got := make(chan bool, 1)
+	go func() { got <- o.awaitRecoveryFacts(stop, time.Minute) }()
+	waitFor(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.barrierCalls == 1 }, "the wait reaching the barrier")
+	close(stop)
+	select {
+	case ok := <-got:
+		if ok {
+			t.Fatal("awaitRecoveryFacts = true for a wait that was stopped")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stopped wait did not return")
+	}
+}
+
+// A recovery processor with no barrier has no handling to wait for: the facts told to it are
+// the only ones, and they are posted: true.
+func TestAwaitRecoveryFacts_AProcessorWithoutABarrierOwesNothing(t *testing.T) {
+	l := &factLog{}
+	o := factSession(l, &stepClock{})
+	if !o.awaitRecoveryFacts(make(chan struct{}), time.Second) {
+		t.Fatal("awaitRecoveryFacts = false for a processor with no barrier")
 	}
 }
