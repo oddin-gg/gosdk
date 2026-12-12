@@ -435,3 +435,30 @@ func TestAwaitRecoveryFacts_AProcessorWithoutABarrierOwesNothing(t *testing.T) {
 		t.Fatal("awaitRecoveryFacts = false for a processor with no barrier")
 	}
 }
+
+// With the markers off, a graceful close of an ordinary subscription waits for no recovery
+// actor: the actor's barrier is never released here, and Close still returns nil promptly
+// without asking for it.
+func TestFinalMarker_AGracefulDrainWithMarkersOffSkipsTheRecoveryWait(t *testing.T) {
+	o, a, c, sub := finalMarkerHarnessWith(t, 8, 10*time.Second, true)
+	c.cfg.recoveryMarkers = false
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- sub.Close(t.Context()) }()
+	waitFor(t, func() bool { return sub.graceful.Load() }, "the graceful drain started")
+	close(o.msgCh)
+	o.gone.consumerExited()
+	o.gone.loopExited()
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatalf("Close = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close waited for the recovery actor although the markers are off")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.barrierCalls != 0 {
+		t.Fatalf("barrier called %d times with the markers off", a.barrierCalls)
+	}
+}
