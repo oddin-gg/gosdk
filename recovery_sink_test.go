@@ -107,7 +107,9 @@ func TestRecoverySink_UnreadCompletionsAreBoundedAndTheDropShowsInSeqAndTheLog(t
 		lastSeq = ev.Seq
 		delivered++
 	}
-	if want := recoveryEventBuffer + drops + 1; firstGapAfter != want {
+	// the completion the goroutine holds for the send (first after the buffer) is committed: the
+	// oldest waiting ones behind it are the ones dropped
+	if want := recoveryEventBuffer + drops + 2; firstGapAfter != want {
 		t.Fatalf("the gap is before request %d, want the oldest waiting ones dropped: before %d", firstGapAfter, want)
 	}
 	if lastSeq != uint64(total) {

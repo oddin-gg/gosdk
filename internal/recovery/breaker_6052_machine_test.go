@@ -1,9 +1,10 @@
 package recovery
 
 import (
-	"github.com/google/uuid"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Breaker cases for the end-of-recovery report (RequestEnd) the client turns into markers.
