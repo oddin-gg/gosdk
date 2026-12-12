@@ -6,7 +6,9 @@ import (
 
 	"github.com/google/uuid"
 
+	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
 	"github.com/oddin-gg/gosdk/internal/recovery"
+	"github.com/oddin-gg/gosdk/types"
 )
 
 func pendingCount(o *oddsFeedSessionImpl) int {
@@ -161,5 +163,38 @@ func TestSettlementEnd_AnEndDuringTheReceiptRegistersNoWaiter(t *testing.T) {
 	}
 	if n, p := waitingInGate(o), pendingCount(o); n != 0 || p != 0 {
 		t.Fatalf("%d waiters and %d pending for recoveries that ended before their waiters were registered", n, p)
+	}
+}
+
+// awaitsOnly awaits the settlement of one producer's request.
+type awaitsOnly struct {
+	*factLog
+	producer, req int
+}
+
+func (p awaitsOnly) OnSnapshotCompleteReceived(ctx context.Context, s uuid.UUID, prod, req int, taken recovery.Stamp) (bool, error) {
+	_, err := p.factLog.OnSnapshotCompleteReceived(ctx, s, prod, req, taken)
+	return prod == p.producer && req == p.req, err
+}
+
+// Settlements are kept per (producer, request): a marker of another producer sharing the
+// id of the awaited request neither takes the place of the genuine one nor is settled.
+func TestSettlementEnd_AForeignMarkerSharingTheIDDoesNotTakeTheSlot(t *testing.T) {
+	l := &factLog{}
+	o := factSession(l, &stepClock{})
+	o.recoveryMessageProcessor = awaitsOnly{factLog: l, producer: 3, req: 7}
+	o.gate.handOver()
+	o.processFeedMessage(t.Context(), &types.FeedMessage{Message: &feedXML.SnapshotComplete{ProductID: 4, RequestID: 7}}, types.AllMessageInterest, nil, false, nil, 0, 1)
+	if n := waitingInGate(o); n != 0 {
+		t.Fatalf("the foreign marker registered %d settlements", n)
+	}
+	takeSnapshotComplete(t, o, 7) // producer 3: the genuine one
+	if n := waitingInGate(o); n != 1 {
+		t.Fatalf("%d settlements for the genuine marker, want 1", n)
+	}
+	o.gate.settle()
+	waitFor(t, func() bool { return len(l.of("snapshot-settled")) == 1 }, "the genuine settlement")
+	if got := l.of("snapshot-settled")[0]; got.producer != 3 {
+		t.Fatalf("settled for producer %d, want 3", got.producer)
 	}
 }
