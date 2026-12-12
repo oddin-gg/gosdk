@@ -2511,7 +2511,11 @@ func (c *Client) routingKeys(cfg subscribeConfig) ([]string, error) {
 		} else {
 			keysSet[fmt.Sprintf("%s.#", base)] = struct{}{}
 		}
-		keysSet[snapshotKey] = struct{}{}
+		// a system-alive subscription takes no part in a recovery: it is never one of the
+		// sessions a recovery awaits, so the completions of snapshots are no concern of it
+		if cfg.messageInterest != types.SystemAliveOnly {
+			keysSet[snapshotKey] = struct{}{}
+		}
 	}
 	if cfg.messageInterest != types.SystemAliveOnly {
 		keysSet[string(types.SystemAliveOnly)] = struct{}{}
