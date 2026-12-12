@@ -304,6 +304,8 @@ type Client struct {
 	lastDropWarnAPI  atomic.Int64
 	// lastDropWarnRecovery throttles the warning of a dropped completion.
 	lastDropWarnRecovery atomic.Int64
+	// warnBusy* say a warning of that channel is still in the user's logger (see warnAsync).
+	warnBusyConn, warnBusyAPI, warnBusyRecovery atomic.Bool
 }
 
 // RecoveryEventKind discriminates the populated payload on a
@@ -2283,9 +2285,40 @@ func (c *Client) warnDrop(lastWarn *atomic.Int64, name string, capacity int) {
 	now := time.Now().UnixNano()
 	prev := lastWarn.Load()
 	if now-prev >= int64(dropWarnInterval) && lastWarn.CompareAndSwap(prev, now) {
-		c.logger.WithField("channel", name).
-			WithField("capacity", capacity).
-			Warn("event channel overflow; dropped oldest event")
+		c.warnAsync(lastWarn, func() {
+			c.logger.WithField("channel", name).
+				WithField("capacity", capacity).
+				Warn("event channel overflow; dropped oldest event")
+		})
+	}
+}
+
+// warnAsync tells a warning to the user's logger off the caller's path. The callers hold the
+// event lock (the shutdown takes it for writing) and, for the recovery events, run on the
+// recovery's goroutine, so a logger that blocks must hold neither: the warning is told from
+// its own goroutine, at most one per throttle (key) at a time, and a warning that finds the
+// previous one of its key still in the logger is not told.
+func (c *Client) warnAsync(key *atomic.Int64, tell func()) (started bool) {
+	busy := c.warnBusy(key)
+	if !busy.CompareAndSwap(false, true) {
+		return false
+	}
+	go func() {
+		defer busy.Store(false)
+		tell()
+	}()
+	return true
+}
+
+// warnBusy is the flag of the warning the throttle key belongs to.
+func (c *Client) warnBusy(key *atomic.Int64) *atomic.Bool {
+	switch key {
+	case &c.lastDropWarnConn:
+		return &c.warnBusyConn
+	case &c.lastDropWarnAPI:
+		return &c.warnBusyAPI
+	default:
+		return &c.warnBusyRecovery
 	}
 }
 
@@ -2319,9 +2352,11 @@ func (c *Client) warnRecoveryDrop(int) {
 	now := time.Now().UnixNano()
 	prev := c.lastDropWarnRecovery.Load()
 	if now-prev >= int64(dropWarnInterval) && c.lastDropWarnRecovery.CompareAndSwap(prev, now) {
-		c.logger.WithField("channel", "recovery").
-			WithField("capacity", maxPendingCompletions).
-			Warn("RecoveryEvents() is not being read; dropped the oldest event-recovery completion (Seq skips it); the recovery handle still ends")
+		c.warnAsync(&c.lastDropWarnRecovery, func() {
+			c.logger.WithField("channel", "recovery").
+				WithField("capacity", maxPendingCompletions).
+				Warn("RecoveryEvents() is not being read; dropped the oldest event-recovery completion (Seq skips it); the recovery handle still ends")
+		})
 	}
 }
 
