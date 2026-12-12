@@ -244,8 +244,23 @@ type mSession struct {
 	// machine handled: everything taken before it has been handled.
 	settledTake time.Duration
 	markers     map[int]bool
-	owed        []*owedItem
-	limit       int
+	// takenN and settledN count the messages the session took and the ones its pump settled
+	// (admitted to the subscription's buffer): a settlement through a marker waits for the
+	// messages taken before it. unsettled are the markers whose receipt is told and whose
+	// settlement is not, in the order taken; settled and dropped are the requests whose
+	// settlement was told, and the ones the session dropped (a disabled producer).
+	takenN, settledN int
+	unsettled        []unsettledMarker
+	settled          map[int]bool
+	dropped          map[int]bool
+	owed             []*owedItem
+	limit            int
+}
+
+// unsettledMarker is a receipt told whose settlement waits for the messages taken before it.
+type unsettledMarker struct {
+	producer, request int
+	need              int // the messages that must have settled first
 }
 
 type postedFact struct {
@@ -404,7 +419,7 @@ func newWorld(t *testing.T, seed int64, opts worldOptions) *world {
 	}
 	limit := 70 + w.rnd.Intn(150)
 	for n := 1; n <= 2; n++ {
-		w.sess = append(w.sess, &mSession{n: n, bound: true, speed: 50, markers: map[int]bool{}, openInvolved: map[int]time.Duration{}, limit: limit})
+		w.sess = append(w.sess, &mSession{n: n, bound: true, speed: 50, markers: map[int]bool{}, settled: map[int]bool{}, dropped: map[int]bool{}, openInvolved: map[int]time.Duration{}, limit: limit})
 		w.f.open(n, all)
 	}
 	w.f.startFeed()
@@ -600,6 +615,13 @@ func (w *world) seeCompletions() {
 		id, _ := strconv.Atoi(m[1])
 		w.completed[id] = true
 		r := w.requests[id]
+		if r != nil {
+			for _, s := range w.sess {
+				if s.markers[id] && !s.settled[id] && !s.dropped[id] {
+					w.fail("17 settlement", "recovery %d completed with session %d's receipt told and its settlement not", id, s.n)
+				}
+			}
+		}
 		if r == nil {
 			continue
 		}
@@ -1209,6 +1231,27 @@ func (w *world) consume(s *mSession) {
 	if s.pump != nil && s.speed != 0 && w.rnd.Intn(2) == 0 {
 		w.settlePump(s)
 	}
+	w.settleMarkers(s)
+}
+
+// settleMarkers tells the machine the settlements that are due, in the order of the markers:
+// the messages taken before a marker have settled (the pump admitted them), and the session's
+// worker posts it, now or a second later. A stalled subscriber (speed 0) settles nothing.
+// What is not told when the world ends is lost with the session, as a close before it.
+func (w *world) settleMarkers(s *mSession) {
+	for len(s.unsettled) > 0 && s.speed != 0 {
+		u := s.unsettled[0]
+		if s.settledN < u.need {
+			return
+		}
+		if !w.calm && w.rnd.Intn(3) == 0 {
+			return
+		}
+		s.unsettled = s.unsettled[1:]
+		s.settled[u.request] = true
+		w.note("s%d settled through the marker of %d", s.n, u.request)
+		w.call(func() { w.f.m.markerSettled(sid(s.n), u.producer, u.request) })
+	}
 }
 
 // take is the session taking a delivery: the ground truth of replay traffic, and the fact
@@ -1240,8 +1283,10 @@ func (w *world) take(s *mSession, it qItem) {
 			w.owedSeen++
 			s.owed = append(s.owed, &owedItem{s: s, producer: it.producer, gen: it.gen, enq: it.enq, seq: it.seq, byDisable: true})
 		case it.kind == kindReplay && it.request < 900000:
+			s.dropped[it.request] = true
 			w.call(func() { w.f.m.recoveryDiscarded(sid(s.n), it.producer, it.request) })
 		case it.kind == kindMarker && it.request < 900000:
+			s.dropped[it.request] = true
 			w.call(func() { w.f.m.recoveryDiscarded(sid(s.n), it.producer, it.request) })
 			w.call(func() { w.f.m.snapshotComplete(sid(s.n), it.producer, it.request, stamp) })
 		}
@@ -1261,11 +1306,14 @@ func (w *world) take(s *mSession, it qItem) {
 		}
 		s.markers[it.request] = true
 		w.call(func() { w.f.m.snapshotComplete(sid(s.n), it.producer, it.request, stamp) })
-		w.call(func() { w.f.m.markerSettled(sid(s.n), it.producer, it.request) })
+		// the settlement is a separate fact: it comes from the session's ordered worker
+		// once the messages taken before the marker have been admitted (see settleMarkers)
+		s.unsettled = append(s.unsettled, unsettledMarker{producer: it.producer, request: it.request, need: s.takenN})
 	default:
 		if s.pump != nil {
 			w.settlePump(s)
 		}
+		s.takenN++
 		s.pump = &pf
 	}
 }
@@ -1273,6 +1321,7 @@ func (w *world) take(s *mSession, it qItem) {
 func (w *world) settlePump(s *mSession) {
 	pf := *s.pump
 	s.pump = nil
+	s.settledN++
 	if pf.item.kind == kindReplay && w.rnd.Intn(50) == 0 {
 		// the actor's queue was full: a replayed message's sample is dropped
 		w.note("s%d sample of R%d dropped", s.n, pf.item.seq)
