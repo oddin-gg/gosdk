@@ -293,7 +293,10 @@ func (o *oddsFeedSessionImpl) pumpAttach() { o.gone.pumpAttach() }
 
 // pumpFinished says the pump that reads RespCh has returned: nothing handed to it will be
 // settled any more, so the session's end may be told (see sessionGone).
-func (o *oddsFeedSessionImpl) pumpFinished() { o.gone.pumpExited() }
+func (o *oddsFeedSessionImpl) pumpFinished() {
+	o.releaseSettlements()
+	o.gone.pumpExited()
+}
 
 func (o *oddsFeedSessionImpl) IsReplay() bool {
 	return o.isReplay
@@ -797,8 +800,15 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 		// cannot make a snapshot that arrived in time look lost. That the replay before it
 		// has reached the subscriptions is a second fact (settled, below), which the
 		// recovery waits for before it completes and the producer comes up.
+		// The request is reserved before the receipt is told: the end of its recovery may
+		// come the moment the receipt has been handled, and must find it.
+		key := settlementKey{producerID, msg.RequestID}
+		reserved := o.pending.reserve(key)
 		settle, err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID, taken)
 		if err != nil {
+			if reserved {
+				o.pending.release(key)
+			}
 			o.logger.WithError(err).
 				WithField("producer_id", producerID).
 				WithField("request_id", msg.RequestID).
@@ -811,7 +821,7 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 		// envelope is handed over like a message of the stream: it counts for the gate, so
 		// the settlement below waits for its admission too (and its ack, which fires on
 		// admission, never precedes it).
-		o.settleThroughMarker(ctx, producerID, msg.RequestID, settle, emitRaw, rawMsg, ack)
+		o.settleThroughMarker(ctx, producerID, msg.RequestID, settle, reserved, emitRaw, rawMsg, ack)
 		return
 	}
 
@@ -972,32 +982,135 @@ func (o *oddsFeedSessionImpl) sendFinal(ctx context.Context, env sessionEnvelope
 	return false
 }
 
-// pendingSettlements are the requests whose settlement through a snapshot_complete is
-// registered with the gate and not posted yet, at most one each. The recovery tells which
-// requests it awaits, so at most one per request in flight is held.
-type pendingSettlements struct {
-	mu  sync.Mutex
-	ids map[int]struct{}
+// settlementKey identifies the recovery request a session's settlement is for: the
+// producer that owns the request and its id. The ids of two producers, or of another
+// client's request, may coincide; they are never one request.
+type settlementKey struct{ producerID, requestID int }
+
+// pendingEntry is the state of one request's settlement: reserved before the receipt is
+// told, then the gate's waiter once the delivery is handed over.
+type pendingEntry struct {
+	waiter uint64 // the gate's id of the waiter, 0 while none is registered
+	ended  bool   // the recovery ended before the waiter was registered
 }
 
-// add registers the request and reports whether it was not registered already.
-func (p *pendingSettlements) add(requestID int) bool {
+// pendingSettlements are the requests whose settlement through a snapshot_complete is
+// reserved or registered with the gate and not posted yet, at most one each. A request is
+// reserved before its receipt is told, so the end of the recovery (which may come the
+// moment the receipt has been handled) always finds it; and when the recovery ends, or the
+// session stops, its waiter leaves the gate: a subscriber that is stalled cannot make the
+// gate grow with the settlements of recoveries that are over.
+type pendingSettlements struct {
+	mu  sync.Mutex
+	ids map[settlementKey]*pendingEntry
+	// closed says the session has stopped: nothing is reserved any more.
+	closed bool
+}
+
+// reserve registers the request and reports whether it was not registered already.
+func (p *pendingSettlements) reserve(k settlementKey) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, dup := p.ids[requestID]; dup {
+	if p.closed {
+		return false
+	}
+	if _, dup := p.ids[k]; dup {
 		return false
 	}
 	if p.ids == nil {
-		p.ids = make(map[int]struct{})
+		p.ids = make(map[settlementKey]*pendingEntry)
 	}
-	p.ids[requestID] = struct{}{}
+	p.ids[k] = &pendingEntry{}
 	return true
 }
 
-func (p *pendingSettlements) remove(requestID int) {
+// release drops the reservation of a request that is not awaited after all.
+func (p *pendingSettlements) release(k settlementKey) {
 	p.mu.Lock()
-	delete(p.ids, requestID)
+	delete(p.ids, k)
 	p.mu.Unlock()
+}
+
+// attach is called with the gate's id of the request's waiter. It reports false when the
+// recovery ended meanwhile (the reservation is gone: the waiter is to be cancelled).
+func (p *pendingSettlements) attach(k settlementKey, waiter uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.ids[k]
+	if e == nil || e.ended {
+		delete(p.ids, k)
+		return false
+	}
+	e.waiter = waiter
+	return true
+}
+
+// begin reports whether the registration of the request's waiter may go on: false when the
+// recovery has ended (or the session stopped) since it was reserved; the reservation is
+// then dropped.
+func (p *pendingSettlements) begin(k settlementKey) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.ids[k]
+	if e == nil || e.ended {
+		delete(p.ids, k)
+		return false
+	}
+	return true
+}
+
+func (p *pendingSettlements) remove(k settlementKey) {
+	p.mu.Lock()
+	delete(p.ids, k)
+	p.mu.Unlock()
+}
+
+// end takes the request out: it returns the waiter to cancel (0 for none). A request still
+// reserved without a waiter is marked ended, and begin or attach then refuses it.
+func (p *pendingSettlements) end(k settlementKey) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.ids[k]
+	if e == nil {
+		return 0
+	}
+	if e.waiter == 0 {
+		e.ended = true
+		return 0
+	}
+	delete(p.ids, k)
+	return e.waiter
+}
+
+// closeAll stops the reservations and returns every waiter still registered.
+func (p *pendingSettlements) closeAll() []uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	var ws []uint64
+	for _, e := range p.ids {
+		if e.waiter != 0 {
+			ws = append(ws, e.waiter)
+		}
+	}
+	p.ids = nil
+	return ws
+}
+
+// requestEnded is told that the recovery of the request is over, however it ended: the
+// settlement the session still holds for it is cancelled, for nothing awaits it.
+func (o *oddsFeedSessionImpl) requestEnded(producerID, requestID int) {
+	if w := o.pending.end(settlementKey{producerID, requestID}); w != 0 {
+		o.gate.cancel(w)
+	}
+}
+
+// releaseSettlements cancels the settlements still waiting in the gate: the session stops,
+// and the pump settles nothing more.
+func (o *oddsFeedSessionImpl) releaseSettlements() {
+	for _, w := range o.pending.closeAll() {
+		o.gate.cancel(w)
+	}
 }
 
 // settleThroughMarker finishes the delivery of a snapshot_complete whose receipt was told: it
@@ -1006,10 +1119,13 @@ func (p *pendingSettlements) remove(requestID int) {
 // including it has been admitted to the subscription's buffer, it has the recovery told that
 // the session has settled through the marker. That is posted from the session's ordered
 // worker, never from the pump's goroutine, which it must not be able to wedge (see notes).
-func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerID, requestID int, settle, emitRaw bool, rawMsg *types.RawFeedMessage, ack func()) {
+func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerID, requestID int, settle, reserved, emitRaw bool, rawMsg *types.RawFeedMessage, ack func()) {
 	if emitRaw {
 		raw := sessionEnvelope{msg: types.SessionMessage{RawFeedMessage: cloneRawEnvelope(rawMsg)}, ack: ack, settled: func() {}}
 		if !o.sendFinal(ctx, raw) {
+			if reserved {
+				o.pending.release(settlementKey{producerID, requestID})
+			}
 			return // shutdown: delivery stays unacked and the marker unsettled; the session is going
 		}
 	} else {
@@ -1018,12 +1134,16 @@ func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerI
 	// a settlement is registered only for a request the recovery awaits, and once per request
 	// while it is pending: a marker of another client's request, or a repeat, changes
 	// nothing, and cannot grow the gate behind a slow subscriber
-	if !settle || !o.pending.add(requestID) {
+	key := settlementKey{producerID, requestID}
+	if !settle || !reserved || !o.pending.begin(key) {
+		if reserved && !settle {
+			o.pending.release(key)
+		}
 		return
 	}
-	o.gate.after(func() {
+	id := o.gate.after(func() {
 		o.notes.post(func() {
-			defer o.pending.remove(requestID)
+			defer o.pending.remove(key)
 			if err := o.recoveryMessageProcessor.OnSnapshotCompleteSettled(ctx, o.sessionID, producerID, requestID); err != nil {
 				o.logger.WithError(err).
 					WithField("producer_id", producerID).
@@ -1032,6 +1152,9 @@ func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerI
 			}
 		})
 	}, func() {}, func() {})
+	if !o.pending.attach(key, id) {
+		o.gate.cancel(id) // the recovery ended while the waiter was being registered
+	}
 }
 
 // afterHandedSettled runs fn once every message the session handed to the pump up to the
@@ -1165,12 +1288,14 @@ type completionGate struct {
 	handed  uint64
 	settled uint64
 	waiting []gateWaiter
+	nextID  uint64
 	// runq is what is to run, in order; running says a goroutine is running it.
 	runq    []gateWaiter
 	running bool
 }
 
 type gateWaiter struct {
+	id    uint64
 	until uint64
 	fn    func()
 	done  func()
@@ -1199,16 +1324,41 @@ func (g *completionGate) settle() {
 	g.drain()
 }
 
-func (g *completionGate) after(fn func(), hold, release func()) {
+// after runs fn once every message handed over so far has settled. It returns the id the
+// waiter can be cancelled by, 0 when fn is ready at once (it is queued to run, not
+// cancellable).
+func (g *completionGate) after(fn func(), hold, release func()) uint64 {
 	g.mu.Lock()
 	if g.settled >= g.handed {
 		g.runq = append(g.runq, gateWaiter{fn: fn, done: func() {}})
 		g.drain()
-		return
+		return 0
 	}
 	hold()
-	g.waiting = append(g.waiting, gateWaiter{until: g.handed, fn: fn, done: release})
+	g.nextID++
+	id := g.nextID
+	g.waiting = append(g.waiting, gateWaiter{id: id, until: g.handed, fn: fn, done: release})
 	g.mu.Unlock()
+	return id
+}
+
+// cancel takes the waiter that has not become ready out: fn never runs, release does. It
+// reports whether the waiter was still waiting.
+func (g *completionGate) cancel(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	g.mu.Lock()
+	i := slices.IndexFunc(g.waiting, func(w gateWaiter) bool { return w.id == id })
+	if i < 0 {
+		g.mu.Unlock()
+		return false
+	}
+	w := g.waiting[i]
+	g.waiting = slices.Delete(g.waiting, i, i+1)
+	g.mu.Unlock()
+	w.done()
+	return true
 }
 
 // drain runs what is queued, in order, unless another goroutine already does; g.mu is held on

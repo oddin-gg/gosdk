@@ -2043,6 +2043,7 @@ func (c *Client) flushMarkers(sub *Subscription) bool {
 // taken out of the recovery because it dropped a message (e.Dropped) is told it failed. A
 // subscription whose Subscribe has not returned yet is found among the opening ones.
 func (c *Client) onRequestEnd(e recovery.RequestEnd) {
+	c.endSettlements(e)
 	if !c.cfg.recoveryMarkers {
 		return
 	}
@@ -2078,6 +2079,32 @@ func (c *Client) onRequestEnd(e recovery.RequestEnd) {
 		} else {
 			queue()
 		}
+	}
+}
+
+// endSettlements tells the sessions that the recovery of a request is over, with the markers
+// on or off: the settlement a session still holds for it cancels, for nothing awaits it
+// (see pendingSettlements). Every session is told, not only the ones the recovery named: a
+// session that was not named holds nothing for the request and ignores it.
+func (c *Client) endSettlements(e recovery.RequestEnd) {
+	type ender interface {
+		requestEnded(producerID, requestID int)
+	}
+	c.subsMu.Lock()
+	var enders []ender
+	for _, sub := range c.opening {
+		if en, ok := sub.underlying.(ender); ok {
+			enders = append(enders, en)
+		}
+	}
+	for _, sub := range c.subs {
+		if en, ok := sub.underlying.(ender); ok {
+			enders = append(enders, en)
+		}
+	}
+	c.subsMu.Unlock()
+	for _, en := range enders {
+		en.requestEnded(e.ProducerID, e.RequestID)
 	}
 }
 
