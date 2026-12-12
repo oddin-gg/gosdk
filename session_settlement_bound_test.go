@@ -1,7 +1,15 @@
 package gosdk
 
 import (
+	"context"
+	"errors"
 	"testing"
+
+	"github.com/google/uuid"
+
+	feedXML "github.com/oddin-gg/gosdk/internal/feed/xml"
+	"github.com/oddin-gg/gosdk/internal/recovery"
+	"github.com/oddin-gg/gosdk/types"
 )
 
 func waitingInGate(o *oddsFeedSessionImpl) int {
@@ -24,10 +32,53 @@ func TestSettlementBound_ForeignMarkersRegisterNothingBehindABlockedDelivery(t *
 	if n := waitingInGate(o); n != 0 {
 		t.Fatalf("%d settlements waiting in the gate for markers nothing awaits, want 0", n)
 	}
+	// the reservation made before the receipt is released too, while the delivery is blocked
+	if n := pendingCount(o); n != 0 {
+		t.Fatalf("%d reservations kept for markers nothing awaits, want 0", n)
+	}
 	o.gate.settle()
 	o.notes.post(func() {})
 	if got := l.of("snapshot-settled"); len(got) != 0 {
 		t.Fatalf("settlements told for foreign markers: %+v", got)
+	}
+}
+
+// refusingReceipt is a recovery that does not take a snapshot_complete in.
+type refusingReceipt struct{ *factLog }
+
+func (refusingReceipt) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
+	return false, errors.New("closed")
+}
+
+// A snapshot_complete the recovery refuses (the delivery stays unacked) leaves no reservation.
+func TestSettlementBound_ARefusedReceiptLeavesNoReservation(t *testing.T) {
+	o := factSession(&factLog{}, &stepClock{})
+	o.recoveryMessageProcessor = refusingReceipt{&factLog{}}
+	for id := 1; id <= 50; id++ {
+		takeSnapshotComplete(t, o, id)
+	}
+	if n := pendingCount(o); n != 0 {
+		t.Fatalf("%d reservations kept for refused receipts, want 0", n)
+	}
+}
+
+// The raw envelope of an awaited snapshot_complete cannot be handed over (the session is
+// going): the reservation made for it is released, and nothing waits in the gate.
+func TestSettlementBound_ACancelledRawHandoverLeavesNoReservation(t *testing.T) {
+	o := factSession(&factLog{}, &stepClock{})
+	o.msgCh = make(chan sessionEnvelope) // nobody reads: only the cancelled context ends the send
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for id := 1; id <= 50; id++ {
+		o.processFeedMessage(ctx, &types.FeedMessage{
+			Message: &feedXML.SnapshotComplete{ProductID: 3, RequestID: id},
+		}, types.AllMessageInterest, func() {}, true, &types.RawFeedMessage{}, 0, 1)
+	}
+	if n := pendingCount(o); n != 0 {
+		t.Fatalf("%d reservations kept for handovers that never happened, want 0", n)
+	}
+	if n := waitingInGate(o); n != 0 {
+		t.Fatalf("%d waiters in the gate, want 0", n)
 	}
 }
 
