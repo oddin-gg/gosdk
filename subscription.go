@@ -117,16 +117,19 @@ type Subscription struct {
 	// starts: what the pump waits for at the end of the stream is bounded by it.
 	drainBy atomic.Pointer[time.Time]
 
-	// markersOutstanding counts the markers owed to this subscription that Messages() has
-	// not taken: in the notice queue of the session's loop, behind the completion gate, in
-	// markers, or in the pump's hand. At most maxPendingMarkers (see reserveMarker).
+	// markersOutstanding counts the markers owed to this subscription that are not yet in
+	// Messages(): in the notice queue of the session's loop, behind the completion gate, in
+	// markers, or in the pump's hand. A marker leaves the count when it is put into
+	// Messages(), not when the consumer reads it: the buffer of Messages() comes on top.
+	// At most maxPendingMarkers (see reserveMarker).
 	markersOutstanding atomic.Int64
 	// markersOverflow is set once the subscription went over that bound.
 	markersOverflow atomic.Bool
 }
 
-// maxPendingMarkers is how many recovery markers may be owed to one subscription whose
-// consumer does not read Messages(): each failed or completed recovery of a producer its
+// maxPendingMarkers is how many recovery markers may wait for admission to Messages() of one
+// subscription whose consumer does not read it (the buffer of Messages() holds more on top):
+// each failed or completed recovery of a producer its
 // session awaited adds one, and a consumer that does not read lets them pile up. Past it the
 // subscription ends with ErrRecoveryMarkersOverflow and releases them, so a stalled consumer
 // cannot make the process's memory grow with the recoveries asked for. A consumer that reads,

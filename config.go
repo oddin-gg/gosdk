@@ -457,9 +457,11 @@ func WithExtendedDataReporting(b bool) Option {
 // request id of the recovery where the message type has one), and the follow-up recovery
 // the SDK asks for has its own marker, which comes after its own replay.
 //
-// The markers a subscription is owed and its consumer has not read are bounded (1024): a
-// consumer that stops reading Messages() while recoveries keep ending cannot make the
-// SDK's memory grow. Past the bound the subscription ends with ErrRecoveryMarkersOverflow
+// The markers the SDK holds for a subscription that are not yet in Messages() are bounded
+// (1024), in addition to the subscription's own message buffer, which they enter as the
+// consumer makes room (a marker already in that buffer is not counted): a consumer that
+// stops reading Messages() while recoveries keep ending cannot make the SDK's memory grow.
+// Past the bound the subscription ends with ErrRecoveryMarkersOverflow
 // (Err()), the markers waiting are released, and Messages() closes after what it holds.
 // Default false: Messages() carries nothing new.
 func WithRecoveryMarkers(b bool) Option {

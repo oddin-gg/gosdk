@@ -851,8 +851,8 @@ channels, read independently, so the SDK orders what it publishes:
   messages of it that the broker still delivers afterwards are not dropped, they arrive
   as ordinary messages after the marker (carrying its request id where the message type
   has one), and the follow-up recovery has its own marker after its own replay. Off by
-  default; nothing new is delivered then. The markers a subscription is owed and its
-  consumer has not read are bounded (1024): past that the subscription ends with
+  default; nothing new is delivered then. The markers the SDK holds for a
+  subscription that are not yet in `Messages()` are bounded (1024, on top of its buffer): past that the subscription ends with
   `ErrRecoveryMarkersOverflow` and its waiting markers are released.
 - `RecoveryEvents()` no longer drops what matters: the statuses of one producer are
   coalesced (the latest is delivered), the completion of an event recovery is delivered

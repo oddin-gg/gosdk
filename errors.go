@@ -107,7 +107,7 @@ var (
 	// ErrRecoveryMarkersOverflow is the terminal cause on Subscription.Err() of a
 	// subscription that WithRecoveryMarkers owed more recovery markers than its consumer
 	// took: Messages() was not read while recoveries kept ending, and the markers waiting
-	// reached the bound (1024). The subscription is ended, its waiting markers released, and
+	// for admission to Messages() reached the bound (1024, on top of its buffer). The subscription is ended, its waiting markers released, and
 	// its stream closed; the consumer reads what Messages() holds, then subscribes again.
 	// Match with errors.Is.
 	ErrRecoveryMarkersOverflow = errors.New("gosdk: too many recovery markers waiting: Messages() is not being read")
