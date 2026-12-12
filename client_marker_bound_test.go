@@ -2,7 +2,7 @@ package gosdk
 
 import (
 	"errors"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,32 +66,44 @@ func TestMarkerBound_TheQueueNeverHoldsMoreThanTheBound(t *testing.T) {
 	}
 }
 
-// A consumer that reads, however many recoveries end, never reaches the bound.
+// A consumer that reads, however many recoveries end, never reaches the bound. The bound is
+// held by construction, not by the scheduler: the producer of the ends never runs more than
+// half the bound ahead of what the consumer has read, so the markers owed stay far below it
+// whatever the consumer's speed.
 func TestMarkerBound_AReadingConsumerNeverOverflows(t *testing.T) {
 	_, _, c, sub := finalMarkerHarness(t, 4, 5*time.Second)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	got := 0
 	const total = maxPendingMarkers * 3
+	const window = maxPendingMarkers / 2
+	var read atomic.Int64
+	progress := make(chan struct{}, 1)
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		for got < total {
+		defer close(done)
+		for read.Load() < total {
 			select {
 			case <-sub.Messages():
-				got++
+				read.Add(1)
+				select {
+				case progress <- struct{}{}:
+				default:
+				}
 			case <-time.After(10 * time.Second):
 				return
 			}
 		}
 	}()
 	for i := range total {
-		c.onRequestEnd(refusedEventRecovery(i))
-		if i%100 == 0 {
-			time.Sleep(time.Millisecond) // the consumer is slower than the recoveries, never stalled
+		for int64(i)-read.Load() >= window { // wait for the consumer: the handshake
+			select {
+			case <-progress:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the consumer stopped reading at %d of %d", read.Load(), total)
+			}
 		}
+		c.onRequestEnd(refusedEventRecovery(i))
 	}
-	wg.Wait()
-	if got != total {
+	<-done
+	if got := read.Load(); got != total {
 		t.Fatalf("read %d markers, want %d", got, total)
 	}
 	if sub.markersOverflow.Load() || sub.Err() != nil {
