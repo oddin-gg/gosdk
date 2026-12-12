@@ -332,6 +332,8 @@ type world struct {
 	violation   string
 	prevLanes   map[laneKey]laneSnap
 	logsSeen    int
+	// endsSeen is how many of the outbox's request ends the settlement invariant has looked at.
+	endsSeen int
 	events      int
 	// statusCount and statusAt are, by producer, how many status changes it had and when
 	// the last was seen.
@@ -598,11 +600,33 @@ func (w *world) call(fn func()) {
 	w.checkOwed()
 }
 
+// checkEndedSettlements holds every recovery that ended as completed to the settlement rule,
+// snapshot recoveries and event recoveries alike: it ends only once each session it awaited,
+// and whose receipt was told, has settled through it. The ends are the outbox's, not the log's,
+// so an event recovery is covered as well.
+func (w *world) checkEndedSettlements() {
+	for ; w.endsSeen < len(w.f.out.finishes); w.endsSeen++ {
+		e := w.f.out.finishes[w.endsSeen]
+		if !e.Completed {
+			continue
+		}
+		for _, s := range w.sess {
+			if !slices.Contains(e.Sessions, sid(s.n)) || slices.Contains(e.Dropped, sid(s.n)) {
+				continue
+			}
+			if s.markers[e.RequestID] && !s.settled[e.RequestID] && !s.dropped[e.RequestID] {
+				w.fail("17 settlement", "recovery %d (event: %v) ended completed with session %d's receipt told and its settlement not", e.RequestID, e.Event, s.n)
+			}
+		}
+	}
+}
+
 var completedLine = regexp.MustCompile(`^INFO Recovery (\d+) of producer (\d+) completed`)
 
 // seeCompletions reads the completions from the log: a completed recovery covers what the
 // sessions that took its marker dropped, from its start to when it was asked for.
 func (w *world) seeCompletions() {
+	w.checkEndedSettlements()
 	w.f.logs.mu.Lock()
 	lines := slices.Clone(w.f.logs.lines[w.logsSeen:])
 	w.logsSeen = len(w.f.logs.lines)
