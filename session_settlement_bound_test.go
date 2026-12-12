@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -11,6 +12,20 @@ import (
 	"github.com/oddin-gg/gosdk/internal/recovery"
 	"github.com/oddin-gg/gosdk/types"
 )
+
+// notesDrained returns once the session's ordered worker has run everything posted to it
+// before the call: a negative assertion made after it cannot pass only because the worker
+// had not been scheduled yet. (noteQueue.post returns before the callback runs.)
+func notesDrained(t *testing.T, o *oddsFeedSessionImpl) {
+	t.Helper()
+	ran := make(chan struct{})
+	o.notes.post(func() { close(ran) })
+	select {
+	case <-ran:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the session's worker never ran")
+	}
+}
 
 func waitingInGate(o *oddsFeedSessionImpl) int {
 	o.gate.mu.Lock()
@@ -37,7 +52,7 @@ func TestSettlementBound_ForeignMarkersRegisterNothingBehindABlockedDelivery(t *
 		t.Fatalf("%d reservations kept for markers nothing awaits, want 0", n)
 	}
 	o.gate.settle()
-	o.notes.post(func() {})
+	notesDrained(t, o)
 	if got := l.of("snapshot-settled"); len(got) != 0 {
 		t.Fatalf("settlements told for foreign markers: %+v", got)
 	}

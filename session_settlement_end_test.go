@@ -39,7 +39,7 @@ func TestSettlementEnd_EndedRecoveriesLeaveNothingBehindABlockedPump(t *testing.
 			t.Fatalf("markers=%v: %d waiters and %d pending after every recovery ended, want 0", markers, n, p)
 		}
 		o.gate.settle()
-		o.notes.post(func() {})
+		notesDrained(t, o)
 		if got := l.of("snapshot-settled"); len(got) != 0 {
 			t.Fatalf("markers=%v: settlements told for recoveries that were over: %d", markers, len(got))
 		}

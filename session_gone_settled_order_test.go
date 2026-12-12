@@ -27,7 +27,7 @@ func TestSessionGone_SettlementOfADrainedMarkerIsToldBeforeTheSessionEnd(t *test
 	o.processFeedMessage(t.Context(), &types.FeedMessage{Message: snapshotCompleteMsg(req)}, types.AllMessageInterest, nil, false, nil, 0, 1)
 	g.consumerExited()
 	g.loopExited()
-	time.Sleep(50 * time.Millisecond)
+	notesDrained(t, o) // the end, if it were told at once, has been by now: it is posted in the caller
 	if n := len(l.of("gone")); n != 0 {
 		t.Fatalf("the session's end was told before the pump returned")
 	}
