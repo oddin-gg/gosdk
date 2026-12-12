@@ -45,6 +45,16 @@ func TestBreaker_UnparsableReplayMessageHoldsTheSnapshotComplete(t *testing.T) {
 	req := 7
 	o.processFeedMessage(t.Context(), oddsChangeFM(t0.Add(time.Second), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
 	takeSnapshotComplete(t, o, req)
+	// a settlement is posted to the recovery from the session's ordered worker: once a callback
+	// posted after the receipt has run, one posted before it has too, so a regression that
+	// bypassed the gate cannot hide behind the worker not having been scheduled yet
+	barrier := make(chan struct{})
+	o.notes.post(func() { close(barrier) })
+	select {
+	case <-barrier:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the session's worker never ran")
+	}
 	if n := len(l.of("snapshot-settled")); n != 0 {
 		t.Fatalf("settled through the snapshot_complete (%d) while the unparsable replay message is not in Messages(): buffer holds %d", n, len(sub.Messages()))
 	}

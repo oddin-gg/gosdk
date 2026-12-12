@@ -93,15 +93,18 @@ func TestRecoverySink_UnreadCompletionsAreBoundedAndTheDropShowsInSeqAndTheLog(t
 	if waiting > maxPendingCompletions {
 		t.Fatalf("%d completions wait, over the cap %d", waiting, maxPendingCompletions)
 	}
-	warns := 0
-	for _, m := range rec.messages() {
-		if strings.Contains(m, "RecoveryEvents() is not being read") {
-			warns++
+	// the warning is told from its own goroutine (see warnAsync): it is waited for, and the
+	// count is taken once the whole test has run, so that a second one, late, is seen too
+	countWarns := func() int {
+		n := 0
+		for _, m := range rec.messages() {
+			if strings.Contains(m, "RecoveryEvents() is not being read") {
+				n++
+			}
 		}
+		return n
 	}
-	if warns != 1 {
-		t.Fatalf("%d warnings for %d drops, want 1 (throttled)", warns, drops)
-	}
+	waitFor(t, func() bool { return countWarns() > 0 }, "the drop warning")
 	delivered, lastSeq := 0, uint64(0)
 	firstGapAfter := 0
 	for delivered < total-drops {
@@ -122,6 +125,9 @@ func TestRecoverySink_UnreadCompletionsAreBoundedAndTheDropShowsInSeqAndTheLog(t
 	}
 	if lastSeq != uint64(total) {
 		t.Fatalf("last Seq %d, want %d", lastSeq, total)
+	}
+	if warns := countWarns(); warns != 1 {
+		t.Fatalf("%d warnings for %d drops, want 1 (throttled)", warns, drops)
 	}
 }
 
