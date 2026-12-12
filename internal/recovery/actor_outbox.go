@@ -292,9 +292,12 @@ func (a *recoveryActor) status(c statusChange) {
 }
 
 // finished hands the end of a recovery to the manager, with the producer, for the
-// sessions that awaited it.
+// sessions that awaited it. One that no session awaited is handed over too, with no sessions
+// and no producer: a session that was not named (opened after the request was issued) may
+// hold a settlement for it, and only the end cancels that.
 func (a *recoveryActor) finished(e RequestEnd) {
 	if len(e.Sessions) == 0 {
+		a.mgr.emitRequestEnd(e)
 		return
 	}
 	if prod, err := a.pm.GetProducer(a.ctx, e.ProducerID); err == nil {

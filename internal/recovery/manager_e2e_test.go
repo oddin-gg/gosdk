@@ -1477,10 +1477,11 @@ func TestManager_ProducerUpOnlyAfterEverySessionSettledThroughTheMarker(t *testi
 }
 
 // The path from the actor's finished through the manager to the handler, with a real actor
-// and manager: the end reaches the handler; one with no session is not told; a producer the
-// catalog cannot find is still told, with no producer; and nothing is told once the manager is
-// not open.
-func TestManager_FinishedReachesTheHandlerOnlyForSessionsAndWithoutAProducerWhenItIsUnknown(t *testing.T) {
+// and manager: the end reaches the handler; one no session awaited is told too, with no
+// sessions (a session that was not named may hold a settlement for the request, which only the
+// end cancels); a producer the catalog cannot find is still told, with no producer; and nothing
+// is told once the manager is not open.
+func TestManager_FinishedReachesTheHandlerAlsoWithNoSessionsAndWithoutAProducerWhenItIsUnknown(t *testing.T) {
 	r := newRig(t)
 	var mu sync.Mutex
 	var ends []RequestEnd
@@ -1495,22 +1496,22 @@ func TestManager_FinishedReachesTheHandlerOnlyForSessionsAndWithoutAProducerWhen
 	s := uuid.New()
 
 	a.finished(RequestEnd{ProducerID: liveID, RequestID: 1, Completed: true}) // no session
-	if n := len(told()); n != 0 {
-		t.Fatalf("%d ends told for an end no session awaited", n)
+	if got := told(); len(got) != 1 || got[0].RequestID != 1 || len(got[0].Sessions) != 0 {
+		t.Fatalf("ends = %+v, want request 1 told with no sessions", got)
 	}
 	a.finished(RequestEnd{ProducerID: liveID, RequestID: 2, Completed: true, Sessions: []uuid.UUID{s}})
-	if got := told(); len(got) != 1 || got[0].RequestID != 2 || got[0].Producer == nil || got[0].Producer.ID() != liveID {
+	if got := told(); len(got) != 2 || got[1].RequestID != 2 || got[1].Producer == nil || got[1].Producer.ID() != liveID {
 		t.Fatalf("ends = %+v, want request 2 with the live producer", got)
 	}
 	a.finished(RequestEnd{ProducerID: 987654, RequestID: 3, Sessions: []uuid.UUID{s}}) // unknown producer
 	got := told()
-	if len(got) != 2 || got[1].RequestID != 3 || got[1].Producer != nil {
+	if len(got) != 3 || got[2].RequestID != 3 || got[2].Producer != nil {
 		t.Fatalf("ends = %+v, want request 3 told with no producer", got)
 	}
 	r.mgr.Close()
 	a.finished(RequestEnd{ProducerID: liveID, RequestID: 4, Sessions: []uuid.UUID{s}})
-	if n := len(told()); n != 2 {
-		t.Fatalf("%d ends told, want none once the manager is closed", n-2)
+	if n := len(told()); n != 3 {
+		t.Fatalf("%d ends told, want none once the manager is closed", n-3)
 	}
 }
 
