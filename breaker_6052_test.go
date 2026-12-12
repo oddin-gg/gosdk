@@ -121,7 +121,18 @@ func TestBreaker_PumpStoppedWithTheReplayUnadmittedNeverAdmitsTheSnapshotComplet
 	sub.stopPump()
 	<-sub.pumpDone
 	sub.pumpStop = make(chan struct{}) // the harness cleanup closes it again
-	time.Sleep(30 * time.Millisecond)
+	// a callback posted to the session's ordered worker after the receipt has run once every
+	// one posted before it has: no settlement can still be on its way
+	barrier := make(chan struct{})
+	o.notes.post(func() { close(barrier) })
+	select {
+	case <-barrier:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the session's worker never ran")
+	}
+	if n := len(l.of("snapshot-complete")); n < 1 {
+		t.Fatalf("the snapshot_complete receipt was not told (%d): the worker did not process it", n)
+	}
 	if n := len(l.of("snapshot-settled")); n != 0 {
 		t.Fatalf("settled (%d) although the replay message was never admitted", n)
 	}
