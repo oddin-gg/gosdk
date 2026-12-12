@@ -76,7 +76,15 @@ func TestRecoverySink_UnreadCompletionsAreBoundedAndTheDropShowsInSeqAndTheLog(t
 		defer c.recvQueue.mu.Unlock()
 		return c.recvQueue.seq == uint64(recoveryEventBuffer) && len(c.recvQueue.items) == 0
 	}, "the queue goroutine to have filled the buffer")
-	for i := recoveryEventBuffer + 1; i <= total; i++ {
+	// the first one past the buffer goes alone, and the burst follows only once the goroutine
+	// holds it for the blocked send: until then it is not committed and the burst could evict it
+	c.onRecoveryMessage(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: recoveryEventBuffer + 1}})
+	waitFor(t, func() bool {
+		c.recvQueue.mu.Lock()
+		defer c.recvQueue.mu.Unlock()
+		return c.recvQueue.pinned && len(c.recvQueue.items) > 0 && c.recvQueue.items[0].ev.EventRecovery.RequestID() == recoveryEventBuffer+1
+	}, "the goroutine to hold the first completion past the buffer")
+	for i := recoveryEventBuffer + 2; i <= total; i++ {
 		c.onRecoveryMessage(types.RecoveryMessage{EventRecoveryMessage: fakeEventRecovery{requestID: i}})
 	}
 	c.recvQueue.mu.Lock()
