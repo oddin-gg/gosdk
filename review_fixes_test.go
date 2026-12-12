@@ -346,7 +346,11 @@ func (r *recordingRecoveryProcessor) OnMessageProcessingEnded(_ uuid.UUID, _ int
 func (r *recordingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
 func (*recordingRecoveryProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
-func (r *recordingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+func (r *recordingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
+	return true, nil
+}
+
+func (r *recordingRecoveryProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
 	return nil
 }
 
@@ -537,7 +541,11 @@ func (noopRecoveryProcessor) OnMessageProcessingEnded(uuid.UUID, int, time.Time)
 func (noopRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
 func (noopRecoveryProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
-func (noopRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+func (noopRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
+	return true, nil
+}
+
+func (noopRecoveryProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
 	return nil
 }
 
@@ -719,6 +727,7 @@ func TestClient_PushBeforeClose_RaceFree(t *testing.T) {
 	// Closer.
 	wg.Go(func() {
 		time.Sleep(time.Millisecond)
+		c.recvQueue.close() // as runShutdown: the queue stops before the channel closes
 		c.eventsMu.Lock()
 		c.eventsClosed = true
 		close(c.connEvents)
@@ -1779,7 +1788,11 @@ func (c *countingRecoveryProcessor) OnMessageProcessingEnded(uuid.UUID, int, tim
 func (c *countingRecoveryProcessor) OnAliveReceived(int, types.MessageTimestamp, recovery.Stamp, bool, uint64) {
 }
 func (*countingRecoveryProcessor) OnDisabledAlive(int, time.Time, recovery.Stamp) {}
-func (c *countingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+func (c *countingRecoveryProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
+	return true, nil
+}
+
+func (c *countingRecoveryProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
 	return nil
 }
 

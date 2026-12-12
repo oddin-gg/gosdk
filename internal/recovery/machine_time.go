@@ -82,8 +82,11 @@ func (m *machine) tick() {
 			case mono-a.issuedMono > m.settings.maxRecoveryTime:
 				m.counters.timedOut++
 				m.failed(t, a, mono, "no snapshot complete within "+m.settings.maxRecoveryTime.String(), endedTimedOut)
-			case mono-a.heardAt > m.settings.snapshotCompleteTimeout && !m.underwayFor(t):
-				// a reset underway gives it up once done; else its snapshot_complete is lost
+			case mono-a.heardAt > m.settings.snapshotCompleteTimeout && !m.underwayFor(t) && !a.receivedByAll():
+				// a reset underway gives it up once done; else its snapshot_complete is lost.
+				// Not once every awaited session has taken it: what is left is a client still
+				// handing its sessions' replay to the subscriptions (the settlement), which is
+				// no loss; the maximum recovery time above still bounds it
 				m.counters.timedOut++
 				m.failed(t, a, mono,
 					"no snapshot complete, nor anything on its way, within "+m.settings.snapshotCompleteTimeout.String(), endedTimedOut)
@@ -134,7 +137,7 @@ func (m *machine) expireEvents(mono time.Duration) {
 		switch {
 		case mono-e.askedMono > m.settings.maxRecoveryTime:
 			why = "no snapshot complete within " + m.settings.maxRecoveryTime.String()
-		case e.accepted && mono-e.heardAt > m.settings.snapshotCompleteTimeout:
+		case e.accepted && mono-e.heardAt > m.settings.snapshotCompleteTimeout && !e.receivedByAll():
 			why = "no snapshot complete, nor anything of it heard, within " + m.settings.snapshotCompleteTimeout.String()
 		default:
 			continue

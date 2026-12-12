@@ -41,6 +41,8 @@ type QueueMessage struct {
 //     RollbackBetCancel),
 //   - UnparsableMessage (the SDK couldn't decode the body),
 //   - RawFeedMessage (only when WithExtendedDataReporting(true)),
+//   - RecoveryMarker (only when WithRecoveryMarkers(true)): the end of a recovery
+//     for this session, after every replay message of it the session was handed,
 //
 // is meaningful per envelope.
 //
@@ -76,4 +78,9 @@ type SessionMessage struct {
 	RawFeedMessage *RawFeedMessage
 	EventMessage
 	UnparsableMessage UnparsableMessage
+	// RecoveryMarker is set, with every other field empty, on the envelope that
+	// reports the end of a recovery the session awaited; nil on every other
+	// envelope, and always nil unless the client was built with
+	// WithRecoveryMarkers(true).
+	RecoveryMarker *RecoveryMarker
 }

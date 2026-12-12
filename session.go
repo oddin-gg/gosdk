@@ -204,8 +204,20 @@ type recoveryMessageProcessor interface {
 	// leave the AMQP delivery UNACKED so the broker redelivers. A nil error
 	// means the completion was admitted and the delivery may be acked. taken is
 	// when the session took the marker: the replay it ends is over from then,
-	// whenever the recovery handles the fact.
-	OnSnapshotCompleteReceived(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int, taken recovery.Stamp) error
+	// whenever the recovery handles the fact. awaitsSettlement says the recovery waits for
+	// the session's settlement through the marker (OnSnapshotCompleteSettled): false for a
+	// marker of another client's request, of one never asked for or one that has ended, which
+	// is acked with nothing owed, so the session registers no settlement for it.
+	OnSnapshotCompleteReceived(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int, taken recovery.Stamp) (awaitsSettlement bool, err error)
+	// OnSnapshotCompleteSettled tells the recovery that the session has settled through the
+	// snapshot-complete it took: every message the session handed to its subscription before
+	// it has been admitted to the subscription's buffer (and, with extended data, the
+	// snapshot-complete's own raw envelope). The receipt above is what the recovery's
+	// acceptance and deadline go by; the recovery completes, and the producer comes up, only
+	// when every session that awaits it has reported both. It is posted off the session's
+	// and the pump's goroutines, in the order of the snapshot_completes; a non-nil error
+	// says the manager is closed, and nothing more is owed.
+	OnSnapshotCompleteSettled(ctx context.Context, sessionID uuid.UUID, producerID int, requestID int) error
 }
 
 type oddsFeedSessionImpl struct {
@@ -245,8 +257,21 @@ type oddsFeedSessionImpl struct {
 	// stays counted: its delivery is not acked, so no checkpoint passes it.
 	unsettled atomic.Int64
 
+	// gate counts the messages handed to the pump and the ones settled: what the
+	// settlement of a snapshot_complete and the recovery markers wait behind.
+	gate completionGate
+	// notices holds the ends of recoveries, told from other goroutines, until the loop
+	// handles them between two deliveries (see afterHandedSettled).
+	notices endNotices
+	// notes posts the settlements to the recovery, in order, off every other goroutine.
+	notes noteQueue
+	// pending holds the requests whose settlement waits in the gate.
+	pending pendingSettlements
+
 	errMu sync.RWMutex
 	err   error
+	// errSig is closed when the first terminal error is set; created on first use.
+	errSig chan struct{}
 }
 
 // stamp reads the session's clock: the system's unless one was set.
@@ -259,6 +284,18 @@ func (o *oddsFeedSessionImpl) stamp() recovery.Stamp {
 
 func (o *oddsFeedSessionImpl) RespCh() <-chan sessionEnvelope {
 	return o.msgCh
+}
+
+// pumpAttach says the subscription pump is about to read RespCh: the session's end waits for
+// pumpFinished. Only the pump says it; the SDK's own alive session, whose stream the client
+// drains, has no pump to wait for.
+func (o *oddsFeedSessionImpl) pumpAttach() { o.gone.pumpAttach() }
+
+// pumpFinished says the pump that reads RespCh has returned: nothing handed to it will be
+// settled any more, so the session's end may be told (see sessionGone).
+func (o *oddsFeedSessionImpl) pumpFinished() {
+	o.releaseSettlements()
+	o.gone.pumpExited()
 }
 
 func (o *oddsFeedSessionImpl) IsReplay() bool {
@@ -275,8 +312,73 @@ func (o *oddsFeedSessionImpl) setErr(err error) {
 	o.errMu.Lock()
 	if o.err == nil {
 		o.err = err
+		if o.errSig == nil {
+			o.errSig = make(chan struct{})
+		}
+		close(o.errSig)
 	}
 	o.errMu.Unlock()
+}
+
+// terminal is closed once the session has a terminal error (StrategyThrow), whatever the
+// pump is doing: a pump blocked on a full Messages() cannot be what tells it.
+func (o *oddsFeedSessionImpl) terminal() <-chan struct{} {
+	o.errMu.Lock()
+	defer o.errMu.Unlock()
+	if o.errSig == nil {
+		o.errSig = make(chan struct{})
+	}
+	return o.errSig
+}
+
+// awaitRecoveryFacts returns once what the session told the recovery has been handled by it,
+// and the markers of the ends that told are queued. The pump calls it when the stream has
+// ended, before the last flush of the markers, so that a marker owed is not left without a
+// sender. In order:
+//
+//  1. the settlements posted to the recovery have reached its actor (notes);
+//  2. the session's departure is told (it follows the last settlement, for the pump has
+//     nothing left to settle) and the actor has handled it: a recovery that ends afterwards
+//     no longer awaits this session, so it owes this subscription no marker, and one that
+//     ended before queued its marker already;
+//  3. the actor has handled everything told before (a barrier), the ends of the recoveries
+//     those told included.
+//
+// It gives up when stop closes or limit has passed, and then reports false: a marker may be
+// lost. A recovery that is closed owes nothing, which is true.
+func (o *oddsFeedSessionImpl) awaitRecoveryFacts(stop <-chan struct{}, limit time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	told := make(chan struct{})
+	o.notes.post(func() { close(told) })
+	select {
+	case <-told:
+	case <-ctx.Done():
+		return false
+	}
+	if o.gone != nil {
+		// the stream has ended: the pump settles nothing more, so the departure may be told now
+		// (it waits for the consumer and the loop too); the actor handles it before the barrier
+		o.gone.pumpExited()
+		select {
+		case <-o.gone.toldCh():
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if b, ok := o.recoveryMessageProcessor.(interface{ Barrier(context.Context) error }); ok {
+		if err := b.Barrier(ctx); err != nil {
+			return errors.Is(err, recovery.ErrManagerClosed)
+		}
+	}
+	return true
 }
 
 func (o *oddsFeedSessionImpl) Open(
@@ -322,7 +424,11 @@ func (o *oddsFeedSessionImpl) loop(loopCtx context.Context, ch <-chan feed.Queue
 	// The goroutine owns msgCh: it's the sole sender and the sole
 	// closer. Close() signals exit via loopCtx; this defer guarantees
 	// msgCh is closed exactly once after the last send completes.
+	o.notices.begin()
 	defer func() {
+		// the ends told while the loop ran, and not handled yet, go through the gate before
+		// the stream closes: the pump flushes its markers when the stream ends
+		o.notices.finish(o.runNotice)
 		close(o.msgCh)
 		// after everything the consumer handed over: a snapshot_complete taken
 		// above is posted before the session's end; and before done, so a close
@@ -347,6 +453,10 @@ func (o *oddsFeedSessionImpl) loop(loopCtx context.Context, ch <-chan feed.Queue
 		select {
 		case <-loopCtx.Done():
 			return
+		case <-o.notices.wake:
+			// only here, between two deliveries, never inside one: what the loop had
+			// started is handed over (and counted) before an end told meanwhile is looked at
+			o.notices.run(o.runNotice)
 		case env, ok := <-ch:
 			if !ok {
 				// Channel consumer closed its outgoing channel — final
@@ -549,7 +659,7 @@ func (o *oddsFeedSessionImpl) reportDiscard(ctx context.Context, producerID int,
 			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
 			return false
 		}
-		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID, taken); err != nil {
+		if _, err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, complete.RequestID, taken); err != nil {
 			o.logSnapshotNotAdmitted(err, producerID, complete.RequestID)
 			return false
 		}
@@ -685,7 +795,20 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 		// (default 6h), so if admission fails (ctx cancelled / recovery
 		// manager shutting down) we leave the delivery unacked and let
 		// the broker redeliver.
-		if err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID, taken); err != nil {
+		// The receipt is told at once, whatever the consumer is doing: the recovery's
+		// acceptance and its deadline go by it, so a consumer that is slow to read Messages()
+		// cannot make a snapshot that arrived in time look lost. That the replay before it
+		// has reached the subscriptions is a second fact (settled, below), which the
+		// recovery waits for before it completes and the producer comes up.
+		// The request is reserved before the receipt is told: the end of its recovery may
+		// come the moment the receipt has been handled, and must find it.
+		key := settlementKey{producerID, msg.RequestID}
+		reserved := o.pending.reserve(key)
+		settle, err := o.recoveryMessageProcessor.OnSnapshotCompleteReceived(ctx, o.sessionID, producerID, msg.RequestID, taken)
+		if err != nil {
+			if reserved {
+				o.pending.release(key)
+			}
 			o.logger.WithError(err).
 				WithField("producer_id", producerID).
 				WithField("request_id", msg.RequestID).
@@ -694,8 +817,11 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 			return
 		}
 		endProcessing(time.Time{})
-		// Reads of feedMessage are done; raw side-channel may carry the ack.
-		o.dropDelivery(ctx, emitRaw, rawMsg, ack)
+		// Reads of feedMessage are done; raw side-channel may carry the ack. The raw
+		// envelope is handed over like a message of the stream: it counts for the gate, so
+		// the settlement below waits for its admission too (and its ack, which fires on
+		// admission, never precedes it).
+		o.settleThroughMarker(ctx, producerID, msg.RequestID, settle, reserved, emitRaw, rawMsg, ack)
 		return
 	}
 
@@ -840,16 +966,420 @@ func (o *oddsFeedSessionImpl) sendFinal(ctx context.Context, env sessionEnvelope
 		return o.send(ctx, env)
 	}
 	o.unsettled.Add(1)
+	o.gate.handOver()
 	settled := env.settled
 	env.settled = func() {
 		defer o.unsettled.Add(-1)
 		settled()
+		// after the fact of the message: a completion that waited for it goes after it
+		o.gate.settle()
 	}
 	if o.send(ctx, env) {
 		return true
 	}
 	o.unsettled.Add(-1)
+	o.gate.handBack()
 	return false
+}
+
+// settlementKey identifies the recovery request a session's settlement is for: the
+// producer that owns the request and its id. The ids of two producers, or of another
+// client's request, may coincide; they are never one request.
+type settlementKey struct{ producerID, requestID int }
+
+// pendingEntry is the state of one request's settlement: reserved before the receipt is
+// told, then the gate's waiter once the delivery is handed over.
+type pendingEntry struct {
+	waiter uint64 // the gate's id of the waiter, 0 while none is registered
+	ended  bool   // the recovery ended before the waiter was registered
+}
+
+// pendingSettlements are the requests whose settlement through a snapshot_complete is
+// reserved or registered with the gate and not posted yet, at most one each. A request is
+// reserved before its receipt is told, so the end of the recovery (which may come the
+// moment the receipt has been handled) always finds it; and when the recovery ends, or the
+// session stops, its waiter leaves the gate: a subscriber that is stalled cannot make the
+// gate grow with the settlements of recoveries that are over.
+type pendingSettlements struct {
+	mu  sync.Mutex
+	ids map[settlementKey]*pendingEntry
+	// closed says the session has stopped: nothing is reserved any more.
+	closed bool
+}
+
+// reserve registers the request and reports whether it was not registered already.
+func (p *pendingSettlements) reserve(k settlementKey) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	if _, dup := p.ids[k]; dup {
+		return false
+	}
+	if p.ids == nil {
+		p.ids = make(map[settlementKey]*pendingEntry)
+	}
+	p.ids[k] = &pendingEntry{}
+	return true
+}
+
+// release drops the reservation of a request that is not awaited after all.
+func (p *pendingSettlements) release(k settlementKey) {
+	p.mu.Lock()
+	delete(p.ids, k)
+	p.mu.Unlock()
+}
+
+// attach is called with the gate's id of the request's waiter. It reports false when the
+// recovery ended meanwhile (the reservation is gone: the waiter is to be cancelled).
+func (p *pendingSettlements) attach(k settlementKey, waiter uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.ids[k]
+	if e == nil || e.ended {
+		delete(p.ids, k)
+		return false
+	}
+	e.waiter = waiter
+	return true
+}
+
+// begin reports whether the registration of the request's waiter may go on: false when the
+// recovery has ended (or the session stopped) since it was reserved; the reservation is
+// then dropped.
+func (p *pendingSettlements) begin(k settlementKey) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.ids[k]
+	if e == nil || e.ended {
+		delete(p.ids, k)
+		return false
+	}
+	return true
+}
+
+func (p *pendingSettlements) remove(k settlementKey) {
+	p.mu.Lock()
+	delete(p.ids, k)
+	p.mu.Unlock()
+}
+
+// end takes the request out: it returns the waiter to cancel (0 for none). A request still
+// reserved without a waiter is marked ended, and begin or attach then refuses it.
+func (p *pendingSettlements) end(k settlementKey) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.ids[k]
+	if e == nil {
+		return 0
+	}
+	if e.waiter == 0 {
+		e.ended = true
+		return 0
+	}
+	delete(p.ids, k)
+	return e.waiter
+}
+
+// closeAll stops the reservations and returns every waiter still registered.
+func (p *pendingSettlements) closeAll() []uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	var ws []uint64
+	for _, e := range p.ids {
+		if e.waiter != 0 {
+			ws = append(ws, e.waiter)
+		}
+	}
+	p.ids = nil
+	return ws
+}
+
+// requestEnded is told that the recovery of the request is over, however it ended: the
+// settlement the session still holds for it is cancelled, for nothing awaits it.
+func (o *oddsFeedSessionImpl) requestEnded(producerID, requestID int) {
+	if w := o.pending.end(settlementKey{producerID, requestID}); w != 0 {
+		o.gate.cancel(w)
+	}
+}
+
+// releaseSettlements cancels the settlements still waiting in the gate: the session stops,
+// and the pump settles nothing more.
+func (o *oddsFeedSessionImpl) releaseSettlements() {
+	for _, w := range o.pending.closeAll() {
+		o.gate.cancel(w)
+	}
+}
+
+// settleThroughMarker finishes the delivery of a snapshot_complete whose receipt was told: it
+// hands over the raw envelope (extended data), which carries the ack, as a message of the
+// stream, or acks at once without one; then, once every message handed to the pump up to and
+// including it has been admitted to the subscription's buffer, it has the recovery told that
+// the session has settled through the marker. That is posted from the session's ordered
+// worker, never from the pump's goroutine, which it must not be able to wedge (see notes).
+func (o *oddsFeedSessionImpl) settleThroughMarker(ctx context.Context, producerID, requestID int, settle, reserved, emitRaw bool, rawMsg *types.RawFeedMessage, ack func()) {
+	if emitRaw {
+		raw := sessionEnvelope{msg: types.SessionMessage{RawFeedMessage: cloneRawEnvelope(rawMsg)}, ack: ack, settled: func() {}}
+		if !o.sendFinal(ctx, raw) {
+			if reserved {
+				o.pending.release(settlementKey{producerID, requestID})
+			}
+			return // shutdown: delivery stays unacked and the marker unsettled; the session is going
+		}
+	} else {
+		runAck(ack)
+	}
+	// a settlement is registered only for a request the recovery awaits, and once per request
+	// while it is pending: a marker of another client's request, or a repeat, changes
+	// nothing, and cannot grow the gate behind a slow subscriber
+	key := settlementKey{producerID, requestID}
+	if !settle || !reserved || !o.pending.begin(key) {
+		if reserved && !settle {
+			o.pending.release(key)
+		}
+		return
+	}
+	id := o.gate.after(func() {
+		o.notes.post(func() {
+			defer o.pending.remove(key)
+			if err := o.recoveryMessageProcessor.OnSnapshotCompleteSettled(ctx, o.sessionID, producerID, requestID); err != nil {
+				o.logger.WithError(err).
+					WithField("producer_id", producerID).
+					WithField("request_id", requestID).
+					Debug("session: settlement of a snapshot_complete not admitted to recovery")
+			}
+		})
+	}, func() {}, func() {})
+	if !o.pending.attach(key, id) {
+		o.gate.cancel(id) // the recovery ended while the waiter was being registered
+	}
+}
+
+// afterHandedSettled runs fn once every message the session handed to the pump up to the
+// time fn is handled has been admitted to the public buffer and acked: the recovery markers
+// are queued by it, so a marker never overtakes a message of the stream that was handed over
+// before the recovery's end was known. It holds no delivery (nothing is acked later because
+// of it). fn must not block.
+//
+// While the session's loop runs, the end is handled on the loop between two deliveries, not
+// at once on the caller's goroutine: a message the loop is building when the end is told is
+// counted (handed over) before the end is looked at, so no replay message the session took
+// can come after the marker. With no loop running (it exited, or the session is a test's) fn
+// is handled directly.
+func (o *oddsFeedSessionImpl) afterHandedSettled(fn func()) {
+	if o.notices.add(fn) {
+		return
+	}
+	o.runNotice(fn)
+}
+
+// runNotice handles an end: fn runs now when nothing is waiting, else on the pump's goroutine
+// after the last message handed over so far.
+func (o *oddsFeedSessionImpl) runNotice(fn func()) {
+	o.gate.after(fn, func() {}, func() {})
+}
+
+// endNotices passes the ends of recoveries to the session's loop.
+type endNotices struct {
+	mu      sync.Mutex
+	running bool
+	pending []func()
+	// wake tells an idle loop there is something to handle; created by begin.
+	wake chan struct{}
+}
+
+// begin says the loop is running.
+func (q *endNotices) begin() {
+	q.mu.Lock()
+	q.running = true
+	q.wake = make(chan struct{}, 1)
+	q.mu.Unlock()
+}
+
+// add queues fn for the loop and reports true, or false when no loop is running.
+func (q *endNotices) add(fn func()) bool {
+	q.mu.Lock()
+	if !q.running {
+		q.mu.Unlock()
+		return false
+	}
+	q.pending = append(q.pending, fn)
+	wake := q.wake
+	q.mu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// run handles what is queued, in order.
+func (q *endNotices) run(handle func(func())) {
+	q.mu.Lock()
+	fns := q.pending
+	q.pending = nil
+	q.mu.Unlock()
+	for _, fn := range fns {
+		handle(fn)
+	}
+}
+
+// finish handles what is left and stops accepting: later ends are handled by their callers.
+func (q *endNotices) finish(handle func(func())) {
+	q.mu.Lock()
+	q.running = false
+	fns := q.pending
+	q.pending = nil
+	q.mu.Unlock()
+	for _, fn := range fns {
+		handle(fn)
+	}
+}
+
+// noteQueue runs functions one after the other, in the order they were posted, on a goroutine
+// that exists only while something waits. post never blocks, so it is safe to call from the
+// subscription pump, which a blocked call (the recovery's inbox full) must not wedge.
+type noteQueue struct {
+	mu      sync.Mutex
+	pending []func()
+	running bool
+}
+
+func (q *noteQueue) post(fn func()) {
+	q.mu.Lock()
+	q.pending = append(q.pending, fn)
+	if q.running {
+		q.mu.Unlock()
+		return
+	}
+	q.running = true
+	q.mu.Unlock()
+	go q.run()
+}
+
+func (q *noteQueue) run() {
+	for {
+		q.mu.Lock()
+		if len(q.pending) == 0 {
+			q.running = false
+			q.mu.Unlock()
+			return
+		}
+		fn := q.pending[0]
+		q.pending[0] = nil
+		q.pending = q.pending[1:]
+		q.mu.Unlock()
+		fn()
+	}
+}
+
+// completionGate counts the messages a session hands to the pump and the ones that
+// settled. The pump settles them in the order they were handed, so "the first n have
+// settled" is a count.
+//
+// What waits for a count runs in one order: the waiters a settlement makes ready run on the
+// pump's goroutine, one after the other, and a function asked for while that runs, even one
+// the gate would run at once, goes behind them, run by the same goroutine. Nothing overtakes
+// a waiter that was ready first.
+type completionGate struct {
+	mu      sync.Mutex
+	handed  uint64
+	settled uint64
+	waiting []gateWaiter
+	nextID  uint64
+	// runq is what is to run, in order; running says a goroutine is running it.
+	runq    []gateWaiter
+	running bool
+}
+
+type gateWaiter struct {
+	id    uint64
+	until uint64
+	fn    func()
+	done  func()
+}
+
+func (g *completionGate) handOver() {
+	g.mu.Lock()
+	g.handed++
+	g.mu.Unlock()
+}
+
+// handBack takes back a message that was not handed over after all (a cancelled send).
+func (g *completionGate) handBack() {
+	g.mu.Lock()
+	g.handed--
+	g.mu.Unlock()
+}
+
+func (g *completionGate) settle() {
+	g.mu.Lock()
+	g.settled++
+	for len(g.waiting) > 0 && g.waiting[0].until <= g.settled {
+		g.runq = append(g.runq, g.waiting[0])
+		g.waiting = g.waiting[1:]
+	}
+	g.drain()
+}
+
+// after runs fn once every message handed over so far has settled. It returns the id the
+// waiter can be cancelled by, 0 when fn is ready at once (it is queued to run, not
+// cancellable).
+func (g *completionGate) after(fn func(), hold, release func()) uint64 {
+	g.mu.Lock()
+	if g.settled >= g.handed {
+		g.runq = append(g.runq, gateWaiter{fn: fn, done: func() {}})
+		g.drain()
+		return 0
+	}
+	hold()
+	g.nextID++
+	id := g.nextID
+	g.waiting = append(g.waiting, gateWaiter{id: id, until: g.handed, fn: fn, done: release})
+	g.mu.Unlock()
+	return id
+}
+
+// cancel takes the waiter that has not become ready out: fn never runs, release does. It
+// reports whether the waiter was still waiting.
+func (g *completionGate) cancel(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	g.mu.Lock()
+	i := slices.IndexFunc(g.waiting, func(w gateWaiter) bool { return w.id == id })
+	if i < 0 {
+		g.mu.Unlock()
+		return false
+	}
+	w := g.waiting[i]
+	g.waiting = slices.Delete(g.waiting, i, i+1)
+	g.mu.Unlock()
+	w.done()
+	return true
+}
+
+// drain runs what is queued, in order, unless another goroutine already does; g.mu is held on
+// entry and released on return.
+func (g *completionGate) drain() {
+	if g.running {
+		g.mu.Unlock()
+		return
+	}
+	g.running = true
+	for len(g.runq) > 0 {
+		w := g.runq[0]
+		g.runq[0] = gateWaiter{}
+		g.runq = g.runq[1:]
+		g.mu.Unlock()
+		w.fn()
+		w.done()
+		g.mu.Lock()
+	}
+	g.running = false
+	g.mu.Unlock()
 }
 
 // sendRawSideChannel publishes the extended-data raw envelope with a nil
@@ -925,7 +1455,9 @@ func (o *oddsFeedSessionImpl) emitUnparsable(ctx context.Context, unparsable typ
 			return
 		}
 	}
-	o.send(ctx, sessionEnvelope{msg: types.SessionMessage{UnparsableMessage: unparsable}, ack: ack})
+	// counted like any message the client is handed: a snapshot_complete taken after it
+	// waits for it, as it does for a replay message that could be parsed
+	o.sendFinal(ctx, sessionEnvelope{msg: types.SessionMessage{UnparsableMessage: unparsable}, ack: ack, settled: func() {}})
 }
 
 func newSession(
@@ -980,13 +1512,13 @@ func newSessionOver(
 		})
 		consumer.SetChannelBoundHook(func(gen uint64) { recoverMessageProcessor.OnFeedChannelRestored(sessionID, gen) })
 		consumer.SetChannelRestoredHook(func(gen uint64) { recoverMessageProcessor.OnFeedChannelRestored(sessionID, gen) })
-		gone = &sessionGone{post: func() { recoverMessageProcessor.OnFeedSessionGone(sessionID) }}
+		gone = &sessionGone{}
 		consumer.SetConsumerGoneHook(gone.consumerExited)
 		consumer.SetChannelResetDoneHook(func(number uint64, replaced bool, ended, gen uint64) {
 			recoverMessageProcessor.OnFeedChannelResetDone(sessionID, number, replaced, ended, gen)
 		})
 	}
-	return &oddsFeedSessionImpl{
+	impl := &oddsFeedSessionImpl{
 		channelConsumer:          consumer,
 		producerManager:          producerManager,
 		cacheManager:             cacheManager,
@@ -1001,18 +1533,50 @@ func newSessionOver(
 		msgCh:                    make(chan sessionEnvelope),
 		gone:                     gone,
 	}
+	if gone != nil {
+		gone.post = impl.postGone
+	}
+	return impl
 }
 
-// sessionGone tells the recovery that a session has ended once both its channel
-// consumer has exited and its loop has processed what the consumer handed over:
-// a graceful close stops the consumer first and the loop drains after it, and a
-// snapshot_complete among what it drains must reach the recovery before the end,
-// or a recovery that waits only for the session would end without it. nil does
-// nothing: a replay session tells nothing.
+// postGone tells the recovery the session's end, through the ordered worker: a settlement
+// the pump's last deliveries posted reaches the recovery before it. It returns when the end
+// is told, as the end always was: a close that waited for the loop or the pump returns
+// with it told.
+func (o *oddsFeedSessionImpl) postGone() {
+	done := make(chan struct{})
+	o.notes.post(func() {
+		defer close(done)
+		o.recoveryMessageProcessor.OnFeedSessionGone(o.sessionID)
+	})
+	<-done
+}
+
+// sessionGone tells the recovery that a session has ended once its channel consumer has
+// exited, its loop has processed what the consumer handed over, and the pump that reads
+// the stream (if one does) has returned: a graceful close stops the consumer first, the
+// loop drains after it and the pump after the loop, and a snapshot_complete among what
+// they drain must reach the recovery, together with the settlement through it, before
+// the end, or a recovery that waits only for the session would end without it, or take a
+// close for a delivery it was not. nil does nothing: a replay session tells nothing.
 type sessionGone struct {
 	mu                 sync.Mutex
 	consumer, loopDone bool
+	pump, pumpDone     bool
+	posted             bool
 	post               func()
+	// told is closed once the end has been told (post returned); created on first use.
+	told chan struct{}
+}
+
+// toldCh is closed when the end has been told to the recovery.
+func (g *sessionGone) toldCh() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.told == nil {
+		g.told = make(chan struct{})
+	}
+	return g.told
 }
 
 // consumerExited says the channel consumer has exited for good.
@@ -1021,15 +1585,38 @@ func (g *sessionGone) consumerExited() { g.arrive(func() { g.consumer = true }) 
 // loopExited says the session's loop has exited.
 func (g *sessionGone) loopExited() { g.arrive(func() { g.loopDone = true }) }
 
+// pumpAttach says a pump reads the stream: the end waits for it to return. A session no
+// pump reads (one whose subscription was never admitted) has nothing to settle.
+func (g *sessionGone) pumpAttach() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.pump = true
+	g.mu.Unlock()
+}
+
+// pumpExited says the pump has returned.
+func (g *sessionGone) pumpExited() { g.arrive(func() { g.pumpDone = true }) }
+
 func (g *sessionGone) arrive(mark func()) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	mark()
-	both := g.consumer && g.loopDone
+	both := g.consumer && g.loopDone && (!g.pump || g.pumpDone) && !g.posted
+	if both {
+		g.posted = true
+	}
 	g.mu.Unlock()
 	if both {
 		g.post()
+		g.mu.Lock()
+		if g.told == nil {
+			g.told = make(chan struct{})
+		}
+		close(g.told)
+		g.mu.Unlock()
 	}
 }

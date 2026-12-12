@@ -174,6 +174,13 @@ type Manager struct {
 	// losing a fresh message instead of an old one.
 	emitMu sync.Mutex
 
+	// requestEnd is told the end of every recovery that sessions awaited.
+	requestEnd atomic.Pointer[func(RequestEnd)]
+
+	// sink, when set, takes every recovery message in place of the bounded
+	// channel Open returns: nothing is dropped between the actor and the sink.
+	sink atomic.Pointer[func(types.RecoveryMessage)]
+
 	// slowProcessingThrottle bounds the "processing message took more
 	// than 1s" warn: a stalled consumer or a slow dependency makes every
 	// message slow, which used to mean one line per message.
@@ -691,12 +698,43 @@ func (m *Manager) OnRecoveryDiscarded(_ context.Context, session uuid.UUID, prod
 // and the delivery may be acked; a non-nil error says the manager is closed, and
 // the caller must leave the delivery unacked for the broker to redeliver. taken
 // is when the session took the marker: the replay it ends is over from then.
-func (m *Manager) OnSnapshotCompleteReceived(_ context.Context, session uuid.UUID, producerID int, requestID int, taken Stamp) error {
+//
+// awaitsSettlement says whether the recovery waits for the session's settlement through the
+// marker (OnSnapshotCompleteSettled): only a request of this feed that is in flight does. A
+// marker of another client's request, of one never asked for or one that has ended, is acked
+// and nothing is owed for it, so the session keeps no state for it.
+func (m *Manager) OnSnapshotCompleteReceived(_ context.Context, session uuid.UUID, producerID int, requestID int, taken Stamp) (awaitsSettlement bool, err error) {
+	a := m.actor()
+	if a == nil {
+		return false, ErrManagerClosed
+	}
+	return a.onSnapshotComplete(session, producerID, requestID, taken)
+}
+
+// OnSnapshotCompleteSettled tells the actor that a session has settled through the
+// snapshot_complete it took: every message the session handed to its subscription before it
+// is admitted to the subscription's buffer. The recovery the marker ends completes, and the
+// producer comes up, only when every awaited session has taken the marker (the receipt,
+// OnSnapshotCompleteReceived) and settled through it. It is a correctness event like the
+// receipt; a non-nil error says the manager is closed.
+func (m *Manager) OnSnapshotCompleteSettled(_ context.Context, session uuid.UUID, producerID int, requestID int) error {
 	a := m.actor()
 	if a == nil {
 		return ErrManagerClosed
 	}
-	return a.onSnapshotComplete(session, producerID, requestID, taken)
+	return a.onMarkerSettled(session, producerID, requestID)
+}
+
+// Barrier waits until the recovery has handled every fact told to it before the call, and the
+// ends of recoveries they told have been handed to the end handler. A session uses it to be
+// sure the markers of the settlements it posted are queued before its stream's last flush.
+// It returns ErrManagerClosed when the manager is closed, or ctx's error.
+func (m *Manager) Barrier(ctx context.Context) error {
+	a := m.actor()
+	if a == nil {
+		return ErrManagerClosed
+	}
+	return a.barrier(ctx)
 }
 
 // --- Synchronous commands ---
@@ -874,6 +912,13 @@ func (m *Manager) emitRecoveryMessage(msg types.RecoveryMessage) {
 		return
 	}
 
+	// With a sink the message goes there, in order and whole: no drop-oldest hop between
+	// the actor and whoever publishes it (see SetRecoverySink).
+	if h := m.sink.Load(); h != nil {
+		(*h)(msg)
+		return
+	}
+
 	select {
 	case out <- msg:
 		return
@@ -887,6 +932,57 @@ func (m *Manager) emitRecoveryMessage(msg types.RecoveryMessage) {
 	select {
 	case out <- msg:
 	default:
+	}
+}
+
+// SetRecoverySink makes the manager hand every recovery message (a producer status, an
+// event recovery completion) to h, in the order the recovery published them, instead of
+// to the 1,024-entry drop-oldest channel Open returns, which then carries nothing. h runs
+// on the recovery's goroutine under the manager's emit lock and MUST NOT block: whoever
+// sets it owns what a slow reader may lose (the client's queue never drops a status or
+// a completion silently). Set it before Open; nil for none.
+func (m *Manager) SetRecoverySink(h func(types.RecoveryMessage)) {
+	if h == nil {
+		m.sink.Store(nil)
+		return
+	}
+	m.sink.Store(&h)
+}
+
+// RecoverySink is the sink set with SetRecoverySink, nil for none.
+func (m *Manager) RecoverySink() func(types.RecoveryMessage) {
+	if h := m.sink.Load(); h != nil {
+		return *h
+	}
+	return nil
+}
+
+// RequestEndHandler is the handler set with SetRequestEndHandler, nil for none.
+func (m *Manager) RequestEndHandler() func(RequestEnd) {
+	if h := m.requestEnd.Load(); h != nil {
+		return *h
+	}
+	return nil
+}
+
+// SetRequestEndHandler sets what is told the end of every recovery that sessions awaited
+// (see RequestEnd). The handler runs on the recovery's goroutine and must not block. Set
+// it before Open; nil for none.
+func (m *Manager) SetRequestEndHandler(h func(RequestEnd)) {
+	if h == nil {
+		m.requestEnd.Store(nil)
+		return
+	}
+	m.requestEnd.Store(&h)
+}
+
+// emitRequestEnd is the actorManagerOps method to tell the end of a recovery.
+func (m *Manager) emitRequestEnd(e RequestEnd) {
+	if m.state.Load() != mgrStateOpen {
+		return
+	}
+	if h := m.requestEnd.Load(); h != nil {
+		(*h)(e)
 	}
 }
 

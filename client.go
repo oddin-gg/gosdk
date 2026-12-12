@@ -115,10 +115,12 @@ type connectResult struct {
 // NEXT.md §0.3 / §9.3 — RecoveryEvents largest because completion
 // notifications matter most; APIEvents at the documented 256;
 // ConnectionEvents tiny because transitions are rare.
-// Each channel uses drop-oldest semantics on overflow.
+// The connection and API channels use drop-oldest semantics on overflow; the recovery
+// channel is fed by a queue that coalesces producer statuses and keeps every completion
+// (recovery_queue.go).
 const (
 	connEventBuffer     = 32   // NEXT.md §0.3 — transitions are rare
-	recoveryEventBuffer = 1024 // NEXT.md §0.3 — largest; recovery completes matter most
+	recoveryEventBuffer = 1024 // NEXT.md §0.3 — largest; recovery completes matter most; a full channel backs up into the queue
 	apiEventBuffer      = 256  // NEXT.md §9.3 — default 256
 
 	// maxSubscriptionBuffer caps WithSubscriptionBuffer — see
@@ -259,11 +261,16 @@ type Client struct {
 	// subscriptions tracked for shutdown propagation.
 	subsMu sync.Mutex
 	subs   map[uuid.UUID]*Subscription
+	// opening are the subscriptions whose session is being opened, by the session's id,
+	// until Subscribe has admitted them (or failed); the recovery markers find them there.
+	opening map[uuid.UUID]*Subscription
 
 	// Lossy event channels (NEXT.md §19.3).
 	connEvents chan ConnectionEvent
 	recvEvents chan RecoveryEvent
-	apiEvents  chan APIEvent
+	// recvQueue feeds recvEvents without dropping a completion or the latest status.
+	recvQueue recoveryQueue
+	apiEvents chan APIEvent
 
 	// eventsMu + eventsClosed gate ALL sends on the three event
 	// channels. Senders take RLock + check the flag; runShutdown
@@ -294,8 +301,9 @@ type Client struct {
 	// Per-channel last-warning timestamp for rate-limiting drop slog.Warn.
 	// Stored as UnixNano to allow lock-free CompareAndSwap-based gating.
 	lastDropWarnConn atomic.Int64
-	lastDropWarnRecv atomic.Int64
 	lastDropWarnAPI  atomic.Int64
+	// lastDropWarnRecovery throttles the warning of a dropped completion.
+	lastDropWarnRecovery atomic.Int64
 }
 
 // RecoveryEventKind discriminates the populated payload on a
@@ -339,6 +347,13 @@ type RecoveryEvent struct {
 	ProducerStatus types.ProducerStatus
 	EventRecovery  types.EventRecoveryMessage
 	At             time.Time
+	// Seq numbers the events of the client in the order they are delivered:
+	// the first is 1, and each next one is one more. The channel is not lossy for
+	// what matters (see RecoveryEvents), so a gap in Seq is not expected in normal
+	// operation; a consumer that sees one knows an event-recovery completion was
+	// dropped because RecoveryEvents() was not read (see RecoveryEvents). A status
+	// that was replaced by a newer one of the same producer is not a gap.
+	Seq uint64
 }
 
 // New constructs a Client. It does NOT open AMQP — call Connect or
@@ -359,6 +374,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		closed:     make(chan struct{}),
 	}
 	c.mode = modeNew
+	c.recvQueue.onDrop = c.warnRecoveryDrop
 	c.connectState.Store(int32(ConnectionStateNotConnected))
 
 	// Construction-lifetime ctx (see field doc): survives the caller's
@@ -846,7 +862,7 @@ func validateConfigBounds(cfg *Config) error {
 // because those calls only need the latest, not a generation-paired
 // pair (Subscribe and Connect get coherent pairs via runtime snapshots).
 func (c *Client) resetConnectionLayer() {
-	c.recoveryManager.Store(recovery.NewManager(c.cfgAdpt, c.producerManager, c.apiClient, c.logger, c.cfg.initialSnapshotTime))
+	c.recoveryManager.Store(c.newRecoveryManager())
 	rmq := feed.NewClient(c.cfgAdpt, c.whoAmIManager, c.logger)
 	rmq.SetEventEmitter(c.onFeedEvent)
 	c.rabbitMQClient.Store(rmq)
@@ -921,7 +937,7 @@ func (c *Client) rollbackPartialNormal(
 		// recovery.Manager (it's normal-only; replay never sees it).
 		c.lifecycleMu.Lock()
 		if c.mode != modeClosing && c.mode != modeClosed {
-			c.recoveryManager.Store(recovery.NewManager(c.cfgAdpt, c.producerManager, c.apiClient, c.logger, c.cfg.initialSnapshotTime))
+			c.recoveryManager.Store(c.newRecoveryManager())
 		}
 		c.lifecycleMu.Unlock()
 		return
@@ -1178,8 +1194,9 @@ func (c *Client) ensureNormal(ctx context.Context) (rt runtime, err error) {
 		return runtime{}, err
 	}
 
-	// internalCtx is the lifetime ctx for the pumpRecovery goroutine
-	// and is cancelled on Close (via internalCancel). It's NOT given
+	// The attempt's internal ctx (its cancel is published as internalCancel and
+	// run on Close; nothing runs on it since the recovery manager hands its messages to
+	// a sink, see newRecoveryManager). It's NOT given
 	// to recoveryManager.Open — Open derives its own actor lifecycle
 	// ctx internally and uses the user-bounded ctx for its bootstrap
 	// HTTP fetch (active-producer list). Pre-fix this same internal
@@ -1193,7 +1210,7 @@ func (c *Client) ensureNormal(ctx context.Context) (rt runtime, err error) {
 	// ownership defer releases the ctx on every path that does NOT
 	// publish it (failure paths, Close-raced tail); publication
 	// transfers ownership to runShutdown.
-	internalCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	_, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	cancelPublished := false
 	defer func() {
 		if !cancelPublished {
@@ -1202,7 +1219,9 @@ func (c *Client) ensureNormal(ctx context.Context) (rt runtime, err error) {
 	}()
 
 	rmgr := c.recoveryManager.Load()
-	recoveryCh, recErr := rmgr.Open(ctx)
+	// the manager hands its messages to c.onRecoveryMessage (see newRecoveryManager), so
+	// the channel Open returns stays empty and nothing reads it
+	_, recErr := rmgr.Open(ctx)
 	if recErr != nil {
 		// AMQP is up; rollback the normal-only pieces. When
 		// priorMode == modeBrokerOnly, rmq is preserved so existing
@@ -1264,7 +1283,6 @@ func (c *Client) ensureNormal(ctx context.Context) (rt runtime, err error) {
 				runAck(env.ack)
 			}
 		})
-		c.wg.Go(func() { c.pumpRecovery(internalCtx, recoveryCh) })
 		c.setMode(modeNormalReady)
 	}
 	rt = c.snapshotRuntime()
@@ -1677,6 +1695,8 @@ func (c *Client) runShutdown() {
 	// Setting eventsClosed under the write lock blocks every emitter
 	// first; Closed is then enqueued directly (drop-oldest) and the
 	// channels close atomically with it.
+	// the recovery queue stops first: nothing is sent to recvEvents after this
+	c.recvQueue.close()
 	c.eventsMu.Lock()
 	c.eventsClosed = true
 	closedEv := ConnectionEvent{Kind: ConnectionClosed, At: time.Now()}
@@ -1807,24 +1827,57 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 	c.lifecycleMu.Unlock()
 	defer c.sessionSetupWG.Done()
 
+	sub := c.newSubscription(session)
+
 	mi := subCfg.messageInterest
-	if err := session.Open(ctx, routingKeys, &mi, c.cfg.reportExtendedData); err != nil {
-		return nil, fmt.Errorf("gosdk: session open: %w", err)
+	if err := c.openAndAdmit(ctx, session, sub, routingKeys, &mi); err != nil {
+		return nil, err
 	}
 
+	go c.pumpSubscription(sub) //nolint:contextcheck // abort path is the documented Background-rooted shutdown chain
+
+	return sub, nil
+}
+
+// newSubscription builds the subscription over a session, with the buffer the client is
+// configured for. markerWake is what wakes an idle pump for a recovery marker.
+func (c *Client) newSubscription(session sdkOddsFeedSession) *Subscription {
 	bufSize := c.cfg.subscriptionBuffer
 	if bufSize <= 0 {
 		bufSize = defaultSubscriptionBuffer
 	}
-	sub := &Subscription{
+	return &Subscription{
 		id:              uuid.New(),
 		messages:        make(chan types.SessionMessage, bufSize),
 		closed:          make(chan struct{}),
 		underlying:      session,
 		pumpDone:        make(chan struct{}),
 		pumpStop:        make(chan struct{}),
+		markerWake:      make(chan struct{}, 1),
 		shutdownTimeout: c.cfg.shutdownTimeout,
 		client:          c,
+	}
+}
+
+// openAndAdmit opens the session and admits its subscription. The subscription is findable by
+// the session's id (c.opening) from before the session opens until it is admitted or the
+// attempt failed: a recovery may end for the session in that window, and its marker is queued
+// for this subscription all the same (see onRequestEnd).
+func (c *Client) openAndAdmit(ctx context.Context, session sdkOddsFeedSession, sub *Subscription, routingKeys []string, mi *types.MessageInterest) error {
+	c.subsMu.Lock()
+	if c.opening == nil {
+		c.opening = make(map[uuid.UUID]*Subscription)
+	}
+	c.opening[session.ID()] = sub
+	c.subsMu.Unlock()
+	defer func() {
+		c.subsMu.Lock()
+		delete(c.opening, session.ID())
+		c.subsMu.Unlock()
+	}()
+
+	if err := session.Open(ctx, routingKeys, mi, c.cfg.reportExtendedData); err != nil {
+		return fmt.Errorf("gosdk: session open: %w", err)
 	}
 
 	if err := c.admitSubscription(sub); err != nil {
@@ -1835,12 +1888,9 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.shutdownTimeout)
 		session.Close(shutdownCtx)
 		cancel()
-		return nil, err
+		return err
 	}
-
-	go c.pumpSubscription(sub) //nolint:contextcheck // abort path is the documented Background-rooted shutdown chain
-
-	return sub, nil
+	return nil
 }
 
 // admitSubscription is the atomic admission step: re-checks the
@@ -1887,9 +1937,31 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 	// caller waiting on pumpDone sees a fully-closed message stream.
 	defer func() {
 		close(sub.messages)
+		// the session tells its end after the pump: what the pump settled is told first,
+		// and before a close that waits for the pump returns
+		if p, ok := sub.underlying.(interface{ pumpFinished() }); ok {
+			p.pumpFinished()
+		}
 		close(sub.pumpDone)
 	}()
 
+	// the session's end waits for this pump (pumpFinished above) from here on
+	if p, ok := sub.underlying.(interface{ pumpAttach() }); ok {
+		p.pumpAttach()
+	}
+	// a terminal error of the session reaches the subscription whatever the pump is blocked
+	// on: a full Messages() must not hide it (abortWithErr never blocks)
+	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok {
+		go func() {
+			select {
+			case <-t.terminal():
+				if err := sub.underlying.Err(); err != nil {
+					sub.abortWithErr(err)
+				}
+			case <-sub.pumpDone:
+			}
+		}()
+	}
 	respCh := sub.underlying.RespCh()
 	for {
 		select {
@@ -1898,12 +1970,22 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			// stop+join the pump BEFORE it publishes Done() — the
 			// deadline-discard path depends on the sender being gone
 			// while Done() is still open (see Subscription.stopPump).
+			if sub.markersQueued() {
+				sub.markersLost.Store(true) // owed, and no sender left
+			}
 			return
+		case <-sub.markerWake:
+			if !c.flushMarkers(sub) {
+				return
+			}
 		case env, ok := <-respCh:
 			if !ok {
+				// the terminal error first: the send of a marker into a full Messages() waits
+				// for the consumer, and must not keep the abort back
 				if err := sub.underlying.Err(); err != nil {
 					sub.abortWithErr(err)
 				}
+				c.flushEndOfStream(sub)
 				return
 			}
 			if !c.deliverToSubscription(sub, env) {
@@ -1911,6 +1993,141 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			}
 		}
 	}
+}
+
+// flushEndOfStream sends the markers still owed when the stream has ended. In a graceful
+// drain with markers on it first waits for the recovery to have handled what the session told
+// it last (see awaitRecoveryFacts), within the subscription's shutdown budget: the actor may
+// not have handled the final settlement yet, and its marker would have no sender once the
+// stream is closed. When that wait does not complete, the subscription says so at its close.
+func (c *Client) flushEndOfStream(sub *Subscription) {
+	if c.cfg.recoveryMarkers && sub.graceful.Load() {
+		if s, ok := sub.underlying.(interface {
+			awaitRecoveryFacts(stop <-chan struct{}, limit time.Duration) bool
+		}); ok && !s.awaitRecoveryFacts(sub.pumpStop, sub.drainLeft()) {
+			sub.markersLost.Store(true)
+		}
+	}
+	c.flushMarkers(sub)
+}
+
+// flushMarkers puts the recovery markers waiting for the subscription into Messages(),
+// in the order they came. A marker is queued only after every message its session had handed
+// to the pump when the recovery ended has been admitted (see onRequestEnd), so whatever the
+// pump does first, it is never ahead of a replay message of its recovery the session took.
+// Returns false when the pump must exit (pumpStop); the markers it did not send (the one it
+// blocked on and the rest of the batch) are recorded as lost, for the close to report.
+func (c *Client) flushMarkers(sub *Subscription) bool {
+	batch := sub.takeMarkers()
+	for i, m := range batch {
+		select {
+		case sub.messages <- m:
+			sub.markersOutstanding.Add(-1)
+		case <-sub.pumpStop:
+			if len(batch[i:]) > 0 {
+				sub.markersLost.Store(true)
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// onRequestEnd is told the end of a recovery that sessions awaited: it queues the
+// recovery marker for the subscriptions of those sessions. It runs on the recovery's
+// goroutine and does not block.
+//
+// The marker is queued when the session's own stream has passed everything it had handed to
+// the pump by now (afterHandedSettled): that stream is the order of the replay messages, so
+// the marker comes after each of them, however the pump picks between the two. A session
+// taken out of the recovery because it dropped a message (e.Dropped) is told it failed. A
+// subscription whose Subscribe has not returned yet is found among the opening ones.
+func (c *Client) onRequestEnd(e recovery.RequestEnd) {
+	c.endSettlements(e)
+	if !c.cfg.recoveryMarkers {
+		return
+	}
+	marker := types.RecoveryMarker{Producer: e.Producer, RequestID: e.RequestID, Kind: types.RecoveryMarkerSnapshot, Outcome: types.RecoveryMarkerFailed}
+	if e.Event {
+		marker.Kind = types.RecoveryMarkerEvent
+	}
+	c.subsMu.Lock()
+	type target struct {
+		sub    *Subscription
+		failed bool
+	}
+	targets := make([]target, 0, len(e.Sessions))
+	for _, id := range e.Sessions {
+		sub := c.subOfSession(id)
+		if sub == nil {
+			continue
+		}
+		targets = append(targets, target{sub, !e.Completed || slices.Contains(e.Dropped, id)})
+	}
+	c.subsMu.Unlock()
+	for _, t := range targets {
+		if !t.sub.reserveMarker() {
+			continue // over its bound: the subscription ends with ErrRecoveryMarkersOverflow
+		}
+		m := marker
+		if !t.failed {
+			m.Outcome = types.RecoveryMarkerCompleted
+		}
+		queue := func() { t.sub.enqueueMarker(m) }
+		if g, ok := t.sub.underlying.(interface{ afterHandedSettled(func()) }); ok {
+			g.afterHandedSettled(queue)
+		} else {
+			queue()
+		}
+	}
+}
+
+// endSettlements tells the sessions that the recovery of a request is over, with the markers
+// on or off: the settlement a session still holds for it cancels, for nothing awaits it
+// (see pendingSettlements). Every session is told, not only the ones the recovery named: a
+// session that was not named holds nothing for the request and ignores it.
+func (c *Client) endSettlements(e recovery.RequestEnd) {
+	type ender interface {
+		requestEnded(producerID, requestID int)
+	}
+	c.subsMu.Lock()
+	var enders []ender
+	for _, sub := range c.opening {
+		if en, ok := sub.underlying.(ender); ok {
+			enders = append(enders, en)
+		}
+	}
+	for _, sub := range c.subs {
+		if en, ok := sub.underlying.(ender); ok {
+			enders = append(enders, en)
+		}
+	}
+	c.subsMu.Unlock()
+	for _, en := range enders {
+		en.requestEnded(e.ProducerID, e.RequestID)
+	}
+}
+
+// subOfSession is the subscription of the session, admitted or still being set up; c.subsMu
+// is held.
+func (c *Client) subOfSession(id uuid.UUID) *Subscription {
+	if sub := c.opening[id]; sub != nil {
+		return sub
+	}
+	for _, sub := range c.subs {
+		if sub.underlying != nil && sub.underlying.ID() == id {
+			return sub
+		}
+	}
+	return nil
+}
+
+// newRecoveryManager builds the recovery manager of a connection attempt.
+func (c *Client) newRecoveryManager() *recovery.Manager {
+	m := recovery.NewManager(c.cfgAdpt, c.producerManager, c.apiClient, c.logger, c.cfg.initialSnapshotTime)
+	m.SetRequestEndHandler(c.onRequestEnd)
+	m.SetRecoverySink(c.onRecoveryMessage)
+	return m
 }
 
 // slowConsumerWarnInterval is how long a blocked public-buffer send waits
@@ -2001,32 +2218,26 @@ func (c *Client) settleAck(sub *Subscription, ack func()) bool {
 	}
 }
 
-func (c *Client) pumpRecovery(ctx context.Context, in <-chan types.RecoveryMessage) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case msg, ok := <-in:
-			if !ok {
-				return
-			}
-			ev := RecoveryEvent{
-				ProducerStatus: msg.ProducerStatus,
-				EventRecovery:  msg.EventRecoveryMessage,
-				At:             time.Now(),
-			}
-			// types.RecoveryMessage uses interface fields so the
-			// EventRecoveryMessage interface is the only nil-detectable
-			// discriminator on the wire. Translate to an explicit Kind
-			// at the public boundary.
-			if msg.EventRecoveryMessage != nil {
-				ev.Kind = RecoveryEventKindEventRecovery
-			} else {
-				ev.Kind = RecoveryEventKindProducerStatus
-			}
-			c.pushRecovery(ev)
-		}
+// onRecoveryMessage is the recovery manager's sink (see newRecoveryManager): it turns a
+// recovery message into the public event and queues it. It runs on the recovery's goroutine
+// and never blocks: the queue coalesces statuses and keeps completions (see recoveryQueue),
+// so no bounded drop-oldest hop sits between the recovery and RecoveryEvents().
+func (c *Client) onRecoveryMessage(msg types.RecoveryMessage) {
+	ev := RecoveryEvent{
+		ProducerStatus: msg.ProducerStatus,
+		EventRecovery:  msg.EventRecoveryMessage,
+		At:             time.Now(),
 	}
+	// types.RecoveryMessage uses interface fields so the
+	// EventRecoveryMessage interface is the only nil-detectable
+	// discriminator on the wire. Translate to an explicit Kind
+	// at the public boundary.
+	if msg.EventRecoveryMessage != nil {
+		ev.Kind = RecoveryEventKindEventRecovery
+	} else {
+		ev.Kind = RecoveryEventKindProducerStatus
+	}
+	c.pushRecovery(ev)
 }
 
 // pushDropOldest is the generic lossy-push primitive: try push; on
@@ -2092,8 +2303,19 @@ func (c *Client) pushRecovery(ev RecoveryEvent) {
 	if c.eventsClosed {
 		return
 	}
-	if pushDropOldest(c.recvEvents, ev) {
-		c.warnDrop(&c.lastDropWarnRecv, "recovery", cap(c.recvEvents))
+	c.recvQueue.push(ev, c.recvEvents)
+}
+
+// warnRecoveryDrop is told that RecoveryEvents() was left unread so long that the oldest
+// waiting event-recovery completion was dropped (see recoveryQueue): one throttled WARN, and
+// the Seq of the events that follow skips its number.
+func (c *Client) warnRecoveryDrop(int) {
+	now := time.Now().UnixNano()
+	prev := c.lastDropWarnRecovery.Load()
+	if now-prev >= int64(dropWarnInterval) && c.lastDropWarnRecovery.CompareAndSwap(prev, now) {
+		c.logger.WithField("channel", "recovery").
+			WithField("capacity", maxPendingCompletions).
+			Warn("RecoveryEvents() is not being read; dropped the oldest event-recovery completion (Seq skips it); the recovery handle still ends")
 	}
 }
 
@@ -2320,10 +2542,33 @@ func (c *Client) ConnectionState() ConnectionState {
 // transitions. Closed on Close.
 func (c *Client) ConnectionEvents() <-chan ConnectionEvent { return c.connEvents }
 
-// RecoveryEvents returns the lossy event channel for recovery state
-// changes. A producer status event is published on every status change,
-// including a change of IsDelayed alone, so a repeated status with the
-// same IsDown and reason is not a new up/down transition. Closed on Close.
+// RecoveryEvents returns the channel of recovery state changes. A producer
+// status event is published on every status change, including a change of
+// IsDelayed alone, so a repeated status with the same IsDown and reason is not a
+// new up/down transition. Closed on Close.
+//
+// What matters is not dropped when the consumer is slow. The status of a producer
+// is coalesced: of the statuses of one producer that wait to be read only the
+// latest is delivered, so the last status read is always the producer's current
+// one, and no stage between the recovery and the channel drops anything. The
+// completion of an event recovery is delivered too, with one bound: if the channel
+// is not read at all, at most 4096 completions wait for it; beyond that the OLDEST
+// waiting completion is dropped, never silently: a WARN is logged (throttled),
+// and Seq skips the dropped event's number, so a consumer that reads again sees the
+// gap. The Done() of an event recovery's handle ends whatever becomes of the event on
+// this channel, so the channel is not the only source of the outcome. Every event
+// carries Seq, which rises by one with each event delivered.
+//
+// Ordering against Subscription.Messages(): an event is published only after every
+// session that awaited the recovery has admitted all the replay messages of the
+// recovery into its Messages() buffer, so a producer coming back up, and the
+// completion of an event recovery, are never published ahead of a message the
+// session has not yet been handed. While a consumer is behind (the buffer of a
+// subscription is full), the producer therefore comes up later than the recovery
+// finished. The two channels are still read independently: a message admitted to
+// Messages() may be read after the event is. To order them in the consumer's own
+// loop use WithRecoveryMarkers, which puts the end of each recovery into
+// Messages() behind its replay messages.
 func (c *Client) RecoveryEvents() <-chan RecoveryEvent { return c.recvEvents }
 
 // APIEvents returns the lossy channel for HTTP API call events.

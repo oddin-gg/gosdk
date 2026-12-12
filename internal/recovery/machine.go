@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -421,12 +422,28 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		t := m.byID[l.producer]
 		a := t.active
 		if a != nil && a.awaited[id] {
+			// a session that took the marker and settled through it has delivered what the
+			// recovery replayed to it; one that took it and closed before settling is no
+			// witness: its replay may still have been unadmitted and discarded at the close
+			switch {
+			case a.seen[id] && a.settled[id]:
+				a.delivered = true
+			case a.seen[id]:
+				a.closedUnsettled = true
+			}
 			delete(a.awaited, id)
-			seenAny := len(a.seen) > 0
 			delete(a.seen, id)
-			// a snapshot_complete stands for the API's acceptance; with none
-			// seen, and none left to wait for, the API's answer decides
-			if a.allSeen() && (a.accepted || seenAny) {
+			delete(a.settled, id)
+			// a snapshot_complete stands for the API's acceptance (a.accepted is set by the
+			// first receipt); with none seen, and none left to wait for, the API's answer decides
+			switch {
+			case !a.ready() || !a.accepted:
+			case len(a.awaited) == 0 && a.closedUnsettled && !a.delivered:
+				// the last session left after taking the marker without settling through it,
+				// and no other delivered: nothing witnesses that the replay arrived, so the
+				// producer does not come up for it; the gaps stay open and are asked for again
+				m.giveUp(t, mono, "the last session closed after it took the snapshot_complete and before it settled through it", true)
+			default:
 				m.complete(t, a, mono)
 			}
 		} else if a == nil {
@@ -438,7 +455,9 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		if !e.awaited[id] {
 			continue
 		}
-		if e.seen[id] {
+		// a session that closed with the marker received but not settled through is no
+		// witness: its replay may still have been unadmitted and discarded at the close
+		if e.seen[id] && e.settled[id] {
 			e.delivered = true
 		}
 		delete(e.awaited, id)
@@ -446,7 +465,7 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		// as for a recovery: with no snapshot_complete seen, and none left to wait
 		// for, the API's answer decides (a snapshot_complete seen has accepted it);
 		// with none left, eventNoneAwaited says whether it completed
-		if e.allSeen() && e.accepted {
+		if e.ready() && e.accepted {
 			if len(e.awaited) == 0 {
 				m.eventNoneAwaited(e)
 			} else {
@@ -1515,13 +1534,17 @@ func (m *machine) takeOutOfRecovery(t *track, a *active, s *session) {
 	m.retryWhatWasDropped(s.lane(t.id), m.retryRangeOf(t, a))
 	delete(a.awaited, s.id)
 	a.dropped = true
+	if a.takenOut == nil {
+		a.takenOut = make(map[uuid.UUID]bool)
+	}
+	a.takenOut[s.id] = true
 	if p := s.pending; p != nil && p.asked[t.id] == a {
 		m.cancelResetQuietly(s, mono)
 	}
 	m.markDownForGaps(t)
 	m.log.Infof("Recovery %d of producer %d did not reach session %s: the producer was disabled while it arrived; its gap stays open and it is asked for again once the producer is enabled",
 		a.requestID, t.id, s.id)
-	if t.active == a && a.allSeen() && (a.accepted || len(a.seen) > 0) {
+	if t.active == a && a.ready() && (a.accepted || len(a.seen) > 0) {
 		m.complete(t, a, mono)
 	}
 }
@@ -1541,21 +1564,21 @@ func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 			e.requestID, e.eventID.ToString(), s.id)
 		m.counters.eventAbandoned++
 		m.failEvent(e, types.RecoveryStatusFailed, errDiscarded)
-	case e.allSeen():
+	case e.ready():
 		m.eventCompleted(e)
 	}
 }
 
 // eventNoneAwaited ends an accepted event recovery that no session is awaited for: as
 // failed for the drop when sessions took it out of it and none that had it closed; as
-// failed, not completed, when no session saw its snapshot_complete (eventNotAwaited); else
-// as completed.
+// failed, not completed, when no session that closed had an accepted receipt and settled
+// through it (delivered; eventNotAwaited); else as completed.
 func (m *machine) eventNoneAwaited(e *eventActive) {
 	switch {
 	case len(e.discarded) > 0 && !e.delivered:
 		m.counters.eventAbandoned++
 		m.failEvent(e, types.RecoveryStatusFailed, errDiscarded)
-	case !e.seenAny:
+	case !e.delivered:
 		m.eventNotAwaited(e)
 	default:
 		m.eventCompleted(e)
@@ -1663,7 +1686,7 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 				// a snapshot_complete says the API took the request, whatever it answers later
 				m.accepted(t, a, m.mono())
 			}
-			if t.active == a && a.allSeen() {
+			if t.active == a && a.ready() {
 				m.complete(t, a, m.mono())
 			}
 		} else if !a.accepted && s != nil {
@@ -1679,11 +1702,10 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 			// sessions still awaited
 			first := !e.seen[id]
 			e.seen[id] = true
-			e.seenAny = true
 			// a snapshot_complete says the API took the request, whatever it answers later
 			e.accepted = true
 			switch {
-			case e.allSeen():
+			case e.ready():
 				m.eventCompleted(e)
 			case first:
 				e.heardAt = m.mono()
@@ -1701,6 +1723,47 @@ func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, take
 	}
 	m.counters.unknownCompletions++
 	m.log.Debugf("Snapshot complete of producer %d for request %d, which is not in flight", producerID, requestID)
+}
+
+// markerSettled says a session has settled through the snapshot_complete of a request:
+// every message it handed to its subscription before it was admitted to the subscription's
+// buffer (see recoveryMessageProcessor.OnSnapshotCompleteSettled). The receipt of the marker
+// (snapshotComplete) is what the acceptance and the deadline go by; this is only what the
+// completion, and so the producer coming up, waits for besides. One for a request not in
+// flight, or of a session not awaited, changes nothing.
+func (m *machine) markerSettled(id uuid.UUID, producerID, requestID int) {
+	t := m.known(producerID)
+	if t == nil {
+		return
+	}
+	if a := t.active; a != nil && a.requestID == requestID {
+		if !a.awaited[id] || !a.seen[id] {
+			// a settlement counts only for a receipt the machine accepted from the same
+			// session (as for an event recovery below): the receipt of one whose queue a reset
+			// replaces was ignored, and its settlement is no delivery witness
+			return
+		}
+		if a.settled == nil {
+			a.settled = make(map[uuid.UUID]bool)
+		}
+		a.settled[id] = true
+		if t.active == a && a.ready() {
+			m.complete(t, a, m.mono())
+		}
+		return
+	}
+	// a settlement counts only for a receipt the machine accepted from the same session: the
+	// receipt of one whose queue a reset replaces was ignored, and its settlement is no
+	// delivery witness
+	if e := m.eventRecoveries[requestID]; e != nil && e.producerID == producerID && e.awaited[id] && e.seen[id] {
+		if e.settled == nil {
+			e.settled = make(map[uuid.UUID]bool)
+		}
+		e.settled[id] = true
+		if e.ready() {
+			m.eventCompleted(e)
+		}
+	}
 }
 
 // foreignMarker says a session took the snapshot_complete of a request another client
@@ -2514,6 +2577,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
+	m.out.finished(m.endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Completed: true}, a.awaited, a.takenOut))
 	if a.dropped {
 		// what it sent may still be on its way to a session that dropped it, ahead of the
 		// snapshot_complete of the recovery that replaces it, whatever completed it: it is
@@ -2732,6 +2796,7 @@ func (m *machine) ended(t *track, a *active, mono time.Duration, how string, los
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
+	m.out.finished(m.endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID}, a.awaited, a.takenOut))
 	t.remember(m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
 }
@@ -2809,7 +2874,7 @@ func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool)
 		// gone before a session opened since was bound, and it ends failed (eventNotAwaited);
 		// the ask is a new request, which the sessions that receive the producer now await
 		if e.producerID == producerID && e.eventID == eventID && e.stateful == stateful &&
-			(len(e.awaited) > 0 || e.seenAny) {
+			len(e.awaited) > 0 {
 			return e.requestID, nil
 		}
 	}
@@ -3004,6 +3069,10 @@ func (m *machine) failEvent(e *eventActive, status types.RecoveryRequestStatus, 
 // endEvent takes the event recovery out of flight and reports how it ended.
 func (m *machine) endEvent(e *eventActive, status types.RecoveryRequestStatus, err error) {
 	delete(m.eventRecoveries, e.requestID)
+	m.out.finished(m.endOfRecovery(RequestEnd{
+		ProducerID: e.producerID, RequestID: e.requestID, Event: true,
+		Completed: status == types.RecoveryStatusCompleted,
+	}, e.awaited, e.discarded))
 	m.out.eventEnded(eventOutcome{
 		producerID: e.producerID, requestID: e.requestID, eventID: e.eventID, status: status, err: err,
 	})
@@ -4886,11 +4955,26 @@ type active struct {
 	earlier map[uuid.UUID]string
 	// awaited are the sessions whose snapshot_complete it waits for.
 	awaited map[uuid.UUID]bool
-	seen    map[uuid.UUID]bool
+	// seen are the sessions that took the snapshot_complete: what the acceptance and the
+	// deadline go by.
+	seen map[uuid.UUID]bool
+	// settled are the sessions that have also settled through it: every message they handed
+	// to their subscription before it is admitted. It completes when every awaited session
+	// has seen it and settled (ready).
+	settled map[uuid.UUID]bool
 	// causes are why it was asked for, and what joined it since.
 	causes []statusCause
 	// dropped says a session was taken out of it because it dropped what it sent.
 	dropped bool
+	// takenOut are those sessions: they left awaited, but still hold what it replayed to
+	// them, so the end of the recovery is told to them too, as failed (RequestEnd.Dropped).
+	takenOut map[uuid.UUID]bool
+	// delivered says a session that took the snapshot_complete and settled through it has
+	// closed since: what the recovery replayed reached a subscription's buffer.
+	delivered bool
+	// closedUnsettled says a session closed after it took the snapshot_complete and before it
+	// settled through it: its replay may have been discarded, so it witnesses nothing.
+	closedUnsettled bool
 
 	accepted bool
 	// acceptedAt is when the API accepted it, or a snapshot_complete said so, on
@@ -4904,6 +4988,14 @@ type active struct {
 
 // allSeen reports whether every awaited session has seen the snapshot_complete.
 func (a *active) allSeen() bool { return allSeen(a.awaited, a.seen) }
+
+// receivedByAll reports whether sessions await the recovery and every one has taken its
+// snapshot_complete: nothing of it is missing any more, whether or not they have settled.
+func (a *active) receivedByAll() bool { return len(a.awaited) > 0 && a.allSeen() }
+
+// ready reports whether the recovery may complete: every awaited session has seen the
+// snapshot_complete and settled through it.
+func (a *active) ready() bool { return a.allSeen() && allSeen(a.awaited, a.settled) }
 
 // allSeen reports whether every awaited session is among those that have seen it.
 func allSeen(awaited, seen map[uuid.UUID]bool) bool {
@@ -4953,15 +5045,14 @@ type eventActive struct {
 	// awaited are the sessions whose snapshot_complete it waits for.
 	awaited map[uuid.UUID]bool
 	seen    map[uuid.UUID]bool
+	// settled: see active.settled.
+	settled map[uuid.UUID]bool
 	// discarded are the sessions taken out of it because they dropped its messages, kept
 	// after they left awaited: that nobody received it is told the same whichever of a
-	// drop and a close comes first. delivered says a session that saw its snapshot_complete
-	// has closed since.
+	// drop and a close comes first. delivered says a session that had an accepted receipt of its
+	// snapshot_complete and settled through it has closed since: the only witness of delivery.
 	discarded map[uuid.UUID]bool
 	delivered bool
-	// seenAny says a session it awaited saw its snapshot_complete, one that closed
-	// since included: only then did its snapshot reach the client.
-	seenAny bool
 	// accepted says the API took it, or a snapshot_complete said so.
 	accepted bool
 	// heardAt is when the API accepted it, or a session that awaits it last took
@@ -4972,6 +5063,12 @@ type eventActive struct {
 
 // allSeen reports whether every awaited session has seen the snapshot_complete.
 func (e *eventActive) allSeen() bool { return allSeen(e.awaited, e.seen) }
+
+// receivedByAll: see active.receivedByAll.
+func (e *eventActive) receivedByAll() bool { return len(e.awaited) > 0 && e.allSeen() }
+
+// ready: see active.ready.
+func (e *eventActive) ready() bool { return e.allSeen() && allSeen(e.awaited, e.settled) }
 
 // pendingReset is a reset the safety net waits for the API to make: once made it
 // is the session's underway. asked is, by producer, the recovery the net asked for:
@@ -5029,4 +5126,36 @@ func (j priorJumps) startOf(at time.Time) time.Time {
 		return earlierOf(at, j.from)
 	}
 	return at
+}
+
+// endOfRecovery fills in who is told the end: the sessions still awaited, and those taken out
+// of it, which are told it failed whatever became of it (Dropped). A session taken out that
+// has departed since (closed) is told nothing: its subscription is gone or ending, and a
+// marker queued for it would have no sender.
+func (m *machine) endOfRecovery(e RequestEnd, awaited, takenOut map[uuid.UUID]bool) RequestEnd {
+	all := make(map[uuid.UUID]bool, len(awaited)+len(takenOut))
+	for id := range awaited {
+		all[id] = true
+	}
+	here := make(map[uuid.UUID]bool, len(takenOut))
+	for id := range takenOut {
+		if m.session(id) != nil {
+			all[id] = true
+			here[id] = true
+		}
+	}
+	e.Sessions = sortedIDs(all)
+	e.Dropped = sortedIDs(here)
+	return e
+}
+
+// sortedIDs are the sessions of the set, in the order of their ids, so what is reported of
+// several does not depend on the map's order.
+func sortedIDs(set map[uuid.UUID]bool) []uuid.UUID {
+	out := make([]uuid.UUID, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	slices.SortFunc(out, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	return out
 }

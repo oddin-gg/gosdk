@@ -19,12 +19,61 @@ import (
 // open so tests can feed envelopes through a live pumpSubscription.
 type pumpFakeSession struct {
 	respCh chan sessionEnvelope
+	// of, when set, is the real session whose stream respCh is: the markers wait for it
+	of *oddsFeedSessionImpl
+	// err is the session's terminal error when no real session stands behind it
+	err error
 }
 
-func (f *pumpFakeSession) ID() uuid.UUID                      { return uuid.UUID{} }
-func (f *pumpFakeSession) RespCh() <-chan sessionEnvelope     { return f.respCh }
-func (f *pumpFakeSession) IsReplay() bool                     { return false }
-func (f *pumpFakeSession) Err() error                         { return nil }
+func (f *pumpFakeSession) afterHandedSettled(fn func()) {
+	if f.of != nil {
+		f.of.afterHandedSettled(fn)
+		return
+	}
+	fn()
+}
+
+func (f *pumpFakeSession) pumpAttach() {
+	if f.of != nil {
+		f.of.pumpAttach()
+	}
+}
+
+func (f *pumpFakeSession) awaitRecoveryFacts(stop <-chan struct{}, limit time.Duration) bool {
+	if f.of != nil {
+		return f.of.awaitRecoveryFacts(stop, limit)
+	}
+	return true
+}
+
+func (f *pumpFakeSession) terminal() <-chan struct{} {
+	if f.of != nil {
+		return f.of.terminal()
+	}
+	return nil
+}
+
+func (f *pumpFakeSession) requestEnded(producerID, requestID int) {
+	if f.of != nil {
+		f.of.requestEnded(producerID, requestID)
+	}
+}
+
+func (f *pumpFakeSession) pumpFinished() {
+	if f.of != nil {
+		f.of.pumpFinished()
+	}
+}
+
+func (f *pumpFakeSession) ID() uuid.UUID                  { return uuid.UUID{} }
+func (f *pumpFakeSession) RespCh() <-chan sessionEnvelope { return f.respCh }
+func (f *pumpFakeSession) IsReplay() bool                 { return false }
+func (f *pumpFakeSession) Err() error {
+	if f.of != nil {
+		return f.of.Err()
+	}
+	return f.err
+}
 func (f *pumpFakeSession) Close(context.Context)              {}
 func (f *pumpFakeSession) CloseGraceful(context.Context) bool { return true }
 func (f *pumpFakeSession) Open(context.Context, []string, *types.MessageInterest, bool) error {

@@ -36,7 +36,7 @@ func TestManager_OnSnapshotCompleteReceived_ClosedManagerRejectsAck(t *testing.T
 	}
 	// Open manager, a request this feed never asked for: nothing to complete,
 	// safe to ack.
-	if err := mgr.OnSnapshotCompleteReceived(t.Context(), uuid.New(), 9999, 1, Stamp{}); err != nil {
+	if _, err := mgr.OnSnapshotCompleteReceived(t.Context(), uuid.New(), 9999, 1, Stamp{}); err != nil {
 		t.Fatalf("stray completion on open manager = %v, want nil (safe ack)", err)
 	}
 
@@ -44,7 +44,7 @@ func TestManager_OnSnapshotCompleteReceived_ClosedManagerRejectsAck(t *testing.T
 
 	// Closed manager: a completion for ANY producer (known or not) must not
 	// be reported as admitted.
-	if err := mgr.OnSnapshotCompleteReceived(t.Context(), uuid.New(), 1, 2, Stamp{}); !errors.Is(err, ErrManagerClosed) {
+	if _, err := mgr.OnSnapshotCompleteReceived(t.Context(), uuid.New(), 1, 2, Stamp{}); !errors.Is(err, ErrManagerClosed) {
 		t.Fatalf("completion on closed manager = %v, want ErrManagerClosed", err)
 	}
 }
@@ -118,5 +118,46 @@ func TestManager_DispatchRecoverEvent_CancelledCtxNeverStartsRecovery(t *testing
 	time.Sleep(100 * time.Millisecond)
 	if n := hits.eventRecover.Load(); n != 0 {
 		t.Fatalf("%d event-recovery POST(s) executed despite every call returning nil handle + error", n)
+	}
+}
+
+// The settlement is admitted like the receipt: a request this feed never asked for is safe
+// to ignore, and a closed manager says so.
+func TestManager_OnSnapshotCompleteSettled_StrayIsIgnoredAndClosedManagerSaysSo(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	if err := r.mgr.OnSnapshotCompleteSettled(t.Context(), uuid.New(), 9999, 1); err != nil {
+		t.Fatalf("stray settlement on an open manager = %v, want nil", err)
+	}
+	r.mgr.Close()
+	if err := r.mgr.OnSnapshotCompleteSettled(t.Context(), uuid.New(), 1, 2); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("settlement on a closed manager = %v, want ErrManagerClosed", err)
+	}
+}
+
+// The barrier of an open manager returns, and a closed one says so.
+func TestManager_Barrier(t *testing.T) {
+	srv, _ := fixtureSrv(t)
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	cfg := &minimalCfg{apiURL: u.Host, token: "tok"}
+	apiClient := api.New(cfg)
+	apiClient.SetHTTPClient(newTestHTTPClient(srv))
+	pm := producer.NewManager(cfg, apiClient, newDiscardLogger())
+	mgr := NewManager(cfg, pm, apiClient, newDiscardLogger(), 0)
+	if err := mgr.Barrier(t.Context()); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("barrier before open = %v, want ErrManagerClosed", err)
+	}
+	if _, err := mgr.Open(t.Context()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := mgr.Barrier(ctx); err != nil {
+		t.Fatalf("barrier on an open manager = %v", err)
+	}
+	mgr.Close()
+	if err := mgr.Barrier(t.Context()); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("barrier after close = %v, want ErrManagerClosed", err)
 	}
 }

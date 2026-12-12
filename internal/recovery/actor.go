@@ -237,6 +237,8 @@ type actorManagerOps interface {
 	LookupHandle(requestID int) (*Handle, bool)
 	nextRequestID() int
 	emitRecoveryMessage(types.RecoveryMessage)
+	// emitRequestEnd tells the end of a recovery to the sessions that awaited it.
+	emitRequestEnd(RequestEnd)
 	// processingSince is the sessions with a message of the client in processing
 	// now, and since when, on the monotonic clock.
 	processingSince() map[uuid.UUID]time.Duration
@@ -490,12 +492,13 @@ func (a *recoveryActor) onDiscarded(session uuid.UUID, producerID, requestID int
 // onSnapshotComplete posts a snapshot_complete a session took. A nil error says
 // it was taken in, or is of a request this feed never asked for, which completes
 // nothing; the delivery may be acked either way. ErrManagerClosed says it was
-// not: the delivery must stay unacked for the broker to redeliver.
-func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, requestID int, taken Stamp) error {
+// not: the delivery must stay unacked for the broker to redeliver. awaitsSettlement says the
+// request is one in flight, whose recovery waits for the session's settlement through it.
+func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, requestID int, taken Stamp) (awaitsSettlement bool, err error) {
 	if a.isClosed() {
-		return ErrManagerClosed
+		return false, ErrManagerClosed
 	}
-	if !a.wasIssued(requestID) {
+	if !a.wasIssued(producerID, requestID) {
 		// not a completion of this feed's, but the session took it: its take may end the
 		// time of a replayed message before it (another client's replay), a sample like any
 		a.postSample(factForeignMarker{session: session, taken: taken})
@@ -506,12 +509,46 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 				"asked for it, and the broker routes it here too. Give each instance its own node id. "+
 				"They are dropped and counted, and logged at debug", requestID)
 		}
-		return nil
+		return false, nil
 	}
 	if !a.postEssential(factSnapshotComplete{session: session, producer: producerID, requestID: requestID, taken: taken}) {
+		return false, ErrManagerClosed
+	}
+	return a.isInFlight(producerID, requestID), nil
+}
+
+// onMarkerSettled posts that a session has settled through the snapshot_complete it took
+// of a request. A request this feed did not ask for has nothing to settle. A non-nil
+// error says the manager is closed.
+func (a *recoveryActor) onMarkerSettled(session uuid.UUID, producerID, requestID int) error {
+	if a.isClosed() {
+		return ErrManagerClosed
+	}
+	if !a.wasIssued(producerID, requestID) {
+		return nil
+	}
+	if !a.postEssential(factMarkerSettled{session: session, producer: producerID, requestID: requestID}) {
 		return ErrManagerClosed
 	}
 	return nil
+}
+
+// barrier waits until the actor has handled every essential fact posted before the call, the
+// ends of recoveries those told included (they are handed to the end handler on the actor's
+// goroutine). It returns ErrManagerClosed when the actor is closed, or ctx's error.
+func (a *recoveryActor) barrier(ctx context.Context) error {
+	f := factSync{done: make(chan struct{})}
+	if !a.postEssential(f) {
+		return ErrManagerClosed
+	}
+	select {
+	case <-f.done:
+		return nil
+	case <-a.done:
+		return ErrManagerClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // remember notes a request id the actor asked for. It is kept until the request
@@ -579,11 +616,22 @@ func (a *recoveryActor) admitDiscard(session uuid.UUID, producerID, requestID in
 	return true
 }
 
-func (a *recoveryActor) wasIssued(requestID int) bool {
+// isInFlight reports whether the request is one in flight for the producer: the id alone
+// is not enough, another client's marker may carry it.
+func (a *recoveryActor) isInFlight(producerID, requestID int) bool {
 	a.issuedMu.Lock()
 	defer a.issuedMu.Unlock()
-	_, ok := a.issued[requestID]
-	return ok
+	p, ok := a.inFlight[requestID]
+	return ok && p == producerID
+}
+
+// wasIssued reports whether the actor asked for the request, of that producer, and still
+// remembers it.
+func (a *recoveryActor) wasIssued(producerID, requestID int) bool {
+	a.issuedMu.Lock()
+	defer a.issuedMu.Unlock()
+	p, ok := a.issued[requestID]
+	return ok && p == producerID
 }
 
 // ---- the loop
@@ -846,6 +894,10 @@ func (a *recoveryActor) handle(f fact) {
 		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
 	case factSnapshotComplete:
 		m.snapshotComplete(f.session, f.producer, f.requestID, f.taken)
+	case factMarkerSettled:
+		m.markerSettled(f.session, f.producer, f.requestID)
+	case factSync:
+		close(f.done)
 	case factDiscarded:
 		m.recoveryDiscarded(f.session, f.producer, f.requestID)
 	case factChannelLost:

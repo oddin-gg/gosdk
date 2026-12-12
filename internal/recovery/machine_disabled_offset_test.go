@@ -111,6 +111,7 @@ func TestActor_AnAliveOnTimeDuringADisableCorrectsTheWindowBeforeTheRecoveryOfTh
 	}
 	m.answered(tr.active.requestID, nil)
 	m.snapshotComplete(sid(1), preID, tr.active.requestID, r.stamp())
+	m.markerSettled(sid(1), preID, tr.active.requestID)
 	for range 2 {
 		r.clock.advance(2 * time.Minute)
 		ahead := r.stamp()

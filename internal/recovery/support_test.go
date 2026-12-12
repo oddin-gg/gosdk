@@ -265,8 +265,11 @@ type fakeManagerOps struct {
 	registered  []*Handle
 	completed   []completedHandle
 	emittedMsgs []types.RecoveryMessage
+	requestEnds []RequestEnd
 	processing  map[uuid.UUID]time.Duration
 	resetters   map[uuid.UUID]Resetter
+	// onRequestEnd, when set, runs as the end of a recovery is told, before it is recorded.
+	onRequestEnd func()
 	// onResetterOf, when set, runs as a session's handle is looked up.
 	onResetterOf func()
 	gcs          int
@@ -313,6 +316,15 @@ func (f *fakeManagerOps) LookupHandle(id int) (*Handle, bool) {
 func (f *fakeManagerOps) emitRecoveryMessage(msg types.RecoveryMessage) {
 	f.mu.Lock()
 	f.emittedMsgs = append(f.emittedMsgs, msg)
+	f.mu.Unlock()
+}
+
+func (f *fakeManagerOps) emitRequestEnd(e RequestEnd) {
+	if f.onRequestEnd != nil {
+		f.onRequestEnd()
+	}
+	f.mu.Lock()
+	f.requestEnds = append(f.requestEnds, e)
 	f.mu.Unlock()
 }
 
@@ -510,10 +522,20 @@ func (r *rig) processed(session uuid.UUID, producerID int) time.Time {
 	return now.Wall()
 }
 
-// snapshotComplete is the session taking the snapshot_complete of the request.
+// snapshotComplete is the session taking the snapshot_complete of the request and settling
+// through it at once.
 func (r *rig) snapshotComplete(session uuid.UUID, producerID, requestID int) {
 	r.t.Helper()
-	if err := r.mgr.OnSnapshotCompleteReceived(r.t.Context(), session, producerID, requestID, r.clock.Now()); err != nil {
+	r.snapshotCompleteReceived(session, producerID, requestID)
+	if err := r.mgr.OnSnapshotCompleteSettled(r.t.Context(), session, producerID, requestID); err != nil {
+		r.t.Fatalf("OnSnapshotCompleteSettled: %v", err)
+	}
+}
+
+// snapshotCompleteReceived is only the receipt of the marker.
+func (r *rig) snapshotCompleteReceived(session uuid.UUID, producerID, requestID int) {
+	r.t.Helper()
+	if _, err := r.mgr.OnSnapshotCompleteReceived(r.t.Context(), session, producerID, requestID, r.clock.Now()); err != nil {
 		r.t.Fatalf("OnSnapshotCompleteReceived: %v", err)
 	}
 }

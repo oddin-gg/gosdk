@@ -36,6 +36,7 @@ type Config struct {
 	selectedEnvironment      types.Environment
 	selectedRegion           types.Region
 	reportExtendedData       bool
+	recoveryMarkers          bool
 	forcedAPIHost            string
 	forcedMQHost             string
 	exchangeName             string
@@ -66,11 +67,11 @@ const redactedToken = "[REDACTED]"
 // through this redacted rendering.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"gosdk.Config{accessToken:%s env:%v region:%q defaultLocale:%s preloadLocales:%v node:%v apiHost:%q mqHost:%q port:%d exchange:%q replayExchange:%q maxInactivity:%v maxRecoveryExecution:%v snapshotCompleteDeadline:%v staleMessageLimit:%v staleMessageWindow:%v httpTimeout:%v shutdownTimeout:%v strategy:%v extendedData:%v apiLog:%v prefetch:%d subBuffer:%d messageNames:%t rosterProfiles:%t matchFixture:%t}",
+		"gosdk.Config{accessToken:%s env:%v region:%q defaultLocale:%s preloadLocales:%v node:%v apiHost:%q mqHost:%q port:%d exchange:%q replayExchange:%q maxInactivity:%v maxRecoveryExecution:%v snapshotCompleteDeadline:%v staleMessageLimit:%v staleMessageWindow:%v httpTimeout:%v shutdownTimeout:%v strategy:%v extendedData:%v recoveryMarkers:%t apiLog:%v prefetch:%d subBuffer:%d messageNames:%t rosterProfiles:%t matchFixture:%t}",
 		redactedToken, c.selectedEnvironment, c.selectedRegion, c.defaultLocale, c.preloadLocales,
 		c.sdkNodeID, c.forcedAPIHost, c.forcedMQHost, c.messagingPort, c.exchangeName,
 		c.replayExchangeName, c.maxInactivity, c.maxRecoveryExecution, c.snapshotCompleteDeadline, c.staleMessageLimit, c.staleMessageWindow, c.httpClientTimeout,
-		c.shutdownTimeout, c.exceptionStrategy, c.reportExtendedData, c.apiCallLogging,
+		c.shutdownTimeout, c.exceptionStrategy, c.reportExtendedData, c.recoveryMarkers, c.apiCallLogging,
 		c.amqpPrefetch, c.subscriptionBuffer, c.messageNameResolution, c.matchRosterProfiles, c.matchFixture,
 	)
 }
@@ -438,6 +439,31 @@ func WithLogger(l *slog.Logger) Option { return func(c *Config) { c.logger = l }
 // Subscription.Messages() — the per-message wire bytes for diagnostic tools.
 func WithExtendedDataReporting(b bool) Option {
 	return func(c *Config) { c.reportExtendedData = b }
+}
+
+// WithRecoveryMarkers puts the end of each recovery into the message stream. With
+// it on, every Subscription whose session awaited a recovery (the snapshot recovery
+// that brings a producer back up, or an event recovery) receives one
+// SessionMessage with RecoveryMarker set when the recovery ends, completed or failed.
+// It comes after every replay message of that recovery the subscription was handed,
+// so a consumer that buffers live messages while a recovery runs can apply them when
+// it reads the marker, in the order of its own loop, without reading
+// Client.RecoveryEvents(). A subscription that did not await the recovery gets none.
+//
+// A completed marker says every replay message of the recovery that reached the session
+// has been handed over. A failed marker says the SDK stopped waiting for the recovery:
+// replay messages of it that the broker still delivers afterwards are valid feed data and
+// are not dropped, so they arrive as ordinary messages after the marker (they carry the
+// request id of the recovery where the message type has one), and the follow-up recovery
+// the SDK asks for has its own marker, which comes after its own replay.
+//
+// The markers a subscription is owed and its consumer has not read are bounded (1024): a
+// consumer that stops reading Messages() while recoveries keep ending cannot make the
+// SDK's memory grow. Past the bound the subscription ends with ErrRecoveryMarkersOverflow
+// (Err()), the markers waiting are released, and Messages() closes after what it holds.
+// Default false: Messages() carries nothing new.
+func WithRecoveryMarkers(b bool) Option {
+	return func(c *Config) { c.recoveryMarkers = b }
 }
 
 // WithAPICallLogging enables the APIEvents() channel and selects verbosity.

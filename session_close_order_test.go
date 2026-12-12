@@ -29,10 +29,14 @@ type closeOrderProcessor struct {
 	order                      []string
 }
 
-func (p *closeOrderProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+func (p *closeOrderProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
 	close(p.markerTaken)
 	<-p.markerRelease
 	p.record("snapshot_complete")
+	return true, nil
+}
+
+func (p *closeOrderProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
 	return nil
 }
 
@@ -94,9 +98,13 @@ func TestSession_GracefulCloseTellsTheEndAfterTheSnapshotCompleteItDrainsAndBefo
 	if err := s.Open(t.Context(), []string{"-.-.-.snapshot_complete.-.-.-.1"}, &interest, false); err != nil {
 		t.Fatalf("open: %v", err)
 	}
+	pumpReturned := make(chan struct{})
 	go func() {
+		impl.pumpAttach() // as the subscription pump does
 		for range impl.RespCh() {
 		}
+		impl.pumpFinished()
+		close(pumpReturned)
 	}()
 	select {
 	case <-proc.markerTaken:
@@ -136,13 +144,19 @@ func TestSession_GracefulCloseTellsTheEndAfterTheSnapshotCompleteItDrainsAndBefo
 	if got := proc.seen(); len(got) != 2 || got[0] != "snapshot_complete" || got[1] != "gone" {
 		t.Fatalf("told %v, want the snapshot_complete, then the session's end", got)
 	}
-	// the end is being told: the close must not have returned before it is
+	// the end is being told: the pump, which a subscription's close waits for, must not
+	// have returned before it is
 	select {
-	case <-closed:
-		t.Fatal("the close returned before the session's end was told")
+	case <-pumpReturned:
+		t.Fatal("the pump returned before the session's end was told")
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(proc.goneRelease)
+	select {
+	case <-pumpReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pump did not return")
+	}
 	select {
 	case <-closed:
 	case <-time.After(5 * time.Second):
