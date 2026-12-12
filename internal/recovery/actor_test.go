@@ -688,7 +688,7 @@ func TestActor_AskedForRequestsAreRememberedUpToTheCap(t *testing.T) {
 	r.a.remember(6, liveID) // still in flight
 	r.a.requestEnded(5)     // twice changes nothing
 	for id, want := range map[int]bool{1: false, 2: false, 3: true, 4: true, 5: true, 6: true, 7: false} {
-		if got := r.a.wasIssued(id); got != want {
+		if got := r.a.wasIssued(liveID, id); got != want {
 			t.Errorf("wasIssued(%d) = %v, want %v", id, got, want)
 		}
 	}
@@ -727,7 +727,7 @@ func TestActor_RequestInFlightIsRememberedWhileLaterOnesEnd(t *testing.T) {
 		t.Fatalf("facts queued for the request in flight = %d, want 1", queued)
 	}
 	// the ended ones are bounded: the oldest is forgotten, the in-flight one stays
-	if r.a.wasIssued(1) {
+	if r.a.wasIssued(liveID, 1) {
 		t.Fatal("the id of the oldest request that ended is still remembered past the cap")
 	}
 	r.a.issuedMu.Lock()
@@ -3495,5 +3495,42 @@ func TestActor_BarrierEndsWithItsContextAndOnAClosedManager(t *testing.T) {
 	r.a.essentialMu.Unlock()
 	if err := r.a.barrier(t.Context()); !errors.Is(err, ErrManagerClosed) {
 		t.Fatalf("barrier on a closed actor = %v, want ErrManagerClosed", err)
+	}
+}
+
+// A marker whose request id is one this feed issued, but for another producer, is a
+// foreign marker: it awaits no settlement, queues no receipt and settles nothing, so it
+// cannot take the place of the genuine one.
+func TestActor_AMarkerOfAnotherProducerSharingTheIDIsForeign(t *testing.T) {
+	r := newActorRig(t)
+	r.a.remember(10, liveID)
+	const other = liveID + 1
+	got, err := r.a.onSnapshotComplete(sid(1), other, 10, r.stamp())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got {
+		t.Fatal("a marker naming another producer awaits a settlement")
+	}
+	if n := r.a.counters.strayCompletions.Load(); n != 1 {
+		t.Fatalf("strays = %d, want the foreign marker counted", n)
+	}
+	for _, f := range r.a.essential {
+		if _, ok := f.(factSnapshotComplete); ok {
+			t.Fatal("a receipt was queued for a marker of another producer")
+		}
+	}
+	if err := r.a.onMarkerSettled(sid(1), other, 10); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range r.a.essential {
+		if _, ok := f.(factMarkerSettled); ok {
+			t.Fatal("a settlement was queued for a marker of another producer")
+		}
+	}
+	// the genuine one is unaffected
+	got, err = r.a.onSnapshotComplete(sid(1), liveID, 10, r.stamp())
+	if err != nil || !got {
+		t.Fatalf("the genuine marker: awaits=%v err=%v, want true", got, err)
 	}
 }

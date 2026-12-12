@@ -498,7 +498,7 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 	if a.isClosed() {
 		return false, ErrManagerClosed
 	}
-	if !a.wasIssued(requestID) {
+	if !a.wasIssued(producerID, requestID) {
 		// not a completion of this feed's, but the session took it: its take may end the
 		// time of a replayed message before it (another client's replay), a sample like any
 		a.postSample(factForeignMarker{session: session, taken: taken})
@@ -514,7 +514,7 @@ func (a *recoveryActor) onSnapshotComplete(session uuid.UUID, producerID, reques
 	if !a.postEssential(factSnapshotComplete{session: session, producer: producerID, requestID: requestID, taken: taken}) {
 		return false, ErrManagerClosed
 	}
-	return a.isInFlight(requestID), nil
+	return a.isInFlight(producerID, requestID), nil
 }
 
 // onMarkerSettled posts that a session has settled through the snapshot_complete it took
@@ -524,7 +524,7 @@ func (a *recoveryActor) onMarkerSettled(session uuid.UUID, producerID, requestID
 	if a.isClosed() {
 		return ErrManagerClosed
 	}
-	if !a.wasIssued(requestID) {
+	if !a.wasIssued(producerID, requestID) {
 		return nil
 	}
 	if !a.postEssential(factMarkerSettled{session: session, producer: producerID, requestID: requestID}) {
@@ -616,18 +616,22 @@ func (a *recoveryActor) admitDiscard(session uuid.UUID, producerID, requestID in
 	return true
 }
 
-func (a *recoveryActor) isInFlight(requestID int) bool {
+// isInFlight reports whether the request is one in flight for the producer: the id alone
+// is not enough, another client's marker may carry it.
+func (a *recoveryActor) isInFlight(producerID, requestID int) bool {
 	a.issuedMu.Lock()
 	defer a.issuedMu.Unlock()
-	_, ok := a.inFlight[requestID]
-	return ok
+	p, ok := a.inFlight[requestID]
+	return ok && p == producerID
 }
 
-func (a *recoveryActor) wasIssued(requestID int) bool {
+// wasIssued reports whether the actor asked for the request, of that producer, and still
+// remembers it.
+func (a *recoveryActor) wasIssued(producerID, requestID int) bool {
 	a.issuedMu.Lock()
 	defer a.issuedMu.Unlock()
-	_, ok := a.issued[requestID]
-	return ok
+	p, ok := a.issued[requestID]
+	return ok && p == producerID
 }
 
 // ---- the loop
