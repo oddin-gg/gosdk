@@ -1972,15 +1972,7 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			// stop+join the pump BEFORE it publishes Done() — the
 			// deadline-discard path depends on the sender being gone
 			// while Done() is still open (see Subscription.stopPump).
-			if sub.markersQueued() {
-				sub.markersLost.Store(true) // owed, and no sender left
-			}
-			// a graceful drain with markers on ends the stream with the recovery barrier and
-			// a last flush (flushEndOfStream); stopped before that, whatever the recovery
-			// still had to say has no sender: the close must not claim a clean drain
-			if c.cfg.recoveryMarkers && sub.graceful.Load() {
-				sub.markersLost.Store(true)
-			}
+			c.recordStopLoss(sub)
 			return
 		case <-sub.markerWake:
 			if !c.flushMarkers(sub) {
@@ -1997,9 +1989,25 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 				return
 			}
 			if !c.deliverToSubscription(sub, env) {
+				// stopped (pumpStop) while it delivered: the same loss as a stop in the select
+				c.recordStopLoss(sub)
 				return
 			}
 		}
+	}
+}
+
+// recordStopLoss records what a pump stopped by pumpStop leaves undone: the markers still
+// owed have no sender, and a graceful drain with markers on ends the stream with the recovery
+// barrier and a last flush (flushEndOfStream), which a stop before them skips, so the close
+// must not claim a clean drain. Every exit of the pump on pumpStop that is not a flush's own
+// (flushMarkers records what it did not send) goes through it.
+func (c *Client) recordStopLoss(sub *Subscription) {
+	if sub.markersQueued() {
+		sub.markersLost.Store(true)
+	}
+	if c.cfg.recoveryMarkers && sub.graceful.Load() {
+		sub.markersLost.Store(true)
 	}
 }
 
