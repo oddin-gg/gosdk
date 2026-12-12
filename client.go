@@ -2035,16 +2035,12 @@ func (c *Client) flushEndOfStream(sub *Subscription) {
 // blocked on and the rest of the batch) are recorded as lost, for the close to report.
 func (c *Client) flushMarkers(sub *Subscription) bool {
 	batch := sub.takeMarkers()
-	for i, m := range batch {
-		select {
-		case sub.messages <- m:
-			sub.markersOutstanding.Add(-1)
-		case <-sub.pumpStop:
-			if len(batch[i:]) > 0 {
-				sub.markersLost.Store(true)
-			}
+	for _, m := range batch {
+		if !c.sendToPublic(sub, m) {
+			sub.markersLost.Store(true)
 			return false
 		}
+		sub.markersOutstanding.Add(-1)
 	}
 	return true
 }
@@ -2167,20 +2163,31 @@ var slowConsumerWarnInterval = 5 * time.Second
 // settlement accounting reports the drain as not-settled and
 // runShutdown surfaces the deadline instead of a clean close.
 func (c *Client) deliverToSubscription(sub *Subscription, env sessionEnvelope) bool {
+	if !c.sendToPublic(sub, env.msg) {
+		return false
+	}
+	if !c.settleAck(sub, env.ack) {
+		return false
+	}
+	// The delivery is settled: the session's fact that it is done
+	// with the message goes out now, not when it was handed to the
+	// pump, so a checkpoint made of it is not ahead of the broker.
+	if env.settled != nil {
+		env.settled()
+	}
+	return true
+}
+
+// sendToPublic puts one message into the public Messages() buffer, warning about the slow
+// consumer once per detection window while the buffer stays full. Envelopes and recovery
+// markers go through it alike. Returns false when pumpStop ended the wait: the message was
+// not sent.
+func (c *Client) sendToPublic(sub *Subscription, msg types.SessionMessage) bool {
 	for {
 		timer := time.NewTimer(slowConsumerWarnInterval)
 		select {
-		case sub.messages <- env.msg:
+		case sub.messages <- msg:
 			timer.Stop()
-			if !c.settleAck(sub, env.ack) {
-				return false
-			}
-			// The delivery is settled: the session's fact that it is done
-			// with the message goes out now, not when it was handed to the
-			// pump, so a checkpoint made of it is not ahead of the broker.
-			if env.settled != nil {
-				env.settled()
-			}
 			return true
 		case <-sub.pumpStop:
 			timer.Stop()

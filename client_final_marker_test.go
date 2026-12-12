@@ -3,12 +3,14 @@ package gosdk
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	log "github.com/oddin-gg/gosdk/internal/log"
 	"github.com/oddin-gg/gosdk/internal/recovery"
 	"github.com/oddin-gg/gosdk/types"
 )
@@ -460,5 +462,66 @@ func TestFinalMarker_AGracefulDrainWithMarkersOffSkipsTheRecoveryWait(t *testing
 	defer a.mu.Unlock()
 	if a.barrierCalls != 0 {
 		t.Fatalf("barrier called %d times with the markers off", a.barrierCalls)
+	}
+}
+
+// A graceful Close that won the race for the subscription's shutdown while the pump is blocked
+// sending a marker: the terminal error of the session is not lost behind the drain's deadline.
+func TestTerminalError_IsReportedByACloseThatWonTheShutdownWhileAMarkerSendIsBlocked(t *testing.T) {
+	o, _, _, sub := finalMarkerHarness(t, 1, 300*time.Millisecond)
+	sub.messages <- types.SessionMessage{} // full, and nobody reads
+	sub.enqueueMarker(types.RecoveryMarker{RequestID: 5, Outcome: types.RecoveryMarkerCompleted})
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- sub.Close(t.Context()) }()
+	waitFor(t, func() bool { return sub.graceful.Load() }, "the graceful drain started")
+	boom := errors.New("terminal")
+	o.setErr(boom) // the abort the watcher makes is a no-op: Close owns the shutdown
+	select {
+	case err := <-closeErr:
+		if !errors.Is(err, boom) {
+			t.Fatalf("Close = %v, want it to carry the terminal error", err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close = %v, want it to carry the drain's deadline as well", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	if !errors.Is(sub.Err(), boom) {
+		t.Fatalf("Err() = %v, want the terminal error", sub.Err())
+	}
+}
+
+// A recovery marker blocked on a full Messages() warns about the slow consumer like any
+// envelope does, once per detection window, and goes out when the consumer reads.
+func TestMarkerSend_WarnsAboutASlowConsumerLikeAnEnvelope(t *testing.T) {
+	oldInterval := slowConsumerWarnInterval
+	slowConsumerWarnInterval = 20 * time.Millisecond
+	defer func() { slowConsumerWarnInterval = oldInterval }()
+
+	rec := &recordingHandler{}
+	respCh := make(chan sessionEnvelope)
+	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: log.New(slog.New(rec)), cfg: Config{recoveryMarkers: true}}
+	sub := &Subscription{
+		id: uuid.New(), messages: make(chan types.SessionMessage, 1), closed: make(chan struct{}),
+		underlying: &pumpFakeSession{respCh: respCh}, client: c, pumpDone: make(chan struct{}),
+		pumpStop: make(chan struct{}), markerWake: make(chan struct{}, 1), shutdownTimeout: time.Second,
+	}
+	c.subs[sub.id] = sub
+	sub.messages <- types.SessionMessage{} // full, and nobody reads
+	sub.enqueueMarker(types.RecoveryMarker{RequestID: 5, Outcome: types.RecoveryMarkerCompleted})
+	c.wg.Add(1)
+	go c.pumpSubscription(sub)
+	t.Cleanup(func() { close(sub.pumpStop); <-sub.pumpDone })
+
+	for deadline := time.Now().Add(5 * time.Second); count(rec.messages(), "subscription buffer full") < 2; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("slow-consumer warnings = %d, want >= 2; msgs=%v", count(rec.messages(), "subscription buffer full"), rec.messages())
+		}
+	}
+	<-sub.messages
+	m := <-sub.messages
+	if m.RecoveryMarker == nil || m.RecoveryMarker.RequestID != 5 {
+		t.Fatalf("message = %+v, want the marker of request 5", m)
 	}
 }

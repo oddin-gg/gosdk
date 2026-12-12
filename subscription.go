@@ -403,9 +403,15 @@ func (s *Subscription) runShutdown(terminalErr error, workCtx context.Context) {
 	// abortWithErr for the FINAL message's decode failure — the abort
 	// then no-ops and a nil closeErr would mask the terminal error from
 	// both Close's return and Err().
-	if closeErr == nil && s.underlying != nil {
-		if serr := s.underlying.Err(); serr != nil {
-			closeErr = serr
+	// When the close already has an error (the drain's deadline, say) the terminal error is
+	// joined to it, not hidden behind it.
+	if s.underlying != nil {
+		if serr := s.underlying.Err(); serr != nil && !errors.Is(closeErr, serr) {
+			if closeErr == nil {
+				closeErr = serr
+			} else {
+				closeErr = errors.Join(closeErr, serr)
+			}
 		}
 	}
 	// the subscription went over its bound of markers (a graceful close won the race against
