@@ -177,6 +177,10 @@ type Manager struct {
 	// requestEnd is told the end of every recovery that sessions awaited.
 	requestEnd atomic.Pointer[func(RequestEnd)]
 
+	// ends counts the end handler calls in flight, so a barrier of a manager that is closing
+	// can wait for the ones that began before the close (see Barrier).
+	ends endsInFlight
+
 	// sink, when set, takes every recovery message in place of the bounded
 	// channel Open returns: nothing is dropped between the actor and the sink.
 	sink atomic.Pointer[func(types.RecoveryMessage)]
@@ -729,12 +733,24 @@ func (m *Manager) OnSnapshotCompleteSettled(_ context.Context, session uuid.UUID
 // ends of recoveries they told have been handed to the end handler. A session uses it to be
 // sure the markers of the settlements it posted are queued before its stream's last flush.
 // It returns ErrManagerClosed when the manager is closed, or ctx's error.
+//
+// A closing manager is not a finished one: a handler call that began before the close may
+// still be handing a recovery's end over, and the marker it queues must come before the
+// caller's last flush. ErrManagerClosed is therefore returned only once those calls have
+// returned; ctx's error says they had not by its deadline.
 func (m *Manager) Barrier(ctx context.Context) error {
-	a := m.actor()
-	if a == nil {
-		return ErrManagerClosed
+	var err error
+	if a := m.actor(); a == nil {
+		err = ErrManagerClosed
+	} else {
+		err = a.barrier(ctx)
 	}
-	return a.barrier(ctx)
+	if errors.Is(err, ErrManagerClosed) {
+		if werr := m.ends.wait(ctx); werr != nil {
+			return werr
+		}
+	}
+	return err
 }
 
 // --- Synchronous commands ---
@@ -978,6 +994,10 @@ func (m *Manager) SetRequestEndHandler(h func(RequestEnd)) {
 
 // emitRequestEnd is the actorManagerOps method to tell the end of a recovery.
 func (m *Manager) emitRequestEnd(e RequestEnd) {
+	// counted before the state is read: a close that comes after the check is waited for
+	// by Barrier, one that came before makes the call return here
+	m.ends.begin()
+	defer m.ends.end()
 	if m.state.Load() != mgrStateOpen {
 		return
 	}
@@ -1000,3 +1020,45 @@ func (e eventRecoveryMessageImpl) Producer() types.Producer          { return e.
 func (e eventRecoveryMessageImpl) Timestamp() types.MessageTimestamp { return e.timestamp }
 func (e eventRecoveryMessageImpl) EventID() types.URN                { return e.eventID }
 func (e eventRecoveryMessageImpl) RequestID() int                    { return e.requestID }
+
+// endsInFlight counts calls in flight and lets a caller wait until there are none.
+type endsInFlight struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{} // closed when n returns to zero; nil while n is zero
+}
+
+func (e *endsInFlight) begin() {
+	e.mu.Lock()
+	e.n++
+	if e.idle == nil {
+		e.idle = make(chan struct{})
+	}
+	e.mu.Unlock()
+}
+
+func (e *endsInFlight) end() {
+	e.mu.Lock()
+	e.n--
+	if e.n == 0 {
+		close(e.idle)
+		e.idle = nil
+	}
+	e.mu.Unlock()
+}
+
+// wait returns nil once no call is in flight, or ctx's error.
+func (e *endsInFlight) wait(ctx context.Context) error {
+	e.mu.Lock()
+	ch := e.idle
+	e.mu.Unlock()
+	if ch == nil {
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
