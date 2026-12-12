@@ -2577,7 +2577,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
-	m.out.finished(endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Completed: true}, a.awaited, a.takenOut))
+	m.out.finished(m.endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Completed: true}, a.awaited, a.takenOut))
 	if a.dropped {
 		// what it sent may still be on its way to a session that dropped it, ahead of the
 		// snapshot_complete of the recovery that replaces it, whatever completed it: it is
@@ -2796,7 +2796,7 @@ func (m *machine) ended(t *track, a *active, mono time.Duration, how string, los
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
-	m.out.finished(endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID}, a.awaited, a.takenOut))
+	m.out.finished(m.endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID}, a.awaited, a.takenOut))
 	t.remember(m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
 }
@@ -3069,7 +3069,7 @@ func (m *machine) failEvent(e *eventActive, status types.RecoveryRequestStatus, 
 // endEvent takes the event recovery out of flight and reports how it ended.
 func (m *machine) endEvent(e *eventActive, status types.RecoveryRequestStatus, err error) {
 	delete(m.eventRecoveries, e.requestID)
-	m.out.finished(endOfRecovery(RequestEnd{
+	m.out.finished(m.endOfRecovery(RequestEnd{
 		ProducerID: e.producerID, RequestID: e.requestID, Event: true,
 		Completed: status == types.RecoveryStatusCompleted,
 	}, e.awaited, e.discarded))
@@ -5129,17 +5129,23 @@ func (j priorJumps) startOf(at time.Time) time.Time {
 }
 
 // endOfRecovery fills in who is told the end: the sessions still awaited, and those taken out
-// of it, which are told it failed whatever became of it (Dropped).
-func endOfRecovery(e RequestEnd, awaited, takenOut map[uuid.UUID]bool) RequestEnd {
+// of it, which are told it failed whatever became of it (Dropped). A session taken out that
+// has departed since (closed) is told nothing: its subscription is gone or ending, and a
+// marker queued for it would have no sender.
+func (m *machine) endOfRecovery(e RequestEnd, awaited, takenOut map[uuid.UUID]bool) RequestEnd {
 	all := make(map[uuid.UUID]bool, len(awaited)+len(takenOut))
 	for id := range awaited {
 		all[id] = true
 	}
+	here := make(map[uuid.UUID]bool, len(takenOut))
 	for id := range takenOut {
-		all[id] = true
+		if m.session(id) != nil {
+			all[id] = true
+			here[id] = true
+		}
 	}
 	e.Sessions = sortedIDs(all)
-	e.Dropped = sortedIDs(takenOut)
+	e.Dropped = sortedIDs(here)
 	return e
 }
 

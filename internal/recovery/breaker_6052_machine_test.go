@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"github.com/google/uuid"
 	"testing"
 	"time"
 )
@@ -196,5 +197,65 @@ func TestBreaker_SessionTakenOutOfAnEventRecoveryIsToldItInDropped(t *testing.T)
 	es := finishesOf(f, id)
 	if len(es) != 1 || !es[0].Event || len(es[0].Dropped) != 1 || es[0].Dropped[0] != sid(2) || len(es[0].Sessions) != 2 {
 		t.Fatalf("ends = %+v, want one event end with session 2 dropped and both told", es)
+	}
+}
+
+// A session taken out of a recovery that then departs (closes) is no longer told the end:
+// the subscription is gone or going, and a marker queued for it would have no sender. The
+// session that is still there is told, and only it.
+func TestBreaker_ADepartedDroppedSessionIsNotToldTheEnd(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.alive(live)
+	r := f.lastSnapshot(live)
+	f.accept(r)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(2), live, r.requestID)
+	delete(f.cat.disabled, live)
+	f.close(2)
+	f.snapshotComplete(1, live, r.requestID)
+	es := finishesOf(f, r.requestID)
+	if len(es) != 1 {
+		t.Fatalf("finishes of the request = %d, want 1: %+v", len(es), es)
+	}
+	for _, id := range es[0].Sessions {
+		if id == sid(2) {
+			t.Fatalf("the departed session is told the end: %+v", es[0])
+		}
+	}
+	for _, id := range es[0].Dropped {
+		if id == sid(2) {
+			t.Fatalf("the departed session is listed as dropped: %+v", es[0])
+		}
+	}
+	if len(es[0].Sessions) != 1 || es[0].Sessions[0] != sid(1) {
+		t.Fatalf("Sessions = %v, want session 1 only", es[0].Sessions)
+	}
+}
+
+// The same for an event recovery.
+func TestBreaker_ADepartedDroppedSessionIsNotToldTheEndOfAnEventRecovery(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	id := f.recoverEvent(live)
+	f.acceptEvent(id)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(2), live, id)
+	delete(f.cat.disabled, live)
+	f.close(2)
+	f.snapshotComplete(1, live, id)
+	es := finishesOf(f, id)
+	if len(es) != 1 {
+		t.Fatalf("finishes of the request = %d, want 1: %+v", len(es), es)
+	}
+	for _, s := range append(append([]uuid.UUID{}, es[0].Sessions...), es[0].Dropped...) {
+		if s == sid(2) {
+			t.Fatalf("the departed session is told the end: %+v", es[0])
+		}
 	}
 }
