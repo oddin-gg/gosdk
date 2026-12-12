@@ -436,14 +436,9 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 			delete(a.settled, id)
 			// a snapshot_complete stands for the API's acceptance (a.accepted is set by the
 			// first receipt); with none seen, and none left to wait for, the API's answer decides
-			switch {
-			case !a.ready() || !a.accepted:
-			case len(a.awaited) == 0 && a.closedUnsettled && !a.delivered:
-				// the last session left after taking the marker without settling through it,
-				// and no other delivered: nothing witnesses that the replay arrived, so the
-				// producer does not come up for it; the gaps stay open and are asked for again
-				m.giveUp(t, mono, "the last session closed after it took the snapshot_complete and before it settled through it", true)
-			default:
+			if a.ready() && a.accepted {
+				// complete gives it up, not completes it, when the last session left after
+				// taking the marker without settling through it and none delivered
 				m.complete(t, a, mono)
 			}
 		} else if a == nil {
@@ -2570,6 +2565,14 @@ func (m *machine) publishInfo(t *track, a *active, successful bool) {
 // Either way the gap the reset opened has a number later than the recovery covers, and
 // stays until the recovery asked for after it.
 func (m *machine) complete(t *track, a *active, mono time.Duration) {
+	if len(a.awaited) == 0 && a.closedUnsettled && !a.delivered {
+		// every way the awaited set empties ends here: the last session left after taking the
+		// marker without settling through it (closed, or the others dropped the recovery
+		// first), and no other delivered. Nothing witnesses that the replay arrived, so the
+		// producer does not come up for it; the gaps stay open and are asked for again
+		m.giveUp(t, mono, "the last session closed after it took the snapshot_complete and before it settled through it", true)
+		return
+	}
 	// before the checkpoints move and the producer can come up: a disable since the last
 	// reading is a gap this recovery, asked before it, does not cover
 	m.seeEnabling(t)
@@ -3069,6 +3072,9 @@ func (m *machine) failEvent(e *eventActive, status types.RecoveryRequestStatus, 
 // endEvent takes the event recovery out of flight and reports how it ended.
 func (m *machine) endEvent(e *eventActive, status types.RecoveryRequestStatus, err error) {
 	delete(m.eventRecoveries, e.requestID)
+	// out of the actor's in-flight registry before the end cancels the settlements waiting
+	// for it: a late receipt that found it there would register one nobody cancels
+	m.out.requestEnded(e.requestID)
 	m.out.finished(m.endOfRecovery(RequestEnd{
 		ProducerID: e.producerID, RequestID: e.requestID, Event: true,
 		Completed: status == types.RecoveryStatusCompleted,

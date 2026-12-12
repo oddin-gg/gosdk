@@ -81,7 +81,7 @@ func (m *machine) tick() {
 				m.giveUp(t, mono, "no snapshot complete within "+m.settings.maxRecoveryTime.String()+", with a reset under way", true)
 			case mono-a.issuedMono > m.settings.maxRecoveryTime:
 				m.counters.timedOut++
-				m.failed(t, a, mono, "no snapshot complete within "+m.settings.maxRecoveryTime.String(), endedTimedOut)
+				m.failed(t, a, mono, m.maxTimeCause(a.receivedByAll()), endedTimedOut)
 			case mono-a.heardAt > m.settings.snapshotCompleteTimeout && !m.underwayFor(t) && !a.receivedByAll():
 				// a reset underway gives it up once done; else its snapshot_complete is lost.
 				// Not once every awaited session has taken it: what is left is a client still
@@ -120,6 +120,16 @@ func (m *machine) tick() {
 	m.expireEvents(mono)
 }
 
+// maxTimeCause is what a recovery that outlived the maximum recovery time says it waited
+// for: its snapshot_complete, or, with every awaited session having taken it, the sessions
+// settling through it (their replay handed to the subscriptions), which no feed failure caused.
+func (m *machine) maxTimeCause(receivedByAll bool) string {
+	if receivedByAll {
+		return "every session took the snapshot complete, but not every one settled through it within " + m.settings.maxRecoveryTime.String()
+	}
+	return "no snapshot complete within " + m.settings.maxRecoveryTime.String()
+}
+
 // expireEvents ends the event recoveries that took longer than the maximum
 // recovery time, or that the API accepted and nothing of was heard for the
 // snapshot-complete timeout since: their snapshot_complete is lost. One the API
@@ -136,7 +146,7 @@ func (m *machine) expireEvents(mono time.Duration) {
 		var why string
 		switch {
 		case mono-e.askedMono > m.settings.maxRecoveryTime:
-			why = "no snapshot complete within " + m.settings.maxRecoveryTime.String()
+			why = m.maxTimeCause(e.receivedByAll())
 		case e.accepted && mono-e.heardAt > m.settings.snapshotCompleteTimeout && !e.receivedByAll():
 			why = "no snapshot complete, nor anything of it heard, within " + m.settings.snapshotCompleteTimeout.String()
 		default:
