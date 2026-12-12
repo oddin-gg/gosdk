@@ -141,16 +141,19 @@ func TestMachineFinished_SnapshotRecoveryTheApiRefusedIsToldAsFailed(t *testing.
 	expectToldSessions(t, e.Sessions, 1)
 }
 
-// An event recovery no session awaits ends with nobody to tell.
+// An event recovery no session awaits ends with nobody to tell, and is told once: a session
+// opened later may hold a settlement for it, and only the end cancels that.
 func TestMachineFinished_RecoveryWithNoAwaitedSessionIsToldToNoSession(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, prematch)
 	f.startFeed()
 	id := f.recoverEvent(live)
 	f.acceptEvent(id)
-	for _, e := range f.out.finishes {
-		if e.RequestID == id && len(e.Sessions) != 0 {
-			t.Fatalf("told sessions %v of a recovery nobody awaited", e.Sessions)
-		}
+	es := finishesOf(f, id)
+	if len(es) != 1 {
+		t.Fatalf("ends = %+v, want exactly one", es)
+	}
+	if len(es[0].Sessions) != 0 || len(es[0].Dropped) != 0 || !es[0].Event || es[0].Completed {
+		t.Fatalf("end = %+v, want an event recovery that failed, told to no session", es[0])
 	}
 }

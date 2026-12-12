@@ -36,13 +36,11 @@ func TestBreaker_LastSessionClosingAfterTheApiAcceptedCompletesWithNobodyToTell(
 	f.accept(r)
 	f.close(1)
 	es := finishesOf(f, r.requestID)
-	if len(es) > 1 {
-		t.Fatalf("the recovery ended %d times: %+v", len(es), es)
+	if len(es) != 1 {
+		t.Fatalf("the recovery ended %d times, want exactly once: %+v", len(es), es)
 	}
-	for _, e := range es {
-		if len(e.Sessions) != 0 {
-			t.Errorf("an end told to sessions although none was left: %+v", e)
-		}
+	if len(es[0].Sessions) != 0 || len(es[0].Dropped) != 0 {
+		t.Errorf("an end told to sessions although none was left: %+v", es[0])
 	}
 	if f.isDown(pre) {
 		t.Fatal("the documented rule: nothing is awaited, the producer is up")
