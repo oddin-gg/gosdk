@@ -453,7 +453,9 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		// a late start kept needs on-time evidence and its own recovery whatever the
 		// current measurement says (the offset may have lapsed): the producer is down for it
 		m.markDown(t, causeProcessingDelay)
-	case !delayed && t.down && t.cause == causeProcessingDelay && !(opened || m.hasDownGaps(t) || m.anyLateStart(t)):
+	// not while a recovery of the producer is active: its completion (receipt and settlement of
+	// every awaited session) is what brings the producer up, a closed session's gap gone or not
+	case !delayed && t.down && t.cause == causeProcessingDelay && t.active == nil && !(opened || m.hasDownGaps(t) || m.anyLateStart(t)):
 		m.markUp(t, causeDelayStabilized)
 	}
 	if t.told && t.toldDelayed != t.delayed {

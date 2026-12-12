@@ -505,3 +505,47 @@ func TestSettled_SnapshotRecoveryEveryReceiverClosesUnsettled(t *testing.T) {
 		t.Fatalf("ends = %+v down=%v, want one that did not complete and a producer still down", es, f.isDown(pre))
 	}
 }
+
+// The delay check brings a producer up when nothing is late and nothing is missing, but not
+// while a recovery of it is active: a session that has the marker and has not settled through
+// it still holds the producer down, and its settlement completes the recovery and tells it up
+// once, with the cause of the completion.
+func TestSettled_DelayStabilizationDoesNotBringUpWhileARecoveryAwaitsASettlement(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	// only session 1 is late: the gap is its lane's alone, and the recovery goes to both
+	f.live(1, pre, lateBy)
+	f.live(2, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	for range 3 {
+		f.clock.advance(time.Second)
+		f.live(1, pre, lateBy)
+		f.live(2, pre, time.Second)
+		f.m.tick()
+	}
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.live(2, pre, time.Second)
+	f.advance(10 * time.Millisecond)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.snapshotComplete(1, pre, r.requestID)
+	f.snapshotCompleteReceived(2, pre, r.requestID) // receipt, no settlement
+	f.close(1)
+	for range 3 {
+		f.advance(time.Second)
+		f.live(2, pre, time.Second)
+		f.m.tick()
+	}
+	expectDown(t, f, pre, true, "the delay check must not bring it up before session 2 settled")
+	f.markerSettled(2, pre, r.requestID)
+	expectDown(t, f, pre, false, "up once the last awaited session settled")
+	if es := finishesOf(f, r.requestID); len(es) != 1 || !es[0].Completed {
+		t.Fatalf("ends = %+v, want one completed", es)
+	}
+	expect(t, f.lastStatus(pre).cause, causeRecoveryCompleted, "cause of the completion")
+}
