@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -148,11 +149,25 @@ func TestBreaker_ChannelLostBetweenReplayAndSnapshotCompleteNeverCompletes(t *te
 	f.lost(2)
 	f.reopened(2)
 	f.snapshotComplete(2, pre, r.requestID) // the old one arrives on the new channel
-	for _, e := range finishesOf(f, r.requestID) {
+	// exactly one end for the request, failed, told to both sessions that awaited it: marker
+	// consumers must not be left waiting, and nothing may be told twice
+	requireOneFailedEnd := func(stage string) {
+		t.Helper()
+		es := finishesOf(f, r.requestID)
+		if len(es) != 1 {
+			t.Fatalf("%s: %d ends for the request, want exactly one failed: %+v", stage, len(es), es)
+		}
+		e := es[0]
 		if e.Completed {
-			t.Fatalf("completed although session 2 lost its channel before its snapshot_complete: %+v", e)
+			t.Fatalf("%s: completed although session 2 lost its channel before its snapshot_complete: %+v", stage, e)
+		}
+		if len(e.Sessions) != 2 || !slices.Contains(e.Sessions, sid(1)) || !slices.Contains(e.Sessions, sid(2)) {
+			t.Fatalf("%s: the failed end is told to %v, want sessions 1 and 2", stage, e.Sessions)
 		}
 	}
+	requireOneFailedEnd("after the channel was lost")
+	f.snapshotComplete(2, pre, r.requestID) // the late one, on the new channel
+	requireOneFailedEnd("after the late snapshot_complete")
 }
 
 // Every end, over a failed recovery and the one that replaces it, is told exactly once per request.

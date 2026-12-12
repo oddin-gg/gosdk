@@ -334,7 +334,7 @@ type world struct {
 	logsSeen    int
 	// endsSeen is how many of the outbox's request ends the settlement invariant has looked at.
 	endsSeen int
-	events      int
+	events   int
 	// statusCount and statusAt are, by producer, how many status changes it had and when
 	// the last was seen.
 	statusCount map[int]int
