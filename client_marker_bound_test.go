@@ -193,3 +193,64 @@ func TestMarkerBound_AnOverflowDuringAGracefulDrainIsReportedWithTheDeadline(t *
 		t.Fatalf("Close = %v, want the drain deadline among its causes", err)
 	}
 }
+
+// The bound sits before every queue a marker waits in, not only the subscription's own: with a
+// delivery held unsettled the markers wait in the session's completion gate, and with the loop
+// busy building a message they wait in its notices. Either way no more than the bound is ever
+// accepted, the end after it ends the subscription, and the ends after that grow nothing.
+func TestMarkerBound_TheQueuesBehindTheSubscriptionNeverHoldMoreThanTheBound(t *testing.T) {
+	holders := map[string]struct {
+		hold  func(o *oddsFeedSessionImpl)
+		count func(o *oddsFeedSessionImpl) int
+	}{
+		"gate busy with an unsettled delivery": {
+			hold: func(o *oddsFeedSessionImpl) { o.gate.handOver() },
+			count: func(o *oddsFeedSessionImpl) int {
+				o.gate.mu.Lock()
+				defer o.gate.mu.Unlock()
+				return len(o.gate.waiting)
+			},
+		},
+		"loop busy inside the construction of a message": {
+			hold: func(o *oddsFeedSessionImpl) { o.notices.begin() }, // running, and it handles nothing
+			count: func(o *oddsFeedSessionImpl) int {
+				o.notices.mu.Lock()
+				defer o.notices.mu.Unlock()
+				return len(o.notices.pending)
+			},
+		},
+	}
+	for name, h := range holders {
+		t.Run(name, func(t *testing.T) {
+			o, _, c, sub := finalMarkerHarness(t, 1, 5*time.Second)
+			h.hold(o)
+			for i := range maxPendingMarkers {
+				c.onRequestEnd(refusedEventRecovery(i))
+			}
+			if sub.markersOverflow.Load() {
+				t.Fatalf("over the bound after exactly %d ends", maxPendingMarkers)
+			}
+			if got := h.count(o); got != maxPendingMarkers {
+				t.Fatalf("%d markers wait behind the session, want exactly %d", got, maxPendingMarkers)
+			}
+			c.onRequestEnd(refusedEventRecovery(maxPendingMarkers))
+			if !sub.markersOverflow.Load() {
+				t.Fatal("the end after the bound did not overflow the subscription")
+			}
+			select {
+			case <-sub.Done():
+			case <-time.After(10 * time.Second):
+				t.Fatal("the subscription did not end")
+			}
+			if !errors.Is(sub.Err(), ErrRecoveryMarkersOverflow) {
+				t.Fatalf("Err() = %v, want ErrRecoveryMarkersOverflow", sub.Err())
+			}
+			for i := range 100 {
+				c.onRequestEnd(refusedEventRecovery(maxPendingMarkers + 1 + i))
+			}
+			if got := h.count(o); got != maxPendingMarkers {
+				t.Fatalf("%d markers wait behind the session after the overflow, want %d", got, maxPendingMarkers)
+			}
+		})
+	}
+}
