@@ -18,11 +18,14 @@ import (
 //     client's memory grow without bound this way; the handle of an event recovery
 //     still ends on its own, so the channel is not the only source of the outcome.
 //
-// What waits includes the event the goroutine is trying to hand over: it stays in the
-// queue, replaceable and evictable like any other, until the channel accepts it, and it
-// counts toward the completion cap. Only what the public channel has already accepted
-// (its buffer) is out of the queue's reach: that is delivered, in Seq order, and a newer
-// status of the same producer follows it.
+// The event the goroutine is trying to hand over is committed: the moment it takes the
+// head in hand it is out of reach of the replacement and of the eviction, because a send
+// that blocks on the channel cannot be withdrawn atomically with a change of the queue. It
+// still counts toward the completion cap, but an eviction takes the oldest completion
+// behind it, and a newer status of its producer is queued behind it. So an event the queue
+// reported dropped or replaced is never delivered, and Seq skips only numbers that were
+// really lost. What the public channel has already accepted (its buffer) is delivered in
+// Seq order the same way.
 //
 // A goroutine runs only while something waits: it hands the events over in order,
 // blocking on the channel when the consumer is behind, and stamps each with the
@@ -39,9 +42,8 @@ type recoveryQueue struct {
 	running bool
 	stopped bool
 	stop    chan struct{}
-	// wake tells the goroutine, blocked on the channel, that the head it holds was
-	// replaced or dropped and it must pick the head again.
-	wake chan struct{}
+	// pinned is true while the goroutine holds items[0] for a send: it is committed.
+	pinned bool
 	// seq is the Seq of the last event the channel accepted; gaps is how many numbers the
 	// dropped completions still owe the stream: the next event skips them.
 	seq    uint64
@@ -73,14 +75,6 @@ func (q *recoveryQueue) stopCh() chan struct{} {
 	return q.stop
 }
 
-// wakeCh returns the wake channel, created on first use. Called with mu held.
-func (q *recoveryQueue) wakeCh() chan struct{} {
-	if q.wake == nil {
-		q.wake = make(chan struct{}, 1)
-	}
-	return q.wake
-}
-
 // push queues ev for out. A producer status takes the place of the one of the same
 // producer still waiting: it goes to the back of the queue, behind what happened
 // before it.
@@ -99,15 +93,18 @@ func (q *recoveryQueue) add(ev RecoveryEvent, out chan<- RecoveryEvent) (dropped
 	if q.stopped {
 		return false
 	}
-	var headID uint64 // the head the goroutine may hold in its hand
-	if len(q.items) > 0 {
-		headID = q.items[0].id
+	// The head the goroutine holds for a send is committed: only what is behind it can
+	// be replaced or dropped.
+	first := 0
+	if q.pinned {
+		first = 1
 	}
 	if ev.Kind == RecoveryEventKindProducerStatus {
 		if id, ok := statusProducerID(ev); ok {
+			pid := q.pinnedID()
 			q.items = slices.DeleteFunc(q.items, func(w queuedEvent) bool {
 				wid, wok := statusProducerID(w.ev) // only a status has a producer
-				return wok && wid == id
+				return wok && wid == id && w.id != pid
 			})
 		}
 	}
@@ -117,7 +114,9 @@ func (q *recoveryQueue) add(ev RecoveryEvent, out chan<- RecoveryEvent) (dropped
 			limit = maxPendingCompletions
 		}
 		if q.completions >= limit {
-			if i := slices.IndexFunc(q.items, func(w queuedEvent) bool { return w.ev.Kind == RecoveryEventKindEventRecovery }); i >= 0 {
+			i := slices.IndexFunc(q.items[first:], func(w queuedEvent) bool { return w.ev.Kind == RecoveryEventKindEventRecovery })
+			if i >= 0 {
+				i += first
 				q.items = slices.Delete(q.items, i, i+1)
 				q.completions--
 				q.gaps++ // its number is never delivered: the consumer sees the gap
@@ -128,26 +127,26 @@ func (q *recoveryQueue) add(ev RecoveryEvent, out chan<- RecoveryEvent) (dropped
 	}
 	q.nextID++
 	q.items = append(q.items, queuedEvent{ev: ev, id: q.nextID})
-	if q.running {
-		if headID != 0 && q.items[0].id != headID {
-			select { // the goroutine holds a head that is gone: it picks again
-			case q.wakeCh() <- struct{}{}:
-			default:
-			}
-		}
-		return dropped
+	if !q.running {
+		q.running = true
+		q.wg.Add(1)
+		go q.drain(out, q.stopCh())
 	}
-	q.running = true
-	q.wg.Add(1)
-	go q.drain(out, q.stopCh(), q.wakeCh())
 	return dropped
 }
 
+// pinnedID is the id of the committed head, or 0 when there is none. Called with mu held.
+func (q *recoveryQueue) pinnedID() uint64 {
+	if q.pinned && len(q.items) > 0 {
+		return q.items[0].id
+	}
+	return 0
+}
+
 // drain hands the queued events to out, in order, until the queue is empty or the
-// queue is closed. The head stays in the queue while the send blocks: a newer status
-// of its producer, or the eviction of the oldest completion, replaces it, and the
-// goroutine then picks the new head.
-func (q *recoveryQueue) drain(out chan<- RecoveryEvent, stop <-chan struct{}, wake <-chan struct{}) {
+// queue is closed. The head is committed while the send blocks (see recoveryQueue): it
+// leaves the queue when the channel accepts it.
+func (q *recoveryQueue) drain(out chan<- RecoveryEvent, stop <-chan struct{}) {
 	defer q.wg.Done()
 	for {
 		q.mu.Lock()
@@ -159,6 +158,7 @@ func (q *recoveryQueue) drain(out chan<- RecoveryEvent, stop <-chan struct{}, wa
 		head := q.items[0]
 		owed := q.gaps
 		q.picks++
+		q.pinned = true
 		ev := head.ev
 		ev.Seq = q.seq + owed + 1
 		q.mu.Unlock()
@@ -166,18 +166,16 @@ func (q *recoveryQueue) drain(out chan<- RecoveryEvent, stop <-chan struct{}, wa
 		case out <- ev:
 			q.mu.Lock()
 			if !q.stopped {
-				if len(q.items) > 0 && q.items[0].id == head.id {
-					if head.ev.Kind == RecoveryEventKindEventRecovery {
-						q.completions--
-					}
-					q.items[0] = queuedEvent{}
-					q.items = q.items[1:]
+				if head.ev.Kind == RecoveryEventKindEventRecovery {
+					q.completions--
 				}
+				q.items[0] = queuedEvent{}
+				q.items = q.items[1:]
+				q.pinned = false
 				q.seq = ev.Seq
 				q.gaps -= owed // the gaps owed before the send are in ev.Seq; later ones stay
 			}
 			q.mu.Unlock()
-		case <-wake:
 		case <-stop:
 			q.mu.Lock()
 			q.running = false
