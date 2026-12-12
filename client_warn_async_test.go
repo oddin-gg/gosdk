@@ -72,6 +72,7 @@ func TestWarnAsync_ABlockingLoggerHoldsNeitherThePusherNorTheShutdown(t *testing
 			locked := make(chan struct{})
 			go func() {
 				c.eventsMu.Lock() // what the shutdown does
+				c.eventsClosed = true
 				c.eventsMu.Unlock()
 				close(locked)
 			}()

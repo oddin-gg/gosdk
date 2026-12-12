@@ -86,6 +86,8 @@ func TestWarnDrop_RateLimits(t *testing.T) {
 	// The warning must actually be EMITTED, exactly once within the
 	// window — pre-fix this test discarded logs and would have passed
 	// with the warning removed entirely.
+	// the warning is told from its own goroutine (see warnAsync)
+	waitFor(t, func() bool { return len(rec.messages()) > 0 }, "the drop warning")
 	warns := 0
 	for _, m := range rec.messages() {
 		if strings.Contains(m, "dropped") || strings.Contains(m, "overflow") {
