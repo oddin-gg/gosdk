@@ -45,9 +45,24 @@ func TestBreaker_UnparsableReplayMessageHoldsTheSnapshotComplete(t *testing.T) {
 	req := 7
 	o.processFeedMessage(t.Context(), oddsChangeFM(t0.Add(time.Second), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
 	takeSnapshotComplete(t, o, req)
-	time.Sleep(30 * time.Millisecond)
 	if n := len(l.of("snapshot-settled")); n != 0 {
 		t.Fatalf("settled through the snapshot_complete (%d) while the unparsable replay message is not in Messages(): buffer holds %d", n, len(sub.Messages()))
+	}
+	// the consumer drains the filler: the unparsable message is admitted, and only then does
+	// the snapshot_complete settle, once
+	if m := readMessage(t, sub); m.UnparsableMessage != nil {
+		t.Fatalf("first message = %+v, want the filler", m)
+	}
+	if m := readMessage(t, sub); m.UnparsableMessage == nil {
+		t.Fatalf("second message = %+v, want the unparsable replay message", m)
+	}
+	for deadline := time.Now().Add(10 * time.Second); len(l.of("snapshot-settled")) < 1; goruntime.Gosched() {
+		if time.Now().After(deadline) {
+			t.Fatal("the snapshot_complete never settled although the unparsable replay message was admitted")
+		}
+	}
+	if n := len(l.of("snapshot-settled")); n != 1 {
+		t.Fatalf("settled %d times, want exactly once", n)
 	}
 }
 
