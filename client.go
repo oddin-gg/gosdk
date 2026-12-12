@@ -1973,6 +1973,12 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 			if sub.markersQueued() {
 				sub.markersLost.Store(true) // owed, and no sender left
 			}
+			// a graceful drain with markers on ends the stream with the recovery barrier and
+			// a last flush (flushEndOfStream); stopped before that, whatever the recovery
+			// still had to say has no sender: the close must not claim a clean drain
+			if c.cfg.recoveryMarkers && sub.graceful.Load() {
+				sub.markersLost.Store(true)
+			}
 			return
 		case <-sub.markerWake:
 			if !c.flushMarkers(sub) {
