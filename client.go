@@ -2193,10 +2193,15 @@ func (c *Client) sendToPublic(sub *Subscription, msg types.SessionMessage) bool 
 			timer.Stop()
 			return false
 		case <-timer.C:
-			c.logger.
-				WithField("subscription_id", sub.id.String()).
-				WithField("subscription_buffer_capacity", cap(sub.messages)).
-				Warn("feed: subscription buffer full; consumer is not draining Messages() — broker backpressure engaged")
+			// told off the pump's path: a logger that blocks must not hold the pump, which
+			// owns the close of Messages() and the markers; at most one warning of a
+			// subscription is in the logger at a time
+			c.warnBusy(&sub.slowWarnBusy, func() {
+				c.logger.
+					WithField("subscription_id", sub.id.String()).
+					WithField("subscription_buffer_capacity", cap(sub.messages)).
+					Warn("feed: subscription buffer full; consumer is not draining Messages() — broker backpressure engaged")
+			})
 		}
 	}
 }
@@ -2314,7 +2319,12 @@ func (c *Client) warnDrop(lastWarn *atomic.Int64, name string, capacity int) {
 // its own goroutine, at most one per throttle (key) at a time, and a warning that finds the
 // previous one of its key still in the logger is not told.
 func (c *Client) warnAsync(key *atomic.Int64, tell func()) (started bool) {
-	busy := c.warnBusy(key)
+	return c.warnBusy(c.warnFlag(key), tell)
+}
+
+// warnBusy tells a warning from its own goroutine unless the one that holds busy is still in
+// the logger.
+func (c *Client) warnBusy(busy *atomic.Bool, tell func()) (started bool) {
 	if !busy.CompareAndSwap(false, true) {
 		return false
 	}
@@ -2325,8 +2335,8 @@ func (c *Client) warnAsync(key *atomic.Int64, tell func()) (started bool) {
 	return true
 }
 
-// warnBusy is the flag of the warning the throttle key belongs to.
-func (c *Client) warnBusy(key *atomic.Int64) *atomic.Bool {
+// warnFlag is the flag of the warning the throttle key belongs to.
+func (c *Client) warnFlag(key *atomic.Int64) *atomic.Bool {
 	switch key {
 	case &c.lastDropWarnConn:
 		return &c.warnBusyConn

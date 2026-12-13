@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/oddin-gg/gosdk/internal/log"
+	"github.com/oddin-gg/gosdk/types"
 )
 
 // blockingHandler is a user logger that does not return until released.
@@ -118,4 +119,35 @@ func TestWarnAsync_AtMostOneWarningPerChannelIsInTheLogger(t *testing.T) {
 	if second.Load() {
 		t.Fatal("a second warning of the channel was told while the first was in the logger")
 	}
+}
+
+// The slow-consumer warning of a blocked public-buffer send is told off the pump's path: a
+// logger that blocks must not keep the pump from stopping (it owns the close of Messages()).
+func TestSendToPublic_ABlockingLoggerDoesNotHoldThePumpPastItsStop(t *testing.T) {
+	old := slowConsumerWarnInterval
+	slowConsumerWarnInterval = 5 * time.Millisecond
+	t.Cleanup(func() { slowConsumerWarnInterval = old })
+
+	h := newBlockingHandler()
+	c := &Client{logger: log.New(slog.New(h))}
+	sub := &Subscription{messages: make(chan types.SessionMessage, 1), pumpStop: make(chan struct{})}
+	sub.messages <- types.SessionMessage{} // full: the send blocks
+
+	result := make(chan bool, 1)
+	go func() { result <- c.sendToPublic(sub, types.SessionMessage{}) }()
+	select {
+	case <-h.entered: // the warning is in the user's logger, which does not return
+	case <-time.After(5 * time.Second):
+		t.Fatal("the slow-consumer warning was never told")
+	}
+	close(sub.pumpStop)
+	select {
+	case ok := <-result:
+		if ok {
+			t.Fatal("the send reported success after the stop")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pump is held by the user's logger")
+	}
+	close(h.release)
 }

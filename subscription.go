@@ -125,6 +125,9 @@ type Subscription struct {
 	markersOutstanding atomic.Int64
 	// markersOverflow is set once the subscription went over that bound.
 	markersOverflow atomic.Bool
+	// slowWarnBusy says a slow-consumer warning of this subscription is still in the user's
+	// logger (see Client.warnBusy).
+	slowWarnBusy atomic.Bool
 }
 
 // maxPendingMarkers is how many recovery markers may wait for admission to Messages() of one
