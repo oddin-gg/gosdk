@@ -120,3 +120,25 @@ func TestSettlementBound_ARepeatedMarkerOfAnAwaitedRequestKeepsOneSettlement(t *
 	takeSnapshotComplete(t, o, 7)
 	waitFor(t, func() bool { return len(l.of("snapshot-settled")) == 3 }, "a settlement after the first was posted")
 }
+
+// The pump is gone, so nothing settles any more: the waiters of the gate are released
+// (release runs, fn never does), and one that would have to wait is not kept.
+func TestCompletionGate_StopReleasesTheWaitersAndKeepsNoMore(t *testing.T) {
+	var g completionGate
+	g.handOver()
+	ran, released := 0, 0
+	g.after(func() { ran++ }, func() {}, func() { released++ })
+	g.after(func() { ran++ }, func() {}, func() { released++ })
+	g.stop()
+	if released != 2 || ran != 0 || len(g.waiting) != 0 {
+		t.Fatalf("after stop: released %d, ran %d, waiting %d; want 2, 0, 0", released, ran, len(g.waiting))
+	}
+	g.after(func() { ran++ }, func() {}, func() { released++ })
+	if len(g.waiting) != 0 || ran != 0 {
+		t.Fatalf("a waiter asked for after stop is kept (%d) or ran (%d)", len(g.waiting), ran)
+	}
+	g.settle() // a late settlement runs nothing
+	if ran != 0 {
+		t.Fatal("a released waiter ran")
+	}
+}

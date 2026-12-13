@@ -248,8 +248,15 @@ func TestMarkerBound_TheQueuesBehindTheSubscriptionNeverHoldMoreThanTheBound(t *
 			for i := range 100 {
 				c.onRequestEnd(refusedEventRecovery(maxPendingMarkers + 1 + i))
 			}
-			if got := h.count(o); got != maxPendingMarkers {
-				t.Fatalf("%d markers wait behind the session after the overflow, want %d", got, maxPendingMarkers)
+			// the subscription is gone and its pump with it: nothing settles what waits in the
+			// gate, so it is released, and the ends after the overflow grow nothing
+			want := maxPendingMarkers
+			if name == "gate busy with an unsettled delivery" {
+				want = 0
+			}
+			waitFor(t, func() bool { return h.count(o) == want }, "the markers behind the ended subscription to be released")
+			if got := h.count(o); got != want {
+				t.Fatalf("%d markers wait behind the session after the overflow, want %d", got, want)
 			}
 		})
 	}

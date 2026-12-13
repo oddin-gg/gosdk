@@ -1111,6 +1111,7 @@ func (o *oddsFeedSessionImpl) releaseSettlements() {
 	for _, w := range o.pending.closeAll() {
 		o.gate.cancel(w)
 	}
+	o.gate.stop() // the waiters of the recovery's ends go with them
 }
 
 // settleThroughMarker finishes the delivery of a snapshot_complete whose receipt was told: it
@@ -1301,6 +1302,8 @@ type completionGate struct {
 	// runq is what is to run, in order; running says a goroutine is running it.
 	runq    []gateWaiter
 	running bool
+	// stopped is set once the pump that settles is gone: nothing settles any more.
+	stopped bool
 }
 
 type gateWaiter struct {
@@ -1343,6 +1346,10 @@ func (g *completionGate) after(fn func(), hold, release func()) uint64 {
 		g.drain()
 		return 0
 	}
+	if g.stopped {
+		g.mu.Unlock() // nothing settles it any more: it is not kept
+		return 0
+	}
 	hold()
 	g.nextID++
 	id := g.nextID
@@ -1368,6 +1375,21 @@ func (g *completionGate) cancel(id uint64) bool {
 	g.mu.Unlock()
 	w.done()
 	return true
+}
+
+// stop is told that the pump is gone: what still waits for a settlement is dropped, fn
+// never runs and release does, and what is asked for later and would have to wait is not
+// kept. Without it the waiters of a subscription that ended (a marker overflow, an abort)
+// stay in the gate of a session nobody runs any more.
+func (g *completionGate) stop() {
+	g.mu.Lock()
+	g.stopped = true
+	ws := g.waiting
+	g.waiting = nil
+	g.mu.Unlock()
+	for _, w := range ws {
+		w.done()
+	}
 }
 
 // drain runs what is queued, in order, unless another goroutine already does; g.mu is held on
