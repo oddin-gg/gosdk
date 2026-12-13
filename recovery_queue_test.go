@@ -252,14 +252,15 @@ func TestRecoveryQueue_DroppedCompletionIsNeverDeliveredAndSeqHasNoStrayGap(t *t
 		out := make(chan RecoveryEvent)
 		const n = 40
 		done := make(chan struct{})
+		quit := make(chan struct{})
 		var got []RecoveryEvent
 		go func() {
 			defer close(done)
-			for range 2 * n {
+			for {
 				select {
 				case ev := <-out:
 					got = append(got, ev)
-				case <-time.After(30 * time.Millisecond):
+				case <-quit:
 					return
 				}
 			}
@@ -270,6 +271,13 @@ func TestRecoveryQueue_DroppedCompletionIsNeverDeliveredAndSeqHasNoStrayGap(t *t
 				time.Sleep(time.Microsecond)
 			}
 		}
+		// the barrier: the queue is empty once the channel has accepted every event it kept
+		waitFor(t, func() bool {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			return len(q.items) == 0
+		}, "the queue to be drained")
+		close(quit)
 		<-done
 		q.mu.Lock()
 		waiting := len(q.items)

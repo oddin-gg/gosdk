@@ -214,7 +214,8 @@ func TestTerminalError_ReachesTheSubscriptionWhileAMarkerSendIsBlocked(t *testin
 	o, _, _, sub := finalMarkerHarness(t, 1, 300*time.Millisecond)
 	sub.messages <- types.SessionMessage{} // full, and nobody reads
 	sub.enqueueMarker(types.RecoveryMarker{RequestID: 5, Outcome: types.RecoveryMarkerCompleted})
-	time.Sleep(50 * time.Millisecond) // the pump is inside the blocked marker send
+	// the pump took the marker out of its queue: its next step is the send into the full Messages()
+	waitFor(t, func() bool { return !sub.markersQueued() }, "the pump to take the marker and block on its send")
 	boom := errors.New("terminal")
 	o.setErr(boom)
 	select {
