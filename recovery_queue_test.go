@@ -208,6 +208,38 @@ func TestRecoveryQueue_CompletionCapDropsTheOldestWaitingAndSeqShowsTheGap(t *te
 	}
 }
 
+// A completion that overflows the cap evicts the oldest completion, also when a producer
+// status was queued after it: the status is never the one dropped, and Seq shows the gap.
+func TestRecoveryQueue_CompletionOverflowEvictsPastAQueuedProducerStatus(t *testing.T) {
+	var q recoveryQueue
+	q.maxCompletions = 2
+	drops := 0
+	q.onDrop = func(n int) { drops += n }
+	out := make(chan RecoveryEvent) // nobody reads: everything waits
+	t.Cleanup(q.close)
+
+	q.push(completionEvent(1), out) // the goroutine's head, blocked on the send
+	waitFor(t, q.handedOne, "the goroutine to take the first completion")
+	q.push(statusEvent(1, false), out) // queued ahead of the oldest waiting completion
+	q.push(completionEvent(2), out)
+	q.push(completionEvent(3), out) // over the cap: completion 2 goes, the status stays
+	if drops != 1 {
+		t.Fatalf("onDrop told of %d drops, want 1", drops)
+	}
+	first := recv(t, out)
+	if first.Kind != RecoveryEventKindEventRecovery || first.EventRecovery.RequestID() != 1 || first.Seq != 1 {
+		t.Fatalf("first %+v, want completion 1 with Seq 1", first)
+	}
+	st := recv(t, out)
+	if st.Kind != RecoveryEventKindProducerStatus || st.Seq != 3 {
+		t.Fatalf("second %+v, want the producer status (kept) with Seq 3 (2 is the gap)", st)
+	}
+	last := recv(t, out)
+	if last.Kind != RecoveryEventKindEventRecovery || last.EventRecovery.RequestID() != 3 || last.Seq != 4 {
+		t.Fatalf("third %+v, want completion 3 with Seq 4", last)
+	}
+}
+
 // The completion the goroutine holds is never delivered after the queue dropped it, and
 // every Seq is either delivered or reported to onDrop: a stale head cannot be sent while
 // the consumer reads at random moments (run under -race).
