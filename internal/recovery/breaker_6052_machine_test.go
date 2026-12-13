@@ -179,7 +179,7 @@ func TestBreaker_RefusedThenRetriedEndsOncePerRequest(t *testing.T) {
 	f.runWithAlives(2 * time.Minute)
 	r2 := f.lastSnapshot(pre)
 	if r2.requestID == r.requestID {
-		t.Skip("no retry in the window")
+		t.Fatalf("no retry of the refused request %d in the window", r.requestID)
 	}
 	f.complete(r2, 1)
 	seen := map[int]int{}

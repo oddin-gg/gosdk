@@ -40,7 +40,7 @@ func TestRecoveryGate_SnapshotCompleteIsAckedOnlyAfterItsReceiptWasAdmitted(t *t
 			t.Fatalf("admitted=%v: acks = %d, want %d", admitted, acks, want)
 		}
 		if !admitted {
-			time.Sleep(20 * time.Millisecond)
+			notesDrained(t, o) // what the session would have posted has run by now
 			if n := len(l.of("snapshot-settled")); n != 0 {
 				t.Fatalf("a settlement of a refused snapshot_complete: %d", n)
 			}
@@ -62,7 +62,10 @@ func TestRecoveryGate_ReceiptDoesNotWaitForTheMessagesBeforeItButTheSettlementDo
 	if n := len(l.of("snapshot-complete")); n != 1 || acks != 1 {
 		t.Fatalf("receipts = %d, acks = %d with the message before it unsettled, want 1, 1", n, acks)
 	}
-	time.Sleep(20 * time.Millisecond)
+	if n := waitingInGate(o); n != 1 { // the settlement waits in the gate, not in the worker
+		t.Fatalf("%d waiters in the gate, want the settlement waiting for the message before it", n)
+	}
+	notesDrained(t, o)
 	if n := len(l.of("snapshot-settled")); n != 0 {
 		t.Fatalf("settlements = %d before the message before the marker settled, want 0", n)
 	}
@@ -183,7 +186,7 @@ func TestRecoveryGate_RawEnvelopeOfSnapshotCompleteCarriesTheAckAndIsPartOfTheGa
 	if acks != 0 {
 		t.Fatalf("acks = %d before the raw envelope was admitted, want 0", acks)
 	}
-	time.Sleep(20 * time.Millisecond)
+	notesDrained(t, o)
 	if n := len(l.of("snapshot-settled")); n != 0 {
 		t.Fatalf("settlements = %d before the raw envelope was admitted, want 0", n)
 	}
@@ -211,7 +214,7 @@ func TestRecoveryGate_RawNotAdmittedLeavesTheSnapshotCompleteUnackedAndUnsettled
 	raw := &types.RawFeedMessage{}
 	o.processFeedMessage(ctx, &types.FeedMessage{Message: snapshotCompleteMsg(7)},
 		types.AllMessageInterest, func() { acks++ }, true, raw, 0, 1)
-	time.Sleep(20 * time.Millisecond)
+	notesDrained(t, o)
 	if n := len(l.of("snapshot-settled")); n != 0 || acks != 0 {
 		t.Fatalf("settlements = %d, acks = %d, want 0 and 0", n, acks)
 	}

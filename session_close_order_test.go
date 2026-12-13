@@ -99,8 +99,8 @@ func TestSession_GracefulCloseTellsTheEndAfterTheSnapshotCompleteItDrainsAndBefo
 		t.Fatalf("open: %v", err)
 	}
 	pumpReturned := make(chan struct{})
+	impl.pumpAttach() // as the subscription pump does, before the close can look for it
 	go func() {
-		impl.pumpAttach() // as the subscription pump does
 		for range impl.RespCh() {
 		}
 		impl.pumpFinished()
