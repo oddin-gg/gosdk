@@ -2518,21 +2518,12 @@ func (c *Client) routingKeys(cfg subscribeConfig) ([]string, error) {
 	// bindings, so an arbitrary value either silently matches nothing
 	// (typo) or broadens the binding via wildcards ("#" produces a
 	// "#.#" binding). Unknown values would also default-accept every
-	// producer scope in IsProducerInScope. Rejected even for replay
-	// (where interests are ignored) — a bogus value there is equally a
-	// programming error, just a latent one.
+	// producer scope in IsProducerInScope. A replay
+	// subscription is bound by its own interest exactly like a live one,
+	// as it was in the SDK before 1.0 (the interest defaults to every message).
 	if !cfg.messageInterest.IsKnown() {
 		return nil, fmt.Errorf("gosdk: WithMessageInterest: unknown message interest %q — use one of the types.*MessageInterest constants", string(cfg.messageInterest))
 	}
-	if cfg.replay {
-		// Replay sessions consume everything from the replay exchange. Like the SDK
-		// before 1.0, they are bound through the same key derivation as a live
-		// subscription to every message: the interest's seven segments and the node
-		// segment (or '.#'), which together are the eight segments of a feed routing key.
-		// A bare seven-segment '*.*.*.*.*.*.*' matches no eight-segment key.
-		cfg.messageInterest = types.AllMessageInterest
-	}
-
 	keysSet := make(map[string]struct{})
 	var basicKeys []string
 	if cfg.messageInterest == types.SpecifiedMatchesOnlyMessageInterest {

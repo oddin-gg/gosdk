@@ -138,15 +138,63 @@ func TestReplayBindings_NormalUnchanged(t *testing.T) {
 	}
 }
 
-// Replay ignores the interest: a narrower one must not narrow the replay bindings.
-func TestReplayBindings_IgnoreInterest(t *testing.T) {
+// A replay subscription is bound by its own interest, exactly like a live one (as in the
+// SDK before 1.0), and the session filters with that same interest: what the binding
+// admits, the session does not silently drop.
+func TestReplayBindings_OwnInterest(t *testing.T) {
 	c := newTestClient(t)
+	for _, mi := range []types.MessageInterest{
+		types.LiveOnlyMessageInterest,
+		types.PrematchOnlyMessageInterest,
+		types.HiPriorityOnlyMessageInterest,
+		types.LowPriorityOnlyMessageInterest,
+	} {
+		replayCfg := resolveSubscribeConfig(WithReplay(), WithMessageInterest(mi))
+		if replayCfg.messageInterest != mi {
+			t.Fatalf("replay interest = %q, want %q (the one the session filters with)", replayCfg.messageInterest, mi)
+		}
+		got, err := c.routingKeys(replayCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := c.routingKeys(resolveSubscribeConfig(WithMessageInterest(mi)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("interest %q: replay bindings %q, live bindings %q", mi, got, want)
+		}
+		if all := replayKeys(t, c); slices.Equal(got, all) {
+			t.Fatalf("interest %q: replay bindings are not narrowed (%q)", mi, got)
+		}
+	}
+
+	// Live-only binds live-scope keys and no prematch-only key, so the session's
+	// live-only filter has nothing to drop that the binding let in.
 	keys, err := c.routingKeys(resolveSubscribeConfig(WithReplay(), WithMessageInterest(types.LiveOnlyMessageInterest)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	slices.Sort(keys)
-	if want := replayKeys(t, c); !slices.Equal(keys, want) {
-		t.Fatalf("bindings = %q, want %q", keys, want)
+	if !matchesAny(keys, "hi.-.live.odds_change.1.od:match.1.-") {
+		t.Errorf("live-only replay does not bind a live key: %q", keys)
+	}
+	if matchesAny(keys, "hi.pre.-.odds_change.1.od:match.1.-") {
+		t.Errorf("live-only replay binds a prematch-only key the session would drop: %q", keys)
+	}
+
+	// Specific events: bound by those events, as for a live subscription.
+	ev, err := c.routingKeys(resolveSubscribeConfig(WithReplay(), WithSpecificEvents(types.URN{Prefix: "od", Type: "match", ID: 42})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matchesAny(ev, "hi.pre.-.odds_change.1.od:match.42.-") || matchesAny(ev, "hi.pre.-.odds_change.1.od:match.43.-") {
+		t.Errorf("specific-events replay bindings wrong: %q", ev)
+	}
+
+	// No interest given: every message, as for a live subscription.
+	if c := resolveSubscribeConfig(WithReplay()); c.messageInterest != types.AllMessageInterest {
+		t.Errorf("default replay interest = %q, want all messages", c.messageInterest)
 	}
 }

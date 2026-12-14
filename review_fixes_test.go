@@ -1738,8 +1738,8 @@ func TestRoutingKeys_RejectsUnknownMessageInterest(t *testing.T) {
 		if _, err := c.routingKeys(subCfg); err == nil {
 			t.Errorf("routingKeys accepted unknown message interest %q", mi)
 		}
-		// Replay must reject the same values — a bogus interest there is
-		// the same programming error, just ignored by routing.
+		// Replay must reject the same values: it is bound by its own
+		// interest, exactly like a live subscription.
 		subCfg = resolveSubscribeConfig(WithMessageInterest(mi), WithReplay())
 		if _, err := c.routingKeys(subCfg); err == nil {
 			t.Errorf("routingKeys (replay) accepted unknown message interest %q", mi)
