@@ -451,7 +451,10 @@ func WithExtendedDataReporting(b bool) Option {
 // Client.RecoveryEvents(). A subscription that did not await the recovery gets none.
 //
 // A completed marker says every replay message of the recovery that reached the session
-// has been handed over. A failed marker says the SDK stopped waiting for the recovery:
+// before the request's snapshot_complete has been handed over. The feed can send a
+// snapshot_complete when the recovery's deadline passes, or when part of it failed, while
+// replay of that request is still on its way or is missing; the SDK cannot tell it from a
+// full one, and such replay arrives as ordinary messages after the marker. A failed marker says the SDK stopped waiting for the recovery:
 // replay messages of it that the broker still delivers afterwards are valid feed data and
 // are not dropped, so they arrive as ordinary messages after the marker (they carry the
 // request id of the recovery where the message type has one), and the follow-up recovery
@@ -462,7 +465,8 @@ func WithExtendedDataReporting(b bool) Option {
 // consumer makes room (a marker already in that buffer is not counted): a consumer that
 // stops reading Messages() while recoveries keep ending cannot make the SDK's memory grow.
 // Past the bound the subscription ends with ErrRecoveryMarkersOverflow
-// (Err()), the markers waiting are released, and Messages() closes after what it holds.
+// (Err()), the markers waiting are released, and Messages() closes after what it holds;
+// an ordinary delivery the pump holds for want of room in Messages() is lost with it.
 // Default false: Messages() carries nothing new.
 func WithRecoveryMarkers(b bool) Option {
 	return func(c *Config) { c.recoveryMarkers = b }

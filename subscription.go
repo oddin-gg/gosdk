@@ -139,7 +139,9 @@ type Subscription struct {
 // session awaited adds one, and a consumer that does not read lets them pile up. Past it the
 // subscription ends with ErrRecoveryMarkersOverflow and releases them, so a stalled consumer
 // cannot make the process's memory grow with the recoveries asked for. A consumer that reads,
-// however slowly, never has near that many waiting.
+// however slowly, never has near that many waiting. The end is abrupt: the ordinary
+// delivery the pump holds, waiting for room in Messages(), is lost with the queue when
+// the subscription ends, not only the markers.
 const maxPendingMarkers = 1024
 
 // reserveMarker counts one more marker owed to the subscription; it reports false when the

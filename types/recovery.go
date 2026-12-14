@@ -130,7 +130,11 @@ func (o RecoveryMarkerOutcome) String() string {
 // the session was handed, so a consumer reading Messages() in order knows the replay
 // is over for it when it reads the marker.
 //
-// That holds for a completed recovery. A failed marker says the SDK stopped waiting for the
+// That holds for the replay received before the request's snapshot_complete. The feed can
+// send a snapshot_complete when the recovery's deadline passes, or when part of it failed,
+// while replay of that request is still on its way or is missing; the SDK cannot tell it
+// from a full one, and replay that comes after it arrives as ordinary messages after the
+// marker. A failed marker says the SDK stopped waiting for the
 // recovery, not that the broker stopped sending it: replay messages of it that are
 // delivered afterwards are valid feed data, are not dropped, and arrive as ordinary
 // messages after the marker (they carry RequestID where the message type has one). The

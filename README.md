@@ -845,15 +845,21 @@ channels, read independently, so the SDK orders what it publishes:
 - `WithRecoveryMarkers(true)` puts the end of each recovery into `Messages()` itself:
   one `SessionMessage` with `RecoveryMarker` set (producer, request id, snapshot or
   event recovery, completed or failed) after every replay message of the recovery the
-  subscription was handed, for every subscription that awaited it. A consumer that
-  reads `Messages()` in order applies its buffered live messages when it reads the
-  marker. A failed marker means the SDK stopped waiting for that recovery: replay
+  subscription was handed before the request's `snapshot_complete`, for every subscription
+  that awaited it. A consumer that reads `Messages()` in order applies its buffered live
+  messages when it reads the marker. The feed can send a `snapshot_complete` when the
+  recovery's deadline passes, or when part of it failed, while replay of that request is
+  still on its way or is missing, and the SDK cannot tell it from a full one: replay
+  that arrives after it comes as ordinary messages after the marker, so a consumer that
+  flushes at a completed marker can see late replay over newer live data and should
+  compare the replay's own timestamps and request ids with what it holds. A failed marker means the SDK stopped waiting for that recovery: replay
   messages of it that the broker still delivers afterwards are not dropped, they arrive
   as ordinary messages after the marker (carrying its request id where the message type
   has one), and the follow-up recovery has its own marker after its own replay. Off by
   default; nothing new is delivered then. The markers the SDK holds for a
   subscription that are not yet in `Messages()` are bounded (1024, on top of its buffer): past that the subscription ends with
-  `ErrRecoveryMarkersOverflow` and its waiting markers are released.
+  `ErrRecoveryMarkersOverflow`, its waiting markers are released, and an ordinary delivery
+  the pump holds for want of room in `Messages()` is lost with them.
 - `RecoveryEvents()` no longer drops what matters: the statuses of one producer are
   coalesced (the latest is delivered), the completion of an event recovery is delivered
   (at most 4096 wait for a channel nobody reads; past that the oldest is dropped with a
@@ -881,6 +887,10 @@ What a client that relied on the earlier behaviour will see differently:
   `snapshot_complete`; a `SystemAliveOnly` subscription takes none. A slow
   subscription next to a fast one keeps the producer down longer, and a producer
   of both scopes with only a live-only subscription completes.
+- **A subscription of `SystemAliveOnly` with extended data gets no `snapshot_complete`
+  envelopes.** Was: with `WithExtendedDataReporting(true)` it was bound to the snapshot
+  key and received the raw `snapshot_complete` envelopes. Is: it is not bound to it (it
+  awaits no recovery), so none arrive.
 - **A recovery starts when a subscription exists.** Was: the first alive after
   `Connect` asked for a recovery. Is: a producer no subscription receives comes up
   on a fresh alive with no recovery, and the first `Subscribe` that covers it takes
@@ -992,6 +1002,15 @@ almost 8 MiB that cannot be parsed is retained whole, a gzip one included: the
 feed is trusted not to send such bodies. A reader that stops reading while the
 subscription buffer (256 messages by default) fills could hold about 2 GiB that
 way, from a few MiB of gzip traffic on the wire.
+
+The worst case in process is larger, since the broker's prefetch window comes on top:
+deliveries are acked when they are admitted to the buffer, so the buffer and the unacked
+window are different messages, and a client that does not read can hold up to
+(`WithSubscriptionBuffer` + `WithAMQPPrefetch`) × 8 MiB of message bodies: with the
+defaults (256 + 1000) × 8 MiB, about 9.8 GiB. A delivery received over the limit is held
+as received until it is handled, which the SDK does not bound; the broker's own message
+size limit does. Size the buffer and the prefetch for the memory you have, and read
+`Messages()`.
 
 ### Memory bound
 
