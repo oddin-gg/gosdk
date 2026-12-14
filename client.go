@@ -2790,6 +2790,16 @@ type RecoveryHandle = recovery.Handle
 // events (WithSpecificEvents). With none it is refused with
 // ErrNoEventReceiver, before any request is sent. One whose last
 // receiving subscription closes while it is in flight ends Failed.
+//
+// A subscription counts as a receiver of every event of the producers it
+// receives, whatever its interest, a priority-only one (high or low priority
+// messages only) included: priority belongs to each message, not to an
+// event, one event's replay can carry messages of both priorities, and it
+// is not known beforehand which it will have. So a Completed recovery means
+// the replay was sent for what the subscriptions subscribe to, not that
+// it held messages of a given subscription's priority. Only a subscription
+// bound to specific events (WithSpecificEvents) is narrowed per event,
+// because its events are known up front.
 func (c *Client) RecoverEventOdds(ctx context.Context, producerID int, eventID types.URN) (*RecoveryHandle, error) {
 	rmgr, err := c.readyRecoveryManager()
 	if err != nil {
@@ -2803,7 +2813,8 @@ func (c *Client) RecoverEventOdds(ctx context.Context, producerID int, eventID t
 }
 
 // RecoverEventStateful initiates a stateful-recovery for a single event.
-// Same ctx/admission/lifecycle contract as RecoverEventOdds.
+// Same ctx/admission/lifecycle contract as RecoverEventOdds, and the same
+// rule for which subscriptions count as receivers of the event.
 func (c *Client) RecoverEventStateful(ctx context.Context, producerID int, eventID types.URN) (*RecoveryHandle, error) {
 	rmgr, err := c.readyRecoveryManager()
 	if err != nil {

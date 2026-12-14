@@ -434,3 +434,71 @@ func TestEventReceivers_OtherRefusalDoesNotTakeTheNoReceiverWarningSlot(t *testi
 	expect(t, f.m.counters.eventNoReceiver, 2, "no-receiver refusals")
 	expect(t, f.m.counters.eventRefused, 5, "refusals of every cause")
 }
+
+// ---- a session that dropped it closes
+
+// Two receivers await an unanswered event recovery; one drops its replay (the producer is
+// disabled), and closes. With the other's close nobody is left that could still be answered:
+// it ends at once, for the drop. The close order, and a marker or the API's answer, change
+// when it ends, not how.
+func TestEventReceivers_ClosedSessionThatDroppedItIsNoReasonToWaitForTheAnswer(t *testing.T) {
+	for _, dropperFirst := range []bool{true, false} {
+		for _, then := range []string{"nothing", "marker", "answer"} {
+			name := "other closes first"
+			if dropperFirst {
+				name = "dropper closes first"
+			}
+			t.Run(name+"/"+then, func(t *testing.T) {
+				f := newFeed(t)
+				f.open(1, all)
+				f.open(2, all)
+				f.startFeed()
+				id := f.event(live, 1)
+				f.cat.disabled[live] = true
+				f.m.recoveryDiscarded(sid(1), live, id)
+				f.expectNotEnded(id)
+				switch then {
+				case "marker":
+					// the dropper's marker says the API took it: nothing awaited, nobody open
+					// that could be answered once the last closes
+					f.snapshotComplete(1, live, id)
+				case "answer":
+					f.acceptEvent(id)
+				}
+				first, second := 2, 1
+				if dropperFirst {
+					first, second = 1, 2
+				}
+				f.close(first)
+				if then == "nothing" && !dropperFirst {
+					// the dropper is still open: its marker or the answer may come
+					f.expectNotEnded(id)
+				}
+				f.close(second)
+				end := f.expectEnded(id, failedEnd)
+				if !errors.Is(end.err, errDiscarded) {
+					t.Fatalf("event recovery %d failed for %v, want %v", id, end.err, errDiscarded)
+				}
+				f.expectNoEventState()
+				f.acceptEvent(id)
+				expect(t, len(f.out.outcomes), 1, "outcomes")
+			})
+		}
+	}
+}
+
+// A receiver left open keeps the unanswered recovery pending when the dropper closes: only the
+// last close ends it.
+func TestEventReceivers_DropperClosingWithAReceiverLeftKeepsItPending(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	id := f.event(live, 1)
+	f.cat.disabled[live] = true
+	f.m.recoveryDiscarded(sid(1), live, id)
+	f.close(1)
+	f.expectNotEnded(id)
+	f.snapshotComplete(2, live, id)
+	f.expectEnded(id, completed)
+}

@@ -611,7 +611,14 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   lost (the connection, or the channel of one of those subscriptions), and when nothing
   of it is heard for `WithSnapshotCompleteDeadline` after the API accepted it. A
   subscription that cannot receive the event never completes, fails, defers or delays
-  it, and what it takes of it counts for nothing. When no subscription can receive the
+  it, and what it takes of it counts for nothing. A subscription bound to one priority
+  only (high or low) still counts as a receiver of every event of its producers:
+  priority is a property of each message, not of an event, one event's replay can
+  carry messages of both priorities, and it is not known beforehand which it will
+  have. So an event recovery that completes means its replay was sent for what the
+  subscriptions subscribe to, not that it held messages of a given subscription's
+  priority; only the specified-events interest is narrowed per event, since its events
+  are known up front. When no subscription can receive the
   event the call is refused with `ErrNoEventReceiver`, before any request is sent: no
   handle, nothing tracked, no pending slot taken (the refusal is counted with the other
   refused requests and logged, the first and then one in a thousand). One whose last

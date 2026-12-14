@@ -420,7 +420,9 @@ func (m *machine) missedToggle(t *track, l *lane, registered enableReading, read
 // completions at once, so a recovery that waited only for it completes. Once
 // the feed is closing, which is when the sessions close, it leaves the
 // checkpoints only: a recovery it was waiting for has not completed, and no
-// producer is up for it.
+// producer is up for it. An event recovery a session dropped that nobody is awaited for
+// waits for the API's answer only while a session that dropped it is still open: when the
+// last one has closed, it ends at that close, for the drop.
 func (m *machine) sessionClosed(id uuid.UUID) {
 	s := m.removeSession(id)
 	if s == nil || m.closing {
@@ -457,6 +459,12 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 	m.releaseDeferred()
 	for _, e := range m.sortedEvents() {
 		if !e.awaited[id] {
+			// the last session that dropped it closes, after the others did: nobody is left
+			// that could still be answered, so it ends as the close of the last awaited one
+			// would have ended it
+			if e.discarded[id] && len(e.awaited) == 0 && e.ready() && !m.discardedOpen(e) {
+				m.eventNoneAwaited(e)
+			}
 			continue
 		}
 		// a session that closed with the marker received but not settled through is no
@@ -470,8 +478,9 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		// for, the API's answer decides (a snapshot_complete seen has accepted it);
 		// with none left, eventNoneAwaited says whether it completed; a request none received
 		// and no session dropped does not wait for the API's answer, which no session is
-		// left to make use of (one a session dropped is ended by its marker or the answer)
-		if e.ready() && (e.accepted || (len(e.awaited) == 0 && len(e.discarded) == 0)) {
+		// left to make use of (one a session dropped that is still open is ended by its
+		// marker or the answer; one whose session has closed since has no one to wait for)
+		if e.ready() && (e.accepted || (len(e.awaited) == 0 && !m.discardedOpen(e))) {
 			if len(e.awaited) == 0 {
 				m.eventNoneAwaited(e)
 			} else {
@@ -1575,8 +1584,20 @@ func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 	}
 }
 
+// discardedOpen says whether a session that dropped the event recovery is still open: only
+// its marker could still tell the API took the request. e.discarded keeps the ones that have
+// closed, so that how the recovery ended does not depend on the order of the drop and the close.
+func (m *machine) discardedOpen(e *eventActive) bool {
+	for id := range e.discarded {
+		if m.session(id) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // eventNoneAwaited ends an accepted event recovery that no session is awaited for: as
-// failed for the drop when sessions took it out of it and none that had it closed; as
+// failed for the drop when sessions took it out of it (open or closed since) and none that had it closed; as
 // failed, not completed, when no session that closed had an accepted receipt and settled
 // through it (delivered; eventNotAwaited); else as completed.
 func (m *machine) eventNoneAwaited(e *eventActive) {
@@ -4134,7 +4155,12 @@ func (m *machine) awaited(t *track) map[uuid.UUID]bool {
 // receivesEvent reports whether the session can receive the messages of the event: a
 // session bound to specific events (the specified-events interest) only those of its events;
 // a session of any other interest receives its producers whole, whatever events it carries.
-// It goes by the routing keys bound: prefix, type and id of the event, whichever node the
+// That holds for a session bound to one priority only (hi.* or lo.* keys) too: priority is a
+// property of each message, not of an event, one event's replay can carry messages of both, and
+// it is not known beforehand which a replay will have. So such a session counts as a receiver
+// of every event of its producers, and the recovery completing means its replay was sent for
+// what the session subscribes to, not that it held messages of the session's priority. The
+// specified-events interest differs because its set of events is known up front. It goes by the routing keys bound: prefix, type and id of the event, whichever node the
 // messages are for.
 func (s *session) receivesEvent(event types.URN) bool {
 	if s.interest != types.SpecifiedMatchesOnlyMessageInterest {
