@@ -738,3 +738,27 @@ func TestClient_Close_Idempotent(t *testing.T) {
 		t.Errorf("state = %v, want Closed", c.ConnectionState())
 	}
 }
+
+// Close with the recovery events backed up: the queue's goroutine is blocked sending to a
+// full channel, and the shutdown must stop it before the channel is closed.
+func TestClient_CloseWithBackedUpRecoveryEventsDoesNotPanic(t *testing.T) {
+	srv := fullFixtureServer(t)
+	t.Cleanup(srv.Close)
+	cfg := NewConfig("client-test-access-token", types.IntegrationEnvironment,
+		WithAPIHost("api.example.test"), WithHTTPClient(newTestHTTPClient(srv)))
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	c, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for i := range recoveryEventBuffer + 5 {
+		c.pushRecovery(RecoveryEvent{Kind: RecoveryEventKindEventRecovery, EventRecovery: fakeEventRecovery{requestID: i + 1}})
+	}
+	waitFor(t, func() bool { return len(c.recvEvents) == recoveryEventBuffer }, "the channel to fill")
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	if err := c.Close(closeCtx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

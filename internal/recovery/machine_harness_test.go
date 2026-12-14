@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -203,6 +204,11 @@ type fakeOutbox struct {
 	events []eventRequest
 	// ended is the id of every snapshot request that left flight, in order.
 	ended    []int
+	finishes []RequestEnd
+	// order is every end of a request as the machine reported it ("ended:<id>" the request
+	// leaving flight, "finished:<id>" the end told to the sessions, "event:<id>" the
+	// outcome), in order.
+	order    []string
 	outcomes []eventOutcome
 	// resets are the sessions the machine asked to reset, with the numbers of
 	// the resets, in order.
@@ -224,15 +230,25 @@ func (o *fakeOutbox) request(call snapshotRequest) {
 		o.onRequest(call)
 	}
 }
-func (o *fakeOutbox) requestEnded(id int) { o.ended = append(o.ended, id) }
+func (o *fakeOutbox) requestEnded(id int) {
+	o.ended = append(o.ended, id)
+	o.order = append(o.order, "ended:"+strconv.Itoa(id))
+}
+func (o *fakeOutbox) finished(e RequestEnd) {
+	o.finishes = append(o.finishes, e)
+	o.order = append(o.order, "finished:"+strconv.Itoa(e.RequestID))
+}
 func (o *fakeOutbox) recoveryInfo(id int, info types.RecoveryInfo) {
 	o.infos = append(o.infos, publishedInfo{producerID: id, info: info})
 }
 func (o *fakeOutbox) resumePoint(id int, point time.Time) {
 	o.points = append(o.points, publishedPoint{producerID: id, point: point})
 }
-func (o *fakeOutbox) eventRequest(call eventRequest)  { o.events = append(o.events, call) }
-func (o *fakeOutbox) eventEnded(outcome eventOutcome) { o.outcomes = append(o.outcomes, outcome) }
+func (o *fakeOutbox) eventRequest(call eventRequest) { o.events = append(o.events, call) }
+func (o *fakeOutbox) eventEnded(outcome eventOutcome) {
+	o.outcomes = append(o.outcomes, outcome)
+	o.order = append(o.order, "event:"+strconv.Itoa(outcome.requestID))
+}
 func (o *fakeOutbox) reset(session uuid.UUID, number uint64) {
 	o.resets = append(o.resets, session)
 	o.resetNumbers = append(o.resetNumbers, number)
@@ -463,8 +479,21 @@ func (f *feed) sessionAlive(n, p int) {
 	f.m.sessionAlive(sid(n), f.gen(n), p, f.now(), f.now(), f.stamp(), true, false)
 }
 
+// snapshotComplete is a session taking the marker and, at once, settling through it (nothing
+// of its own was waiting in its subscription's hand-over).
 func (f *feed) snapshotComplete(n, p, requestID int) {
+	f.snapshotCompleteReceived(n, p, requestID)
+	f.markerSettled(n, p, requestID)
+}
+
+// snapshotCompleteReceived is only the receipt of the marker.
+func (f *feed) snapshotCompleteReceived(n, p, requestID int) {
 	f.m.snapshotComplete(sid(n), p, requestID, f.stamp())
+}
+
+// markerSettled is a session having settled through the marker of the request.
+func (f *feed) markerSettled(n, p, requestID int) {
+	f.m.markerSettled(sid(n), p, requestID)
 }
 
 func (f *feed) resume(p int) (time.Time, bool) {

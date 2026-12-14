@@ -81,9 +81,12 @@ func (m *machine) tick() {
 				m.giveUp(t, mono, "no snapshot complete within "+m.settings.maxRecoveryTime.String()+", with a reset under way", true)
 			case mono-a.issuedMono > m.settings.maxRecoveryTime:
 				m.counters.timedOut++
-				m.failed(t, a, mono, "no snapshot complete within "+m.settings.maxRecoveryTime.String(), endedTimedOut)
-			case mono-a.heardAt > m.settings.snapshotCompleteTimeout && !m.underwayFor(t):
-				// a reset underway gives it up once done; else its snapshot_complete is lost
+				m.failed(t, a, mono, m.maxTimeCause(a.receivedByAll()), endedTimedOut)
+			case mono-a.heardAt > m.settings.snapshotCompleteTimeout && !m.underwayFor(t) && !a.receivedByAll():
+				// a reset underway gives it up once done; else its snapshot_complete is lost.
+				// Not once every awaited session has taken it: what is left is a client still
+				// handing its sessions' replay to the subscriptions (the settlement), which is
+				// no loss; the maximum recovery time above still bounds it
 				m.counters.timedOut++
 				m.failed(t, a, mono,
 					"no snapshot complete, nor anything on its way, within "+m.settings.snapshotCompleteTimeout.String(), endedTimedOut)
@@ -117,6 +120,16 @@ func (m *machine) tick() {
 	m.expireEvents(mono)
 }
 
+// maxTimeCause is what a recovery that outlived the maximum recovery time says it waited
+// for: its snapshot_complete, or, with every awaited session having taken it, the sessions
+// settling through it (their replay handed to the subscriptions), which no feed failure caused.
+func (m *machine) maxTimeCause(receivedByAll bool) string {
+	if receivedByAll {
+		return "every session took the snapshot complete, but not every one settled through it within " + m.settings.maxRecoveryTime.String()
+	}
+	return "no snapshot complete within " + m.settings.maxRecoveryTime.String()
+}
+
 // expireEvents ends the event recoveries that took longer than the maximum
 // recovery time, or that the API accepted and nothing of was heard for the
 // snapshot-complete timeout since: their snapshot_complete is lost. One the API
@@ -133,8 +146,8 @@ func (m *machine) expireEvents(mono time.Duration) {
 		var why string
 		switch {
 		case mono-e.askedMono > m.settings.maxRecoveryTime:
-			why = "no snapshot complete within " + m.settings.maxRecoveryTime.String()
-		case e.accepted && mono-e.heardAt > m.settings.snapshotCompleteTimeout:
+			why = m.maxTimeCause(e.receivedByAll())
+		case e.accepted && mono-e.heardAt > m.settings.snapshotCompleteTimeout && !e.receivedByAll():
 			why = "no snapshot complete, nor anything of it heard, within " + m.settings.snapshotCompleteTimeout.String()
 		default:
 			continue
@@ -450,7 +463,9 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		// a late start kept needs on-time evidence and its own recovery whatever the
 		// current measurement says (the offset may have lapsed): the producer is down for it
 		m.markDown(t, causeProcessingDelay)
-	case !delayed && t.down && t.cause == causeProcessingDelay && !(opened || m.hasDownGaps(t) || m.anyLateStart(t)):
+	// not while a recovery of the producer is active: its completion (receipt and settlement of
+	// every awaited session) is what brings the producer up, a closed session's gap gone or not
+	case !delayed && t.down && t.cause == causeProcessingDelay && t.active == nil && !(opened || m.hasDownGaps(t) || m.anyLateStart(t)):
 		m.markUp(t, causeDelayStabilized)
 	}
 	if t.told && t.toldDelayed != t.delayed {

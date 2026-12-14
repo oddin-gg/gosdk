@@ -102,6 +102,11 @@ func TestMachineClock_WallStepOfTheSystemClockMovesNoResumePointPastTheCheckpoin
 	first := f.lastSnapshot(pre)
 	f.m.answered(first.requestID, nil)
 	f.m.snapshotComplete(sid(1), pre, first.requestID, c.Now())
+	// the receipt alone leaves the recovery, and the gap it covers, open: the settlement ends it
+	f.m.markerSettled(sid(1), pre, first.requestID)
+	if es := finishesOf(f, first.requestID); len(es) != 1 || !es[0].Completed {
+		t.Fatalf("the first recovery ended as %+v, want one completed", es)
+	}
 	c.advance(5 * time.Second)
 	alive()
 	// a live message, stamped by the producer's clock, ahead of the SDK's: marked at the SDK's
@@ -110,6 +115,11 @@ func TestMachineClock_WallStepOfTheSystemClockMovesNoResumePointPastTheCheckpoin
 	f.m.processed(sid(1), f.gen(1), pre, gen, f.m.markOf(pre, gen, st), st, 0)
 	cp, _ := f.checkpoint(1, pre)
 	f.m.publishResumePoints()
+	// with no gap open the resume point has reached the checkpoint, so that the assertion
+	// below is about the step and not about a gap that pins the point lower
+	if before, _ := f.out.lastPoint(pre); before.Round(0).Before(cp.Round(0)) {
+		t.Fatalf("the resume point %s is before the checkpoint %s before the step", before.Round(0), cp.Round(0))
+	}
 
 	c.advance(time.Second)
 	c.stepWall(time.Hour)

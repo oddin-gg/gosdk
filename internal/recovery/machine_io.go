@@ -117,12 +117,37 @@ type outbox interface {
 	// eventEnded reports that an event recovery ended: completed, failed or
 	// timed out. Once per recovery, whatever it ended by.
 	eventEnded(eventOutcome)
+	// finished tells the end of a recovery to the sessions that awaited it, whatever
+	// it ended by: once per recovery that had sessions awaiting it.
+	finished(RequestEnd)
 	// reset replaces the session's channel, and its queue with what it held. The
 	// number identifies the reset: its end comes back as a fact carrying it, but not
 	// when the session's consumer closes or drains meanwhile (it is gone, with no
 	// end), and a reset that reaches a consumer already gone ends not replaced,
 	// before or after the session's close fact.
 	reset(session uuid.UUID, number uint64)
+}
+
+// RequestEnd is the end of a recovery request for the sessions that awaited its
+// snapshot_complete: completed when every one of them took it, failed when the recovery
+// ended without reaching them (refused, timed out, given up, lost with a queue). It is
+// what the client puts in a session's stream behind the replay messages of the request,
+// when asked to (the recovery markers).
+type RequestEnd struct {
+	ProducerID int
+	// Producer is the producer, nil when the catalog could not give it.
+	Producer  types.Producer
+	RequestID int
+	// Event says it was an event recovery, not the snapshot recovery of a producer.
+	Event     bool
+	Completed bool
+	// Sessions are the sessions that awaited it when it ended, and those taken out of it
+	// before, in the order of their ids.
+	Sessions []uuid.UUID
+	// Dropped are the sessions among them that were taken out of the recovery because they
+	// dropped a message of it (the producer was disabled while it arrived): they are told it
+	// failed for them, whatever its outcome for the others.
+	Dropped []uuid.UUID
 }
 
 // snapshotRequest is one recovery request.

@@ -29,10 +29,14 @@ type closeOrderProcessor struct {
 	order                      []string
 }
 
-func (p *closeOrderProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) error {
+func (p *closeOrderProcessor) OnSnapshotCompleteReceived(context.Context, uuid.UUID, int, int, recovery.Stamp) (bool, error) {
 	close(p.markerTaken)
 	<-p.markerRelease
 	p.record("snapshot_complete")
+	return true, nil
+}
+
+func (p *closeOrderProcessor) OnSnapshotCompleteSettled(context.Context, uuid.UUID, int, int) error {
 	return nil
 }
 
@@ -94,9 +98,13 @@ func TestSession_GracefulCloseTellsTheEndAfterTheSnapshotCompleteItDrainsAndBefo
 	if err := s.Open(t.Context(), []string{"-.-.-.snapshot_complete.-.-.-.1"}, &interest, false); err != nil {
 		t.Fatalf("open: %v", err)
 	}
+	pumpReturned := make(chan struct{})
+	impl.pumpAttach() // as the subscription pump does, before the close can look for it
 	go func() {
 		for range impl.RespCh() {
 		}
+		impl.pumpFinished()
+		close(pumpReturned)
 	}()
 	select {
 	case <-proc.markerTaken:
@@ -136,13 +144,20 @@ func TestSession_GracefulCloseTellsTheEndAfterTheSnapshotCompleteItDrainsAndBefo
 	if got := proc.seen(); len(got) != 2 || got[0] != "snapshot_complete" || got[1] != "gone" {
 		t.Fatalf("told %v, want the snapshot_complete, then the session's end", got)
 	}
-	// the end is being told: the close must not have returned before it is
-	select {
-	case <-closed:
-		t.Fatal("the close returned before the session's end was told")
-	case <-time.After(100 * time.Millisecond):
+	// the end is told only once the consumer, the loop and the pump have all exited, whichever
+	// of the last two arrived last (and so is the one blocked in telling it)
+	impl.gone.mu.Lock()
+	consumerDone, loopDone, pumpDone := impl.gone.consumer, impl.gone.loopDone, impl.gone.pumpDone
+	impl.gone.mu.Unlock()
+	if !consumerDone || !loopDone || !pumpDone {
+		t.Fatalf("the end was told with consumer=%v loop=%v pump=%v exited, want all three", consumerDone, loopDone, pumpDone)
 	}
 	close(proc.goneRelease)
+	select {
+	case <-pumpReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pump did not return")
+	}
 	select {
 	case <-closed:
 	case <-time.After(5 * time.Second):
