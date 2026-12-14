@@ -365,6 +365,7 @@ func TestFullSnapshotAgainSessions_RetryCapKeepsFull(t *testing.T) {
 	f.reopened(2)
 	f.refuse(p)
 	last := p
+	retries, afterCap := 0, 0
 	for i := 0; i < 12; i++ {
 		f.runWithAlives(30 * time.Second)
 		r := f.lastSnapshot(pre)
@@ -374,8 +375,12 @@ func TestFullSnapshotAgainSessions_RetryCapKeepsFull(t *testing.T) {
 			}
 			f.refuse(r)
 			last = r
+			retries++
 		}
 		checkResume(t, f, pre, "retry")
+	}
+	if retries == 0 {
+		t.Fatalf("no retry was made before the cap")
 	}
 	f.runWithAlives(10 * time.Minute)
 	for i := 0; i < 5; i++ {
@@ -387,6 +392,13 @@ func TestFullSnapshotAgainSessions_RetryCapKeepsFull(t *testing.T) {
 			}
 			f.refuse(r)
 			last = r
+			afterCap++
 		}
+	}
+	if afterCap == 0 {
+		t.Fatalf("no retry was made after the cap (%d before it)", retries)
+	}
+	if f.m.byID[pre].failures <= recoveryReissues {
+		t.Fatalf("failures %d: the cap (%d) was never reached", f.m.byID[pre].failures, recoveryReissues)
 	}
 }

@@ -1204,7 +1204,14 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 			// before the gap is opened, which numbers the producer's own gap anew, past what
 			// the recovery covers: it is given up on this alive or at silence, and asks again
 			// from where it asked
-			m.askedAgainFrom(t, a)
+			if a.after.IsZero() {
+				// the producer's gap the full snapshot covers is renumbered by the gap that
+				// follows: it asks the full snapshot again only if this one is given up, not
+				// when it completes (renumbering)
+				m.renumbering(t, t.gap)
+			} else {
+				m.askedAgainFrom(t, a)
+			}
 		}
 		m.openProducerGap(t, markAt, causeUnsubscribed)
 		if a := t.active; a != nil && a.accepted && received.mono >= a.acceptedAt {
@@ -1913,6 +1920,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 	a := &active{
 		requestID:   requestID,
 		after:       after,
+		from:        gapStart,
 		netAfter:    judged,
 		issuedWall:  now.wall,
 		issuedMono:  mono,
@@ -2015,6 +2023,7 @@ func (m *machine) renumbering(t *track, g *gap) {
 			// asks a timed start: the zero is kept only if the recovery is given up
 			// (askedAgainFrom)
 			g.renumberedFrom = a
+			g.asked = g.asked.withoutFullSnapshot()
 			return
 		}
 		g.asked = g.asked.with(a.after)
@@ -2676,7 +2685,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 // the producer's own gap started when the recovery covered it. It is taken while the
 // recovery is in flight, or as it ends, before what it covers is closed.
 func (m *machine) retryRangeOf(t *track, a *active) retryRange {
-	r := retryRange{after: a.after}
+	r := retryRange{after: a.after, from: a.from}
 	if t.gap != nil && t.gap.seq <= a.covers {
 		r.outage, r.hasOutage = t.gap.from, true
 	}
@@ -2697,6 +2706,11 @@ func (m *machine) retryRangeOf(t *track, a *active) retryRange {
 // a reset not made yet.
 func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 	from := r.after
+	if from.IsZero() {
+		// a full snapshot asked for what the gap's start would not: the gap still starts
+		// where the work it stands for does (the resume point), the zero is in gap.asked
+		from = r.from
+	}
 	if r.hasOutage {
 		from = earlierOf(from, r.outage)
 		// the producer's gap, which a start the client sets never moved, is the lane's now
@@ -4873,7 +4887,7 @@ func (l *lane) jumpedBy(taken time.Duration) priorJumps {
 			continue
 		}
 		for _, at := range j.asked {
-			if !at.After(j.from) {
+			if !j.clamped || !at.After(j.from) {
 				continue
 			}
 			r.asked = r.asked.with(at)
@@ -4979,6 +4993,14 @@ func (ss starts) with(at time.Time) starts {
 	return all
 }
 
+// withoutFullSnapshot is the starts but a full snapshot's.
+func (ss starts) withoutFullSnapshot() starts {
+	if !ss.fullSnapshot() {
+		return ss
+	}
+	return slices.Clone(ss[1:])
+}
+
 // fullSnapshot says one of the starts is a full snapshot's.
 func (ss starts) fullSnapshot() bool {
 	return len(ss) > 0 && ss[0].IsZero()
@@ -5007,6 +5029,9 @@ type active struct {
 	requestID int
 	// after is where it starts, the zero time for a full snapshot.
 	after time.Time
+	// from is where the earliest work it was asked for started (oldestGap), whatever it asks
+	// from: a full snapshot asked again for a timed gap still starts the gap there.
+	from time.Time
 	// netAfter is after without edgeMargin, the window's start where a start before it was
 	// clamped, the gap's start otherwise: what the safety net judges the start by
 	// (earlierThanCheckpoints, askedFromTheWindowEdge), as cautious as without the margin.
@@ -5102,7 +5127,9 @@ type ended struct {
 // the recovery started, and from outage, where the producer's own gap the recovery covered
 // started, when hasOutage.
 type retryRange struct {
-	after     time.Time
+	after time.Time
+	// from is where the gaps the recovery covered started, the earliest of them
+	from      time.Time
 	outage    time.Time
 	hasOutage bool
 }
