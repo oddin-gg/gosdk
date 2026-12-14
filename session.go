@@ -1339,6 +1339,9 @@ func (g *completionGate) settle() {
 // after runs fn once every message handed over so far has settled. It returns the id the
 // waiter can be cancelled by, 0 when fn is ready at once (it is queued to run, not
 // cancellable).
+//
+// hold runs when the waiter is kept, and release when it is done (it ran, or was cancelled).
+// Both production calls pass no-ops: they are seams for the tests of the gate's bookkeeping.
 func (g *completionGate) after(fn func(), hold, release func()) uint64 {
 	g.mu.Lock()
 	if g.settled >= g.handed {
