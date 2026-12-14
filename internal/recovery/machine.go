@@ -239,6 +239,7 @@ type machineCounters struct {
 	unknownProducers   int
 	eventRequested     int
 	eventRefused       int
+	eventNoReceiver    int // of eventRefused, the refusals because no session receives the event
 	eventExpired       int
 	eventAbandoned     int
 	// resets are the resets the transport made; resetRequestsFailed the resets
@@ -2908,7 +2909,8 @@ func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool)
 		// nobody could receive what it sends, or its snapshot_complete: refused before any
 		// request, and nothing is tracked or counted against the producer's slots
 		m.counters.eventRefused++
-		if n := m.counters.eventRefused; n == 1 || n%1000 == 0 {
+		m.counters.eventNoReceiver++
+		if n := m.counters.eventNoReceiver; n == 1 || n%1000 == 0 {
 			m.log.Warnf("Event recovery of %s of producer %d not accepted: no session receives it, %d refused so far", eventID.ToString(), producerID, n)
 		} else {
 			m.log.Debugf("Event recovery of %s of producer %d not accepted: no session receives it", eventID.ToString(), producerID)

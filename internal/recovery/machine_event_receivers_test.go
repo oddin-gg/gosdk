@@ -383,3 +383,54 @@ func TestEventReceivers_TrafficOfAMemberRefreshesTheDeadline(t *testing.T) {
 	f.advance(2 * time.Second)
 	f.expectNotEnded(id)
 }
+
+func (f *feed) warnsOf(sub string) int {
+	n := 0
+	for _, l := range f.logs.take() {
+		if strings.HasPrefix(l, "WARN") && strings.Contains(l, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+// The first no-receiver refusal is warned of, whatever refused before it for another cause.
+func TestEventReceivers_FirstNoReceiverRefusalWarnsAfterAnotherRefusal(t *testing.T) {
+	f := bothSessions(t)
+	f.connectionDown()
+	if _, err := f.askEvent(live, 1, false); !errors.Is(err, errEventRecoveryConnectionDown) {
+		t.Fatalf("setup: %v", err)
+	}
+	f.m.connectionUp()
+	f.logs.take()
+	if _, err := f.askEvent(live, 9, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("err = %v", err)
+	}
+	expect(t, f.warnsOf("no session receives it"), 1, "warnings for the first no-receiver refusal")
+	expect(t, f.m.counters.eventNoReceiver, 1, "no-receiver refusals")
+	expect(t, f.m.counters.eventRefused, 2, "refusals of every cause")
+}
+
+// A refusal of another cause after a no-receiver refusal neither takes the no-receiver
+// warning slot nor changes the count its text carries.
+func TestEventReceivers_OtherRefusalDoesNotTakeTheNoReceiverWarningSlot(t *testing.T) {
+	f := bothSessions(t)
+	f.logs.take()
+	if _, err := f.askEvent(live, 9, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("err = %v", err)
+	}
+	expect(t, f.warnsOf("no session receives it"), 1, "warnings for the first no-receiver refusal")
+	f.connectionDown()
+	for n := 1; n <= 3; n++ {
+		if _, err := f.askEvent(live, n, false); !errors.Is(err, errEventRecoveryConnectionDown) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	f.m.connectionUp()
+	if _, err := f.askEvent(live, 9, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("err = %v", err)
+	}
+	expect(t, f.warnsOf("no session receives it"), 0, "warnings for the second no-receiver refusal")
+	expect(t, f.m.counters.eventNoReceiver, 2, "no-receiver refusals")
+	expect(t, f.m.counters.eventRefused, 5, "refusals of every cause")
+}
