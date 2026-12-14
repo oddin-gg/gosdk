@@ -645,6 +645,13 @@ func (c *Client) cleanupOne(
 				err error
 			}
 			res := make(chan opened, 1)
+			closeLate := func() { // a late channel is closed, not leaked
+				go func() {
+					if r := <-res; r.ch != nil {
+						_ = r.ch.Close()
+					}
+				}()
+			}
 			go func() {
 				o, err := job.open(job.conn)
 				res <- opened{o, err}
@@ -659,15 +666,12 @@ func (c *Client) cleanupOne(
 				}
 				*ch, *chConn = r.ch, job.conn
 			case <-timer.C:
-				go func() { // a late channel is closed, not leaked
-					if r := <-res; r.ch != nil {
-						_ = r.ch.Close()
-					}
-				}()
+				closeLate()
 				c.logger.Warn("feed: opening a channel to delete the queue of a failed subscription setup timed out")
 				return
 			case <-stop:
 				timer.Stop()
+				closeLate()
 				return
 			}
 		}

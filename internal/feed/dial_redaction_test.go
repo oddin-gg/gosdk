@@ -732,6 +732,12 @@ func TestCreateChannelErrorsAreRedacted(t *testing.T) {
 			var logs bytes.Buffer
 			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
 			c.conn.Store(&amqp.Connection{})
+			t.Cleanup(func() { // ends the cleanup worker a failed setup starts
+				c.conn.Store(nil)
+				if err := c.Close(context.Background()); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			})
 			setup(c)
 			_, _, err := c.CreateChannel(t.Context(), []string{"k"}, "ex", 5)
 			if err == nil {
