@@ -259,7 +259,9 @@ sub, err := client.Subscribe(ctx,
 )
 if err != nil { return err }
 
+consumed := make(chan struct{}) // closed when the consumer has read everything
 go func() {
+    defer close(consumed)
     // types.SessionMessage is a tagged union (v2.25 reshape) — the
     // pre-v2 `msg.Message.(type)` switch is gone. Exactly one of the
     // embedded variant fields is non-nil per parsed message.

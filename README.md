@@ -146,8 +146,11 @@ The full option list is in [config.go](config.go).
   subscription you no longer need while the client goes on; it is not a
   step of the shutdown. If you still want a drain of a subscription before
   exit (`sub.Close` returns once your consumer has read everything it
-  admitted), the trade-off is that point: persist a point you took before the
-  first `sub.Close`, not one read after it.
+  admitted), the trade-off is that point: a point read after it can be ahead
+  of what that subscription missed, and a point you took before it is no safe
+  substitute either, because a gap that opens later (a queue lost while the
+  drain runs) can still move the point back past it. Track your own
+  processing checkpoint if you need that guarantee.
 
 ### Catalog API
 

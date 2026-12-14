@@ -55,8 +55,11 @@ type Producer interface {
 	//
 	// The SDK acks a message when it enters the subscription's buffer, and the
 	// point counts it from then on, whether or not the client has read it. After
-	// a Client.Close whose consumers read what the subscriptions had admitted, resuming from the
-	// point (pass it to SetProducerRecoveryFromTimestamp) misses nothing. When
+	// a Client.Close that completed (it returned nil: the recovery has stopped
+	// and every subscription has ended) and whose consumers read what the
+	// subscriptions had admitted, resuming from the point (pass it to
+	// SetProducerRecoveryFromTimestamp) misses nothing. A Close that returned an
+	// error or timed out has not frozen the point for good. When
 	// the process ends before the client has read them, the messages still in a subscription's
 	// buffer are lost, and the point does not cover them: they lie before it.
 	// Client.Close freezes the point before it closes the subscriptions, so the

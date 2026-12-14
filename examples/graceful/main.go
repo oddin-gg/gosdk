@@ -87,11 +87,27 @@ func main() {
 		log.Println("consumer did not read everything within the deadline")
 	}
 
-	if subErr := sub.Err(); subErr != nil && !errors.Is(subErr, context.Canceled) && !errors.Is(subErr, gosdk.ErrAlreadyClosed) {
+	if subErr := sub.Err(); subErr != nil && !expectedAtClose(subErr) {
 		log.Printf("subscription terminated abruptly: %v", subErr)
 	} else {
 		log.Println("subscription closed with the client")
 	}
+}
+
+// expectedAtClose reports whether err is only what a client close leaves in
+// sub.Err(): ErrAlreadyClosed or a cancellation. Terminal errors can be joined
+// (errors.Join), and errors.Is would hide a genuine failure joined with the
+// sentinel, so every joined part must be expected on its own.
+func expectedAtClose(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range joined.Unwrap() {
+			if !expectedAtClose(e) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, gosdk.ErrAlreadyClosed)
 }
 
 func handle(msg types.SessionMessage) {

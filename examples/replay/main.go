@@ -108,9 +108,17 @@ func main() {
 		log.Printf("stop+clear: %v", err)
 	}
 
-	// Shut down with client.Close, which freezes the resume point before it
-	// closes the subscription. What the subscription admitted stays readable,
-	// so wait (bounded) for the consumer to read it; Messages() then closes.
+	// A replay subscription has no resume point to protect (it does not take
+	// part in the feed recovery), so drain it gracefully: Close returns once
+	// the consumer has read everything the subscription admitted, and a
+	// delivery still being decoded finishes first. Only then close the client.
+	// A live subscription is shut down with client.Close alone instead; see
+	// examples/graceful.
+	subCtx2, cancelSub2 := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := sub.Close(subCtx2); err != nil {
+		log.Printf("subscription close: %v", err)
+	}
+	cancelSub2()
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
 	_ = c.Close(closeCtx)
 	cancelClose()
