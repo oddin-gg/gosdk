@@ -401,9 +401,18 @@ the previous status you saw.
 ### Recovery
 
 ```go
+// A subscription that can receive the event must be open first, or the call
+// is refused with ErrNoEventReceiver (Connect alone opens none).
+sub, err := client.Subscribe(ctx, gosdk.WithSpecificEvents(eventURN))
+if err != nil {
+    return err
+}
+defer sub.Close(ctx)
+go func() { for range sub.Messages() { /* handle */ } }()
+
 handle, err := client.RecoverEventOdds(ctx, producerID, eventURN)
 if err != nil {
-    return err // recovery was not accepted; handle is nil
+    return err // recovery was not accepted (errors.Is(err, gosdk.ErrNoEventReceiver) when no subscription can receive the event); handle is nil
 }
 <-handle.Done()
 res := handle.Result()
