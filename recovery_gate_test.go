@@ -219,3 +219,42 @@ func TestRecoveryGate_RawNotAdmittedLeavesTheSnapshotCompleteUnackedAndUnsettled
 		t.Fatalf("settlements = %d, acks = %d, want 0 and 0", n, acks)
 	}
 }
+
+// holdProcessedProcessor blocks the fact that a message is processed, which the message's
+// settlement tells to the recovery first, until the test lets it go.
+type holdProcessedProcessor struct {
+	*factLog
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p holdProcessedProcessor) OnMessageProcessed(s uuid.UUID, prod int, generated time.Time, taken recovery.Stamp, gen uint64, req int) {
+	close(p.entered)
+	<-p.release
+	p.factLog.OnMessageProcessed(s, prod, generated, taken, gen, req)
+}
+
+// The settlement of a snapshot_complete follows the processed fact of the message before it:
+// while that fact is still being told, the gate has not let the settlement go.
+func TestRecoveryGate_TheSettlementWaitsForTheProcessedFactOfTheMessageBeforeIt(t *testing.T) {
+	l := &factLog{}
+	o := factSession(l, &stepClock{})
+	p := holdProcessedProcessor{factLog: l, entered: make(chan struct{}), release: make(chan struct{})}
+	o.recoveryMessageProcessor = p
+	req := 7
+	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
+	o.processFeedMessage(t.Context(), &types.FeedMessage{Message: snapshotCompleteMsg(req)}, types.AllMessageInterest, nil, false, nil, 0, 1)
+	done := make(chan struct{})
+	go func() { // the pump settles the message
+		defer close(done)
+		(<-o.msgCh).settled()
+	}()
+	<-p.entered // the processed fact is being told, and held
+	notesDrained(t, o)
+	if n := len(l.of("snapshot-settled")); n != 0 {
+		t.Fatalf("%d settlements while the processed fact of the message before it is still being told, want 0", n)
+	}
+	close(p.release)
+	<-done
+	waitFor(t, func() bool { return len(l.of("snapshot-settled")) == 1 }, "the settlement once the fact is told")
+}
