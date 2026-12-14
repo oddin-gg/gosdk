@@ -2711,9 +2711,11 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // externally and want recovery to resume from a specific point on next connect.
 // Before Connect the zero time clears a start set earlier (a full snapshot); after
 // Connect it does nothing. After Connect, until the producer has completed a first
-// recovery, the start replaces the one set before Connect, earlier or later (a
-// recovery already in flight keeps what it asked for and one more is asked for from
-// the new start); once the producer has a point of its own, an earlier start lowers
+// recovery, the start replaces the one set before Connect, earlier or later, for a
+// recovery not asked yet (a recovery already in flight keeps what it asked for and one
+// more is asked for from the new start). A full snapshot already asked and not
+// completed is not cancelled by it: it is asked again until one completes, so a start
+// set after Connect never skips what a session still misses; once the producer has a point of its own, an earlier start lowers
 // where the next recovery starts and opens no recovery by itself, and a later one is
 // ignored, with a warning.
 //

@@ -492,7 +492,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   and a value the client sets after `Connect` replaces it, whether it is earlier or
   later (a value the seed already has does nothing; a lane whose queue was lost starts
   from the lost queue's checkpoint if that is earlier; a recovery already in flight
-  keeps what it asked for, and one more is asked for from the new value). A start
+  keeps what it asked for, and one more is asked for from the new value). A full
+  snapshot already asked and not completed is never cancelled by it: it is asked again
+  until one completes, so a start set after `Connect` costs one more full snapshot at
+  most and skips nothing a session still misses. A start
   ahead of the producer's clock is taken as the producer's now, read when a
   subscription takes it, and the producer's first alive lowers what a subscription
   took before its clock was known to it, so a start in the future is never kept as a

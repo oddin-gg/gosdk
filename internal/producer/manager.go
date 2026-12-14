@@ -483,7 +483,8 @@ const recoveryFromMaxSkew = time.Minute
 // SetProducerRecoveryFromTimestamp sets the start the client wants recovery to
 // resume from. Before the recovery machine is opened it is the seed of the first
 // recovery, and the zero time clears it. Once it is opened, the machine is told: the
-// start replaces the seed of a producer that has not completed a first recovery, and
+// start replaces the seed of a producer that has not completed a first recovery (never a
+// full snapshot already asked and not completed, which stays owed), and
 // lowers the start of the next recovery of one that has, if it is earlier than the
 // resume point; the zero time does nothing.
 func (m *Manager) SetProducerRecoveryFromTimestamp(ctx context.Context, id int, timestamp time.Time) error {

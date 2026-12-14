@@ -348,10 +348,10 @@ func TestFullSnapshotAgain_NoTraceOnceNothingIsMissing(t *testing.T) {
 	}
 }
 
-// A full snapshot in flight is given up or completes while a gap that it covered was joined with a
-// start after it (a client's rewind): the client's start replaces the cold start's full snapshot,
-// so either way the rest asks a timed start.
-func TestFullSnapshotAgain_ClientStartOverTheColdFullAsksATimedStartWhetherItIsGivenUpOrCompletes(t *testing.T) {
+// A full snapshot in flight is given up while a gap that it covered was joined with a start
+// after it (a client's rewind): the rest asks again as a full snapshot only if the recovery is
+// given up, and a timed start once it completes.
+func TestFullSnapshotAgain_RenumberedGapAsksFullOnlyIfTheRecoveryIsGivenUp(t *testing.T) {
 	for _, giveUp := range []bool{false, true} {
 		f := newFeed(t)
 		f.open(1, all)
@@ -360,21 +360,14 @@ func TestFullSnapshotAgain_ClientStartOverTheColdFullAsksATimedStartWhetherItIsG
 		first := f.lastSnapshot(live)
 		f.clock.advance(time.Second)
 		f.live(1, live, 0)
-		start := f.now().Add(-time.Second)
-		f.m.rewind(live, start, f.stamp())
-		if a := f.m.byID[live].active; a == nil || a.requestID != first.requestID || !a.after.IsZero() {
-			t.Fatalf("setup: the full snapshot is not the one in flight before the end (%+v)", a)
-		}
+		f.m.rewind(live, f.now().Add(-time.Second), f.stamp())
 		if giveUp {
 			f.lost(1)
 			f.reopened(1)
 			f.alive(live)
 			next := f.lastSnapshot(live)
-			if next.after.IsZero() {
-				t.Errorf("given up: the client's start replaces the cold start's full snapshot, want a start")
-			}
-			if got, ok := f.resume(live); !ok || !got.Equal(start) {
-				t.Errorf("given up: the resume point is %s (%v), want the client's start %s", fmtTime(got), ok, fmtTime(start))
+			if !next.after.IsZero() {
+				t.Errorf("given up: want a full snapshot, got %s", fmtTime(next.after))
 			}
 			continue
 		}
@@ -653,9 +646,9 @@ func TestFullSnapshotAgain_UnsubscribedAliveBeforeAcceptanceLeavesNoStaleZero(t 
 }
 
 // The first full snapshot timed out (its lane's gap asks it again) and its retry is in flight
-// when the client sets a timed start: that start replaces the zero the timeout gave the gap, so
-// the retry that completes and the retry given up both leave a timed start to ask.
-func TestFullSnapshotAgain_ClientStartOverTheTimedOutColdFullsRetryLeavesATimedStartWhetherItCompletesOrIsGivenUp(t *testing.T) {
+// when the client sets a timed start: the retry that completes closes the zero it stood for,
+// and the rest asks a timed start; the retry given up asks the full snapshot again.
+func TestFullSnapshotAgain_RenumberedGapDropsTheZeroOfTheRetryThatCompletes(t *testing.T) {
 	for _, giveUp := range []bool{false, true} {
 		f := newFeed(t)
 		f.open(1, all)
@@ -682,8 +675,8 @@ func TestFullSnapshotAgain_ClientStartOverTheTimedOutColdFullsRetryLeavesATimedS
 			f.complete(retry, 1)
 		}
 		next := askedAfter(t, f, live, retry)
-		if next.after.IsZero() {
-			t.Errorf("given up %v: the request after the retry is a full snapshot", giveUp)
+		if giveUp != next.after.IsZero() {
+			t.Errorf("given up %v: the request after the retry is a start %s", giveUp, fmtTime(next.after))
 		}
 	}
 }
