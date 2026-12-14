@@ -696,8 +696,9 @@ func (f failingChannel) Consume(string, string, bool, bool, bool, bool, amqp.Tab
 	return nil, f.consumeErr
 }
 
-func (f failingChannel) Close() error             { return nil }
-func (f failingChannel) Qos(int, int, bool) error { return f.qosErr }
+func (f failingChannel) QueueDelete(string, bool, bool, bool) (int, error) { return 0, nil }
+func (f failingChannel) Close() error                                      { return nil }
+func (f failingChannel) Qos(int, int, bool) error                          { return f.qosErr }
 func (f failingChannel) QueueDeclare(string, bool, bool, bool, bool, amqp.Table) (amqp.Queue, error) {
 	return amqp.Queue{Name: "q"}, f.declareErr
 }

@@ -119,6 +119,8 @@ type Client struct {
 	// Tests replace them to play a broker.
 	openChannel func(conn *amqp.Connection) (brokerChannel, error)
 	notifyClose func(conn *amqp.Connection, ch chan *amqp.Error) chan *amqp.Error
+	// cleanupTimeout overrides queueCleanupTimeout when positive (tests).
+	cleanupTimeout time.Duration
 }
 
 // brokerChannel is the channel surface CreateChannel uses to set up a
@@ -129,7 +131,12 @@ type brokerChannel interface {
 	QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error)
 	QueueBind(name, key, exchange string, noWait bool, args amqp.Table) error
 	Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error)
+	QueueDelete(name string, ifUnused, ifEmpty, noWait bool) (int, error)
 }
+
+// queueCleanupTimeout bounds the deletion of a queue a failed setup declared,
+// so a stalled broker never holds the setup's outcome past this.
+const queueCleanupTimeout = 3 * time.Second
 
 // openResult is one Open attempt's outcome record — see openAttempt.
 type openResult struct {
@@ -421,7 +428,11 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 	}
 	setupCh := make(chan setupResult, 1)
 	go func() {
+		declared := ""
 		fail := func(step string, err error) {
+			if declared != "" {
+				c.deleteAbandonedQueue(conn, channel, openChannel, declared)
+			}
 			_ = channel.Close() // best-effort; may itself park until conn teardown
 			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, c.safeError(err))}
 		}
@@ -436,6 +447,7 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 			fail("declare queue", err)
 			return
 		}
+		declared = queue.Name
 		for _, routingKey := range routingKeys {
 			if err := channel.QueueBind(queue.Name, routingKey, exchangeName, false, nil); err != nil {
 				fail(fmt.Sprintf("bind %q", routingKey), err)
@@ -481,6 +493,52 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 			<-setupCh
 		}()
 		return nil, nil, fmt.Errorf("feed: create channel: %w", ctx.Err())
+	}
+}
+
+// deleteAbandonedQueue deletes a queue that a failed setup declared. An
+// exclusive queue without a consumer outlives its channel for as long as the
+// shared connection lives (auto-delete only fires after a consumer existed),
+// and it keeps collecting the messages of the keys already bound. It first
+// tries the setup channel; if that is closed (the broker closes a channel on
+// the error that failed the setup) it opens a short-lived one on the same
+// connection. The wait is bounded by queueCleanupTimeout; a failed or timed
+// out cleanup is logged, never returned.
+func (c *Client) deleteAbandonedQueue(
+	conn *amqp.Connection,
+	channel brokerChannel,
+	openChannel func(*amqp.Connection) (brokerChannel, error),
+	name string,
+) {
+	done := make(chan error, 1)
+	go func() {
+		_, err := channel.QueueDelete(name, false, false, false)
+		if err == nil {
+			done <- nil
+			return
+		}
+		fresh, openErr := openChannel(conn)
+		if openErr != nil {
+			done <- openErr
+			return
+		}
+		_, err = fresh.QueueDelete(name, false, false, false)
+		_ = fresh.Close()
+		done <- err
+	}()
+	limit := queueCleanupTimeout
+	if c.cleanupTimeout > 0 {
+		limit = c.cleanupTimeout
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			c.logger.WithField("error", c.safeError(err).Error()).Warn("feed: could not delete the queue of a failed subscription setup")
+		}
+	case <-timer.C:
+		c.logger.Warn("feed: deleting the queue of a failed subscription setup timed out")
 	}
 }
 
