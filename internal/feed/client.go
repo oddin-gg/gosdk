@@ -440,12 +440,14 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 				warn = c.deleteAbandonedQueue(conn, channel, openChannel, declared)
 			}
 			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, c.safeError(err))}
-			// Only after the outcome is delivered: the logger is user code
-			// and Close waits for the broker; neither may hold the setup.
+			// Only after the outcome is delivered: Close waits for the
+			// broker and the logger is user code; neither may hold the
+			// setup. The channel goes first so a blocking logger cannot
+			// keep it open.
+			_ = channel.Close() // best-effort; may itself park until conn teardown
 			if warn != nil {
 				warn()
 			}
-			_ = channel.Close() // best-effort; may itself park until conn teardown
 		}
 		if prefetch > 0 {
 			if err := channel.Qos(prefetch, 0, false); err != nil {
@@ -537,19 +539,24 @@ func (c *Client) deleteAbandonedQueue(
 	}
 	done := make(chan error, 1)
 	go func() {
-		defer c.cleanupBusy.Store(false)
+		// The flag guards the wait for the broker's answer to the delete,
+		// nothing after it: it is released as soon as the outcome is known,
+		// before the fresh channel is closed (that Close may park).
 		_, err := channel.QueueDelete(name, false, false, false)
 		if err == nil {
+			c.cleanupBusy.Store(false)
 			done <- nil
 			return
 		}
 		fresh, openErr := openChannel(conn)
 		if openErr != nil {
+			c.cleanupBusy.Store(false)
 			done <- openErr
 			return
 		}
 		_, err = fresh.QueueDelete(name, false, false, false)
-		done <- err // the outcome first: Close waits for the broker
+		c.cleanupBusy.Store(false)
+		done <- err // the outcome before Close, which waits for the broker
 		_ = fresh.Close()
 	}()
 	limit := queueCleanupTimeout

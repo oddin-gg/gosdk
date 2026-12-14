@@ -71,6 +71,7 @@ type cleanupChannel struct {
 	brokerChannel
 	b      *cleanupBroker
 	closed bool
+	closes int // Close calls, which the broker's own closing does not count
 	binds  int
 	fresh  bool // opened for the cleanup, not the setup
 }
@@ -103,6 +104,7 @@ func (c *cleanupChannel) Close() error {
 	}
 	c.b.mu.Lock()
 	c.closed = true
+	c.closes++
 	c.b.mu.Unlock()
 	return nil
 }
@@ -638,4 +640,112 @@ func TestRepeatedFailuresDoNotAccumulateCleanups(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no cleanup ran after the parked one ended")
 	}
+}
+
+func waitBusyFalse(t *testing.T, c *Client) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for c.cleanupBusy.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("cleanupBusy never released")
+		}
+		runtime.Gosched()
+	}
+}
+
+// the first delete lands through a fresh channel and its outcome is
+// delivered, but the fresh channel's Close parks. No delete is parked any
+// more, yet cleanupBusy stays set, so the next failed setup's queue stays.
+func TestCleanupFlagReleasedBeforeFreshChannelClose(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	b.closeOnFailure = true
+	b.closeHangFresh = make(chan struct{})
+	t.Cleanup(func() { close(b.closeHangFresh) })
+	c, _ := cleanupClient(t, b)
+	if _, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0); err == nil {
+		t.Fatal("A succeeded")
+	}
+	<-b.deletes // A's queue deleted via fresh channel
+	b.mu.Lock()
+	b.channels = nil
+	b.mu.Unlock()
+	if _, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0); err == nil {
+		t.Fatal("B succeeded")
+	}
+	// B's cleanup (if any) would run on its setup channel, which is closed.
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) && len(b.live()) != 0 {
+		runtime.Gosched()
+	}
+	noQueueLeft(t, b)
+}
+
+// cleanupBusy is released when the fresh channel cannot be opened.
+func TestCleanupFlagReleasedWhenFreshOpenFails(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	b.closeOnFailure = true
+	b.openFreshErr = errors.New("no channel")
+	c, logs := cleanupClient(t, b)
+	_, _, _ = c.CreateChannel(t.Context(), []string{"a"}, "ex", 0)
+	logs.waitFor(t, "could not delete")
+	waitBusyFalse(t, c)
+}
+
+// released after a timeout once the parked delete ends.
+func TestCleanupFlagReleasedAfterTimeout(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	b.deleteHang = make(chan struct{})
+	c, logs := cleanupClient(t, b)
+	c.cleanupTimeout = 50 * time.Millisecond
+	_, _, _ = c.CreateChannel(t.Context(), []string{"a"}, "ex", 0)
+	logs.waitFor(t, "timed out")
+	if !c.cleanupBusy.Load() {
+		t.Fatal("expected busy while parked")
+	}
+	close(b.deleteHang)
+	waitBusyFalse(t, c)
+}
+
+// ctx-cancelled setup path also releases the flag.
+func TestCleanupFlagReleasedAfterCancelledSetup(t *testing.T) {
+	b := newCleanupBroker()
+	b.blockBindAt = 1
+	b.gate = make(chan struct{})
+	b.bindParked = make(chan struct{})
+	c, _ := cleanupClient(t, b)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-b.bindParked; cancel() }()
+	_, _, _ = c.CreateChannel(ctx, []string{"a"}, "ex", 0)
+	close(b.gate)
+	<-b.deletes
+	waitBusyFalse(t, c)
+}
+
+// a logger that blocks on the warning must not keep the failed setup's
+// channel open (its Close runs after the warning).
+func TestBlockingLoggerDoesNotKeepSetupChannelOpen(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	b.closeOnFailure = true
+	b.openFreshErr = errors.New("no channel")
+	w := &blockingWriter{release: make(chan struct{}), hit: make(chan struct{})}
+	t.Cleanup(func() { close(w.release) })
+	c, _ := cleanupClient(t, b)
+	c.logger = newJSONLogger(w)
+	_, _, _ = c.CreateChannel(t.Context(), []string{"a"}, "ex", 0)
+	<-w.hit
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		b.mu.Lock()
+		cl := b.channels[0].closes > 0
+		b.mu.Unlock()
+		if cl {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatal("setup channel Close never ran while the logger was blocked")
 }
