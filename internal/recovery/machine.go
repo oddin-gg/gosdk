@@ -349,6 +349,8 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) *lane {
 	if !m.started {
 		return l
 	}
+	// a session that opens while a full snapshot is in flight is not awaited by it
+	l.missedFull = t.active != nil && t.active.after.IsZero()
 	if !t.everRecovered {
 		l.gap = m.openGap(nil, m.seedAt(t, openedAt), false, causeSessionOpened)
 		l.checkpoint = l.gap.from
@@ -940,10 +942,7 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	// still inside the window, as for a recovery the session dropped
 	var asked starts
 	if t := m.byID[l.producer]; t != nil {
-		asked = m.heldAsked(t, s, l, start)
-	}
-	if l.lateSet {
-		asked = asked.withAll(l.lateAsked)
+		asked = m.laneHeldAsked(t, s, l, start)
 	}
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.gap.asked = l.gap.asked.withAll(asked)
@@ -1015,12 +1014,28 @@ func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) start
 	}
 	for _, j := range l.jumps {
 		for _, at := range j.asked {
-			if at.After(from) {
+			if at.IsZero() || at.After(from) {
 				asked = asked.with(at)
 			}
 		}
 	}
 	return asked
+}
+
+// laneHeldAsked is heldAsked and the starts a late lane keeps (lane.lateAsked).
+func (m *machine) laneHeldAsked(t *track, s *session, l *lane, from time.Time) starts {
+	asked := m.heldAsked(t, s, l, from)
+	if l.lateSet {
+		asked = asked.withAll(l.lateAsked)
+	}
+	return asked
+}
+
+// holdsFullSnapshot says what a reset of the session would drop of the producer may be a full
+// snapshot's, which any checkpoint is inside: the window holds all of it, so the net may reset
+// whatever the checkpoint, and the recovery that asks again is a full snapshot (after).
+func (m *machine) holdsFullSnapshot(t *track, s *session, l *lane) bool {
+	return l.missedFull || m.laneHeldAsked(t, s, l, m.dropStart(s, l)).fullSnapshot()
 }
 
 // lateOverRecovery says the recovery a has ended, completed or not: a lane late meanwhile may
@@ -1995,6 +2010,13 @@ func (m *machine) uncover(t *track, g *gap, was time.Time) {
 // asked from the window's edge as it is then would skip what lies between.
 func (m *machine) renumbering(t *track, g *gap) {
 	if a := t.active; a != nil && g != nil && g.seq <= a.covers {
+		if a.after.IsZero() {
+			// a full snapshot that completes closes what it covers of the gap, and the rest
+			// asks a timed start: the zero is kept only if the recovery is given up
+			// (askedAgainFrom)
+			g.renumberedFrom = a
+			return
+		}
 		g.asked = g.asked.with(a.after)
 	}
 }
@@ -2287,6 +2309,9 @@ func (m *machine) oldestGap(t *track) time.Time {
 // the safety net judges the recovery's start by (netAfter), so the margin makes none of its
 // checks less cautious.
 func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time) {
+	if m.asksFullSnapshot(t) {
+		return time.Time{}, time.Time{}
+	}
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 || oldestGap.IsZero() {
 		after = m.capped(t, oldestGap)
@@ -2312,6 +2337,23 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		after = earlierOf(after, at)
 	}
 	return after, low
+}
+
+// asksFullSnapshot says a gap of the producer, its own, the rewind's or a lane's, asks for a
+// recovery that was a full snapshot again (gap.asked): a timed start cannot give what the
+// full snapshot carried, state older than the start, so that session would miss it. The gap's
+// own start stays where it is: the resume point is the earliest outstanding timestamp, never
+// the zero time because of this.
+func (m *machine) asksFullSnapshot(t *track) bool {
+	if t.gap != nil && t.gap.asked.fullSnapshot() || t.rewind != nil && t.rewind.asked.fullSnapshot() {
+		return true
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.gap != nil && (l.gap.asked.fullSnapshot() || l.missedFull) {
+			return true
+		}
+	}
+	return false
 }
 
 // earliestInWindow is the earliest time at or after low among the starts of the producer's
@@ -2603,6 +2645,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			l.hasLoss = false
 		}
 		if a.seen[s.id] {
+			l.missedFull = false
 			// the snapshot is as of the request, and what came after was in the queue before it
 			l.jump(mono, a.after, a.after.After(a.netAfter))
 			l.checkpoint = laterOf(l.checkpoint, a.asOf)
@@ -2765,15 +2808,16 @@ func (m *machine) giveUp(t *track, mono time.Duration, reason string, lost bool)
 // what lies between its start and the edge. Before the recovery is ended, and before an alive
 // or the silence opens the producer's gap anew, past what the recovery covers.
 func (m *machine) askedAgainFrom(t *track, a *active) {
-	if t.gap != nil && t.gap.seq <= a.covers {
-		t.gap.asked = t.gap.asked.with(a.after)
+	again := func(g *gap) {
+		if g != nil && (g.seq <= a.covers || g.renumberedFrom == a) {
+			g.asked = g.asked.with(a.after)
+		}
 	}
-	if t.rewind != nil && t.rewind.seq <= a.covers {
-		t.rewind.asked = t.rewind.asked.with(a.after)
-	}
+	again(t.gap)
+	again(t.rewind)
 	for _, s := range m.sessions {
-		if l := s.lane(t.id); l != nil && l.gap != nil && l.gap.seq <= a.covers {
-			l.gap.asked = l.gap.asked.with(a.after)
+		if l := s.lane(t.id); l != nil {
+			again(l.gap)
 		}
 	}
 }
@@ -3619,6 +3663,9 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 		l := s.lane(other.id)
 		// from where the lane may have lost messages while it was late, when it was
 		l.gap = m.openGap(l.gap, l.start(), true, causeSafetyNetReset)
+		// what the reset drops carries the recoveries the queue may hold: the one before it
+		// asks for them as the one after does (loseLane)
+		l.gap.asked = l.gap.asked.withAll(m.laneHeldAsked(other, s, l, l.start()))
 	}
 	m.resetSeq++
 	p := &pendingReset{
@@ -3705,6 +3752,9 @@ func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int
 			continue
 		}
 		t := m.byID[l.producer]
+		if m.holdsFullSnapshot(t, s, l) {
+			continue
+		}
 		if start, ok := m.windowStart(t); ok && from.Before(start.Add(resetReserve(t))) {
 			return l.producer, true
 		}
@@ -4715,6 +4765,11 @@ type lane struct {
 	// those that end while it is kept (lateOverRecovery), and those of a gap it takes back.
 	// Every gap the late start goes into takes them (gap.asked); they are cleared with it.
 	lateAsked starts
+	// missedFull says the session opened while a full snapshot of the producer was in flight
+	// that did not wait for it: it never sees that snapshot, and what it misses of it, state
+	// older than any timed start, only a full snapshot gives. Every gap of the lane asks for
+	// one (asksFullSnapshot) until the session has seen a snapshot_complete.
+	missedFull bool
 	// genuine says a delivery of the spell waited longer than the limit with the time the
 	// session spent on replayed messages taken out (see replayTime), or a quiet spell
 	// outlasted the limit so: the queue was behind on its own, and may have dropped what a
@@ -4878,6 +4933,11 @@ type gap struct {
 	// clamped to the window's edge as it is then, it would skip the start of what that
 	// recovery sent.
 	asked starts
+	// renumberedFrom is the full snapshot in flight that covered the gap when it was joined
+	// with another start and renumbered (renumbering): the part it covered is closed when it
+	// completes, and the rest asks a timed start. Asked again as a full snapshot only if it is
+	// given up (askedAgainFrom).
+	renumberedFrom *active
 }
 
 // starts are where recoveries asked from (active.after), each on its own, ascending: a
@@ -4891,12 +4951,10 @@ type starts []time.Time
 // but for a flood.
 const maxStarts = 8
 
-// with is the starts and at; a full snapshot's start, the zero time, adds nothing: its
-// recovery asked for everything the window holds.
+// with is the starts and at. A full snapshot's start, the zero time, is kept and is the
+// earliest of all: a gap that has it asks for a full snapshot again (fullSnapshot), however
+// many timed starts come after, and the memory never forgets it.
 func (ss starts) with(at time.Time) starts {
-	if at.IsZero() {
-		return ss
-	}
 	i, found := slices.BinarySearchFunc(ss, at, time.Time.Compare)
 	if found {
 		return ss
@@ -4906,9 +4964,20 @@ func (ss starts) with(at time.Time) starts {
 	all = append(all, at)
 	all = append(all, ss[i:]...)
 	if len(all) > maxStarts {
-		all = all[len(all)-maxStarts:]
+		// past the limit the earliest timed start goes, as it leaves the window first; the
+		// zero time stays
+		drop := 0
+		if all.fullSnapshot() {
+			drop = 1
+		}
+		all = slices.Delete(all, drop, drop+1)
 	}
 	return all
+}
+
+// fullSnapshot says one of the starts is a full snapshot's.
+func (ss starts) fullSnapshot() bool {
+	return len(ss) > 0 && ss[0].IsZero()
 }
 
 // withAll is the starts and every one of more.
@@ -4922,7 +4991,7 @@ func (ss starts) withAll(more starts) starts {
 // earliestFrom is the earliest start at or after floor, and whether there is one.
 func (ss starts) earliestFrom(floor time.Time) (time.Time, bool) {
 	for _, at := range ss {
-		if !at.Before(floor) {
+		if !at.IsZero() && !at.Before(floor) {
 			return at, true
 		}
 	}
