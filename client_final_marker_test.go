@@ -100,6 +100,13 @@ func finalMarkerHarnessMarkers(t *testing.T, buffer int, timeout time.Duration, 
 	c.opening = map[uuid.UUID]*Subscription{harnessSession: sub}
 	c.wg.Add(1)
 	go c.pumpSubscription(sub)
+	// the pump ends with the test: one blocked on a full Messages() would run on, up to the
+	// shutdown budget, into the next test that sets slowConsumerWarnInterval
+	t.Cleanup(func() {
+		if !sub.stopPump() {
+			t.Error("the pump did not stop at the end of the test")
+		}
+	})
 	return o, a, c, sub
 }
 
