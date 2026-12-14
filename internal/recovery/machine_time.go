@@ -308,7 +308,7 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 	l.jumps = slices.DeleteFunc(slices.Clone(kept), func(j jump) bool { return j.at <= at })
 	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(at)), at, genuine)
 	l.jumps = kept
-	l.lateAsked = l.lateAsked.withAll(jumped.asked)
+	l.lateAsked = m.askedWithAll(t, l.lateAsked, jumped.asked)
 }
 
 // sampleAtClose is a sample the actor still held as it closed, not handled: a late live
@@ -361,7 +361,7 @@ func (m *machine) readSample(f fact, final bool) (stale bool) {
 	if !fresh || t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
 		jumped := l.jumpedBy(taken.mono)
 		m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
-		l.lateAsked = l.lateAsked.withAll(jumped.asked)
+		l.lateAsked = m.askedWithAll(t, l.lateAsked, jumped.asked)
 	}
 	return false
 }
@@ -378,7 +378,7 @@ func (m *machine) readSample(f fact, final bool) (stale bool) {
 func (m *machine) lateFound(t *track, s *session, l *lane, from time.Time, at time.Duration, genuine bool) {
 	if g := l.gap; g != nil && g.onlyLate && !(t.active != nil && g.seq <= t.active.covers) {
 		from = earlierOf(from, g.from)
-		l.lateAsked = l.lateAsked.withAll(g.asked)
+		l.lateAsked = m.askedWithAll(t, l.lateAsked, g.asked)
 		l.gap = nil
 		genuine = true
 	}
@@ -387,7 +387,7 @@ func (m *machine) lateFound(t *track, s *session, l *lane, from time.Time, at ti
 	} else {
 		l.lateSet, l.lateFrom = true, from
 	}
-	l.lateAsked = l.lateAsked.withAll(m.heldAsked(t, s, l, l.lateFrom))
+	l.lateAsked = m.askedWithAll(t, l.lateAsked, m.heldAsked(t, s, l, l.lateFrom))
 	l.genuine = l.genuine || genuine
 	l.lateAt = max(l.lateAt, at)
 }
@@ -518,12 +518,12 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 	// the recoveries whose messages the queue's limit may have dropped while the lane was
 	// late: the recovery of the gap asks from no later than the earliest still inside the
 	// window
-	l.gap.asked = l.gap.asked.withAll(l.lateAsked)
+	l.gap.asked = m.askedWithAll(t, l.gap.asked, l.lateAsked)
 	if a := t.active; a != nil {
 		// and the one in flight, asked after the late start was set or last moved: it is in
 		// neither lateAsked nor the gap's asked once the late start is cleared, and the end of
 		// the recovery (lateOverRecovery) finds no late start to keep it in
-		l.gap.asked = l.gap.asked.with(a.after)
+		l.gap.asked = m.askedWith(t, l.gap.asked, a.after)
 	}
 	// where the lateness may have dropped messages from, as for a lost queue: a seed the
 	// client sets later does not move it

@@ -310,3 +310,66 @@ func TestFullAgain_EveryEndOfARenumberedFullSnapshot(t *testing.T) {
 		}
 	}
 }
+
+// A recovered producer, a single timed lane gap whose asked starts alone require a full snapshot
+// (a queue lost over the completion's replay), and a disable and enable of the producer while that
+// full snapshot is in flight renumber the gap: refused, the zero is back and the gap asks it again;
+// completed, the zero is gone. The marker of the renumbering is cleared either way (i13).
+func TestFullAgain_RenumberedLaneGapOfARecoveredProducer(t *testing.T) {
+	for _, end := range []string{"refused", "completed"} {
+		t.Run(end, func(t *testing.T) {
+			f := upWith(t, all)
+			f.advance(time.Second)
+			f.live(1, pre, 0)
+			f.advance(time.Second)
+			// a gap from a time that asks the zero of a full snapshot it was owed
+			tr := f.m.byID[pre]
+			l := f.m.session(sid(1)).lane(pre)
+			l.gap = f.m.openGap(nil, f.now().Add(-time.Second), false, causeSessionOpened)
+			l.gap.asked = starts(nil).with(time.Time{})
+			f.m.markDown(tr, causeSessionOpened)
+			f.m.maybeRequest(tr, f.m.mono())
+			p := f.lastSnapshot(pre)
+			if !p.after.IsZero() || tr.active == nil || tr.active.requestID != p.requestID {
+				t.Fatalf("setup: no full snapshot in flight (%s)", fmtTime(p.after))
+			}
+			if end != "refused" {
+				f.accept(p)
+			}
+			f.advance(time.Second)
+			f.cat.setDisabled(pre, true)
+			f.advance(time.Second)
+			f.cat.setDisabled(pre, false)
+			f.advance(time.Second)
+			g := l.gap
+			if g.renumberedFrom == nil || g.asked.fullSnapshot() {
+				t.Fatalf("setup: the gap is not renumbered with its zero deferred: %+v", g)
+			}
+			if end == "refused" {
+				f.refuse(p)
+			} else {
+				f.complete(p, 1)
+			}
+			if g.renumberedFrom != nil {
+				t.Errorf("%s: the renumbering marker is left", end)
+			}
+			if l.gap != nil && l.gap != g {
+				t.Fatalf("%s: the lane's gap was replaced", end)
+			}
+			switch end {
+			case "refused":
+				if g.asked.fullSnapshot() == false {
+					t.Errorf("refused: the zero is not back: %v", g.asked)
+				}
+				if n := askedAfter(t, f, pre, p); !n.after.IsZero() {
+					t.Errorf("refused: the retry is a start %s, want a full snapshot", fmtTime(n.after))
+				}
+			case "completed":
+				if g.asked.fullSnapshot() {
+					t.Errorf("completed: the zero is left: %v", g.asked)
+				}
+			}
+			checkResume(t, f, pre, end)
+		})
+	}
+}
