@@ -1858,6 +1858,7 @@ func (c *Client) newSubscription(session sdkOddsFeedSession) *Subscription {
 		markerWake:      make(chan struct{}, 1),
 		shutdownTimeout: c.cfg.shutdownTimeout,
 		client:          c,
+		watchTerminal:   c.cfg.recoveryMarkers,
 	}
 }
 
@@ -1956,7 +1957,7 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 	// Only with recovery markers on: they are what a pump can be blocked on while the stream is
 	// open. Without them the pump sees the terminal error when the stream closes, and the
 	// abort of a watcher would drop the delivery the pump holds for a consumer that is late.
-	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok && c.cfg.recoveryMarkers {
+	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok && sub.watchTerminal {
 		go func() {
 			select {
 			case <-t.terminal():

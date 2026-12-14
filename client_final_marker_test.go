@@ -95,6 +95,7 @@ func finalMarkerHarnessMarkers(t *testing.T, buffer int, timeout time.Duration, 
 		id: uuid.New(), messages: make(chan types.SessionMessage, buffer), closed: make(chan struct{}),
 		underlying: &pumpFakeSession{respCh: o.msgCh, of: o}, client: c, pumpDone: make(chan struct{}),
 		pumpStop: make(chan struct{}), markerWake: make(chan struct{}, 1), shutdownTimeout: timeout,
+		watchTerminal: markers,
 	}
 	c.subs[sub.id] = sub
 	c.opening = map[uuid.UUID]*Subscription{harnessSession: sub}
@@ -567,5 +568,16 @@ func TestTerminalError_WithMarkersOffDoesNotDropTheDeliveryThePumpHolds(t *testi
 	}
 	if !errors.Is(sub.Err(), boom) {
 		t.Fatalf("Err() = %v, want the terminal error", sub.Err())
+	}
+}
+
+// The watcher of the terminal error follows the option: a subscription of a client with the
+// markers on has it, one without does not.
+func TestNewSubscription_ArmsTheTerminalWatcherOnlyWithMarkersOn(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		c := &Client{cfg: Config{recoveryMarkers: on}}
+		if got := c.newSubscription(&pumpFakeSession{}).watchTerminal; got != on {
+			t.Fatalf("watchTerminal = %v with the markers %v", got, on)
+		}
 	}
 }

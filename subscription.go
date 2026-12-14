@@ -128,6 +128,9 @@ type Subscription struct {
 	// slowWarnBusy says a slow-consumer warning of this subscription is still in the user's
 	// logger (see Client.warnBusy).
 	slowWarnBusy atomic.Bool
+	// watchTerminal arms the pump's watcher of the session's terminal error: set with the
+	// recovery markers on, set before the pump starts and never changed.
+	watchTerminal bool
 }
 
 // maxPendingMarkers is how many recovery markers may wait for admission to Messages() of one
