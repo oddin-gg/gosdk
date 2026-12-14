@@ -1038,6 +1038,13 @@ go func() {
 state := client.ConnectionState()                     // polling getter
 ```
 
+### Replay subscriptions
+
+`Subscribe(ctx, gosdk.WithReplay())` takes every message of the replay exchange.
+`WithMessageInterest` and `WithSpecificEvents` have no effect on it (an unknown
+message interest is still rejected): choose the events to replay through the replay
+queue API, `client.Replay().AddEvent`.
+
 ### Examples
 
 See [examples/](examples/) for working programs:

@@ -62,6 +62,11 @@ func WithSpecificEvents(events ...types.URN) SubscribeOption {
 // WithReplay marks the subscription as replay-mode (uses the replay
 // exchange and the dummy recovery manager). Equivalent to
 // SessionBuilder.BuildReplay() in the legacy API.
+//
+// A replay subscription takes every message of the replay exchange: it ignores
+// WithMessageInterest and WithSpecificEvents (an unknown message interest is still
+// rejected). Choose the events to replay through the replay queue API
+// (Client.Replay().AddEvent) instead.
 func WithReplay() SubscribeOption { return func(c *subscribeConfig) { c.replay = true } }
 
 // Subscription is the v1.0.0 replacement for OddsFeedSession + the
