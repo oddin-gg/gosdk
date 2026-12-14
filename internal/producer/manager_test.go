@@ -890,6 +890,8 @@ func TestSetProducerRecoveryFromTimestamp_RoundTrips(t *testing.T) {
 	future := time.Now().Add(2 * time.Hour)
 	if err := mgr.SetProducerRecoveryFromTimestamp(t.Context(), 1, future); err == nil {
 		t.Error("expected error for future timestamp")
+	} else if errors.Is(err, ErrRecoveryStartTooOld) {
+		t.Errorf("future timestamp: err = %v, must not match ErrRecoveryStartTooOld", err)
 	}
 	skewed := time.Now().Add(10 * time.Second)
 	if err := mgr.SetProducerRecoveryFromTimestamp(t.Context(), 1, skewed); err != nil {

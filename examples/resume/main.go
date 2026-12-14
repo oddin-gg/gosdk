@@ -66,22 +66,44 @@ func main() {
 	if err != nil {
 		log.Fatalf("subscribe: %v", err)
 	}
+	consumed := make(chan struct{})
 	go func() {
+		defer close(consumed)
 		for range sub.Messages() {
 		}
 	}()
 	log.Println("subscribed")
 
+	// The producer's accessors read its live state, so this handle still
+	// reports the resume point after the client is closed.
+	prod, err := c.Producer(ctx, id)
+	if err != nil {
+		log.Fatalf("producer: %v", err)
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	<-sigCh
 
+	// Shut down with Client.Close: it freezes the resume point before it
+	// closes the subscriptions. Do not close the subscription first: one
+	// that is behind at its close can move the point forward. What the
+	// subscription admitted stays readable, so wait (bounded) until the
+	// consumer above has read Messages() to its end. Persist the point only
+	// after a Close that returned nil: after an error or a timeout the
+	// shutdown may not have finished, and the point is not safe to keep.
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancelClose()
-	if err := sub.Close(closeCtx); err != nil {
-		log.Printf("close subscription: %v", err)
+	closeErr := c.Close(closeCtx)
+	cancelClose()
+	select {
+	case <-consumed:
+	case <-time.After(10 * time.Second):
+		log.Print("the consumer did not finish reading; not persisting a resume point")
+		return
 	}
-	if p, err := c.Producer(closeCtx, id); err == nil {
-		log.Printf("persist this resume point: %s", p.TimestampForRecovery().Format(time.RFC3339))
+	if closeErr != nil {
+		log.Printf("close: %v; not persisting a resume point", closeErr)
+		return
 	}
+	log.Printf("persist this resume point: %s", prod.TimestampForRecovery().Format(time.RFC3339))
 }
