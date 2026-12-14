@@ -857,57 +857,54 @@ func TestMachineEvents_ProducerUnsubscribedLeavesTheEventRecoveries(t *testing.T
 // RecoveryMachineTest: aRecoveryNoSessionTakesSnapshotCompletesForCompletesWhenTheApiAcceptsItAnEventRecoveryFails
 //
 // An event recovery is the client's own: with no session to take its snapshot_complete,
-// nothing says its snapshot reached the client. It is asked for, and its caller has its
-// request id; the API's acceptance ends it failed, not completed.
-func TestMachineEvents_EventRecoveryNoSessionTakesSnapshotCompletesForFailsWhenTheApiAcceptsIt(t *testing.T) {
+// nothing could say its snapshot reached the client. It is refused before any request goes
+// out, and nothing is tracked.
+func TestMachineEvents_EventRecoveryNoSessionTakesSnapshotCompletesForIsRefusedAndNothingIsSent(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, aliveOne)
 	f.startFeed()
-	id := f.recoverEvent(live)
-	expect(t, len(f.eventsAsked()), 1, "event recoveries asked for")
-	f.expectNotEnded(id)
-	f.acceptEvent(id)
-	f.expectNotAwaited(id)
-	expect(t, f.m.counters.eventAbandoned, 1, "event recoveries abandoned")
+	_, err := f.askEvent(live, 1, false)
+	if !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("err = %v, want ErrNoEventReceiver", err)
+	}
+	expect(t, len(f.eventsAsked()), 0, "event recoveries asked for")
+	expect(t, f.m.counters.eventRequested, 0, "event recoveries requested")
+	expect(t, f.m.counters.eventRefused, 1, "event recoveries refused")
+	expect(t, f.m.pendingEvents(live), 0, "slots taken")
 	f.expectNoEventState()
 }
 
 // An event recovery of a producer no session receives, a live-only feed asking for the
-// prematch producer's: it is asked for, and its caller has its request id, but nobody
-// receives what it sends, and the API's acceptance ends it failed, not completed.
-func TestMachineEvents_EventRecoveryOfAProducerNoSessionReceivesIsAskedForButNeverCompleted(t *testing.T) {
+// prematch producer's: nobody receives what it sends, so it is refused and nothing is sent.
+func TestMachineEvents_EventRecoveryOfAProducerNoSessionReceivesIsRefusedAndNothingIsSent(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, liveOnly)
 	f.startFeed()
-	id, err := f.askEvent(pre, 1, false)
-	if err != nil {
-		t.Fatalf("the event recovery was refused: %v", err)
+	if _, err := f.askEvent(pre, 1, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("err = %v, want ErrNoEventReceiver", err)
 	}
-	expect(t, len(f.eventsAsked()), 1, "event recoveries asked for")
-	expect(t, f.lastEventAsked().producerID, pre, "the producer asked")
-	f.acceptEvent(id)
-	f.expectNotAwaited(id)
+	expect(t, len(f.eventsAsked()), 0, "event recoveries asked for")
 	f.expectNoEventState()
 }
 
 // RecoveryMachineTest: aSessionClosingBeforeTheApiAnswersAnEventRecoveryLeavesTheAnswerToDecide
 //
-// Its only session gone, no snapshot_complete seen: the acceptance ends it failed, not
-// completed.
-func TestMachineEvents_SessionClosingBeforeTheApiAnswersAnEventRecoveryLeavesTheAnswerToDecide(t *testing.T) {
+// Its only session gone, no snapshot_complete seen: nobody is left to receive it, so it ends
+// failed at the close, not at the API's answer, and an answer after that changes nothing.
+func TestMachineEvents_SessionClosingBeforeTheApiAnswersAnEventRecoveryEndsItAtOnce(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
 	accepted := f.event(live, 1)
 	refused := f.event(live, 2)
 	f.close(1)
-	expect(t, len(f.out.outcomes), 0, "no snapshot_complete, no answer yet")
+	f.expectNotAwaited(accepted)
+	f.expectNotAwaited(refused)
+	f.expectNoEventState()
 
 	f.refuseEvent(refused)
-	f.expectEnded(refused, failedEnd)
 	f.acceptEvent(accepted)
-	f.expectNotAwaited(accepted)
-	f.expectNoEventState()
+	expect(t, len(f.out.outcomes), 2, "outcomes: once each")
 }
 
 // The only session an event recovery awaited closes before the API answers, and the client

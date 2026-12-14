@@ -6,6 +6,7 @@ import (
 	"github.com/oddin-gg/gosdk/internal/api"
 	"github.com/oddin-gg/gosdk/internal/cache"
 	"github.com/oddin-gg/gosdk/internal/producer"
+	"github.com/oddin-gg/gosdk/internal/recovery"
 	"github.com/oddin-gg/gosdk/internal/sdkerr"
 )
 
@@ -72,6 +73,16 @@ var (
 	// (see doc.go "API-only mode"). Match with errors.Is; retryable
 	// once the client is connected.
 	ErrManagerNotOpen = errors.New("gosdk: recovery manager not open (call Connect first)")
+
+	// ErrNoEventReceiver is returned by RecoverEventOdds and
+	// RecoverEventStateful when no subscription of the client can receive
+	// the event's messages: no subscription receives the producer at all,
+	// or the ones that do are bound to other events
+	// (WithSpecificEvents). The recovery is refused before any request is
+	// sent, nothing is tracked and no pending slot is taken. Match with
+	// errors.Is; it is retryable once a subscription that receives the
+	// event is open.
+	ErrNoEventReceiver = recovery.ErrNoEventReceiver
 
 	// ErrItemNotFound is the "definitive absence" sentinel on catalog /
 	// entity lookups (Sport, Match, Tournament, MarketDescription,

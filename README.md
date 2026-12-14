@@ -602,15 +602,23 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   backoff again. A new request id is used for each, and a late
   `snapshot_complete` of an abandoned one is ignored.
 - **Event recoveries** (`RecoverEventOdds`, `RecoverEventStateful`) run beside the
-  producer's recovery. Each ends when every subscription that receives the
-  producer has taken its `snapshot_complete`; it fails when the API refuses it,
-  when the queue it waits for is lost (the connection, or a subscription's
-  channel), and when nothing of it is heard for `WithSnapshotCompleteDeadline`
-  after the API accepted it. One that no subscription awaits, because none
-  received the producer when it was asked for or the last that did closed before
-  taking its `snapshot_complete`, is still asked for and has its request id, but
-  nothing says its snapshot reached the client: it fails, for "no session awaits its
-  snapshot complete, so nothing says it arrived", once the API has accepted it. A producer going down for any other reason (a
+  producer's recovery. Each waits only for the subscriptions that can receive its
+  event: those that receive the producer and are not bound to other events
+  (`WithSpecificEvents` narrows a subscription to its events only when the interest is
+  the specified-events one; a subscription of another interest that carries events
+  receives the producer whole). It ends when every one of them has taken its
+  `snapshot_complete`; it fails when the API refuses it, when the queue it waits for is
+  lost (the connection, or the channel of one of those subscriptions), and when nothing
+  of it is heard for `WithSnapshotCompleteDeadline` after the API accepted it. A
+  subscription that cannot receive the event never completes, fails, defers or delays
+  it, and what it takes of it counts for nothing. When no subscription can receive the
+  event the call is refused with `ErrNoEventReceiver`, before any request is sent: no
+  handle, nothing tracked, no pending slot taken (the refusal is counted with the other
+  refused requests and logged, the first and then one in a thousand). One whose last
+  receiving subscription closes while it is in flight fails, for "no session that
+  receives the event is left", at that close; one that a receiving subscription had
+  taken and settled through before stays completed. A subscription opened after the
+  request went out is not added to it. A producer going down for any other reason (a
   processing delay, an alive interval, an unsubscribed alive) does not end it. One asked for while a subscription
   is waiting for its queue to be bound waits for it. At most 128 per producer are
   pending; an identical request while one is in flight is that one, unless no
@@ -930,11 +938,14 @@ What a client that relied on the earlier behaviour will see differently:
   on a fresh alive, with no recovery; the first `Subscribe` that covers it takes it
   down (`OtherProducerStatusReason`), and its real first recovery ends with
   `ReturnedFromInactivityProducerStatusReason`.
-- **An event recovery with no subscription completes at the API's acceptance.** Was:
-  it waited for a `snapshot_complete` no subscription could take. Is: with no
-  subscription receiving the producer there is nothing to wait for; it completes when
-  the API accepts it, and the stream tells of it. With subscriptions, every subscription that receives
-  the producer must take its `snapshot_complete`.
+- **An event recovery waits only for the subscriptions that receive its event.** Was:
+  it waited for every subscription that receives the producer, including one bound to
+  other events (`WithSpecificEvents`), which is sent the `snapshot_complete` but not the
+  replay: the handle could complete with nothing delivered, and such a subscription could
+  fail, delay or defer a recovery it had no part in. Is: only the subscriptions that can
+  receive the event are waited for, and with none the call is refused with
+  `ErrNoEventReceiver` and nothing is sent (was: asked for, then failed at the API's
+  acceptance).
 - **`Producer.RecoveryInfo()` also tells a failure.** Was: set only when a request
   was accepted. Is: set when a request is accepted and when it fails (refused, or
   timed out), with `Successful() == false` for a failure. A request the close aborted

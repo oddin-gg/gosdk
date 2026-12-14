@@ -65,6 +65,10 @@
 //     recovery manager to be Open (returns ErrManagerNotOpen
 //     otherwise; the recovery manager is Open'd as part of
 //     Connect / Subscribe).
+//     They are refused with ErrNoEventReceiver, and nothing is sent,
+//     when no subscription can receive the event (none receives the
+//     producer, or those that do are bound to other events with
+//     WithSpecificEvents).
 //   - The ConnectionEvents(), RecoveryEvents() and APIEvents()
 //     channels exist on the Client regardless of mode. APIEvents fire
 //     as soon as the client makes HTTP calls — including the who-am-i

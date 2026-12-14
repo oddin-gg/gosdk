@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -531,12 +532,20 @@ func (m *Manager) processingSince() map[uuid.UUID]time.Duration {
 // recovery and loses nothing. That is the SDK's own alive session and a
 // client's alive-only subscription alike.
 func (m *Manager) OnClientSessionOpened(session uuid.UUID, messageInterest types.MessageInterest, openedAt Stamp) {
+	m.OnClientSessionOpenedFor(session, messageInterest, nil, openedAt)
+}
+
+// OnClientSessionOpenedFor is OnClientSessionOpened for a session of the specified-events
+// interest: events are the ones it is bound to, the only events whose messages it receives,
+// so an event recovery of any other event neither waits for it nor is held back by it. The
+// set is ignored for any other interest, which receives its producers whole.
+func (m *Manager) OnClientSessionOpenedFor(session uuid.UUID, messageInterest types.MessageInterest, events map[types.URN]struct{}, openedAt Stamp) {
 	if !hasLane(messageInterest) {
 		return
 	}
 	if a := m.actor(); a != nil {
 		a.postEssential(factOpened{session: session, interest: messageInterest, at: openedAt,
-			registered: a.catalog.enableReadings(messageInterest)})
+			registered: a.catalog.enableReadings(messageInterest), events: maps.Clone(events)})
 	}
 }
 

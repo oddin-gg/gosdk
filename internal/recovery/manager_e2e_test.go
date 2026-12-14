@@ -971,34 +971,47 @@ func TestManager_ProcessingStartedBeforeOpenMovesNoTimestamp(t *testing.T) {
 // ---- event recoveries
 
 // An event recovery for a producer no session receives has nothing to wait for, and
-// nothing says its snapshot reached the client: it is asked for, its handle has its request
-// id, and it ends failed when the API accepts it, not told on the stream.
-func TestManager_EventRecoveryWithNoSubscriptionFailsWhenTheApiAcceptsIt(t *testing.T) {
+// nothing could say its snapshot reached the client: it is refused, no request goes out, and
+// nothing is told on the stream.
+func TestManager_EventRecoveryWithNoSubscriptionIsRefusedAndNothingIsSent(t *testing.T) {
 	r := newRig(t)
 	r.open()
 	h, err := r.mgr.InitiateEventOddsRecoveryHandle(t.Context(), liveID, matchURN(1))
+	if !errors.Is(err, ErrNoEventReceiver) || h != nil {
+		t.Fatalf("handle, err = %v, %v, want no handle and ErrNoEventReceiver", h, err)
+	}
+	if got := r.hits.eventRecover.Load(); got != 0 {
+		t.Fatalf("event recovery requests = %d, want 0", got)
+	}
+	r.closeAndCollect()
+	for _, m := range r.streamed() {
+		if m.EventRecoveryMessage != nil {
+			t.Fatal("a refused event recovery was told on the stream")
+		}
+	}
+}
+
+// A subscription bound to specific events is told to the manager with them: an event recovery
+// of another event is refused with no request, one of its own is asked for and ends with its
+// marker.
+func TestManager_EventRecoveryIsAwaitedOnlyByTheSubscriptionBoundToItsEvent(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	s1 := uuid.New()
+	r.mgr.OnClientSessionOpenedFor(s1, types.SpecifiedMatchesOnlyMessageInterest, map[types.URN]struct{}{matchURN(2): {}}, r.clock.Now())
+	r.mgr.OnFeedChannelRestored(s1, 1)
+	if h, err := r.mgr.InitiateEventOddsRecoveryHandle(t.Context(), liveID, matchURN(1)); !errors.Is(err, ErrNoEventReceiver) || h != nil {
+		t.Fatalf("handle, err = %v, %v, want no handle and ErrNoEventReceiver", h, err)
+	}
+	if got := r.hits.eventRecover.Load(); got != 0 {
+		t.Fatalf("event recovery requests = %d, want 0", got)
+	}
+	h, err := r.mgr.InitiateEventOddsRecoveryHandle(t.Context(), liveID, matchURN(2))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if h.RequestID() == 0 {
 		t.Fatal("no request id")
-	}
-	select {
-	case <-h.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("an event recovery with no subscription did not end on the API's acceptance")
-	}
-	if res := h.Result(); res.Status != types.RecoveryStatusFailed || !errors.Is(res.Err, errNotAwaited) {
-		t.Fatalf("result = %v, %v, want failed for %v", res.Status, res.Err, errNotAwaited)
-	}
-	if got := r.hits.eventRecover.Load(); got != 1 {
-		t.Fatalf("event recovery requests = %d, want 1", got)
-	}
-	r.closeAndCollect()
-	for _, m := range r.streamed() {
-		if m.EventRecoveryMessage != nil && m.EventRecoveryMessage.RequestID() == h.RequestID() {
-			t.Fatal("the failed event recovery was told on the stream")
-		}
 	}
 }
 

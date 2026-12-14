@@ -213,6 +213,12 @@ const maxPendingEventRecoveries = 128
 // Retryable once earlier recoveries complete or time out.
 var ErrTooManyPendingEventRecoveries = errors.New("recovery: too many pending event recoveries for producer")
 
+// ErrNoEventReceiver is returned by RecoverEventOdds / RecoverEventStateful when no
+// session of the client can receive the event's messages: the producer is received by none,
+// or only by subscriptions bound to other events. No request was sent and nothing is
+// tracked; the call is not retryable until a subscription that receives the event is open.
+var ErrNoEventReceiver = errors.New("recovery: no session receives the event")
+
 // errCommandsFull is why an event recovery is refused when the actor's queue of
 // requests has no room: the call fails at once, and can be retried.
 var errCommandsFull error = queueFullError{}
@@ -870,7 +876,7 @@ func (a *recoveryActor) handle(f fact) {
 	}
 	switch f := f.(type) {
 	case factOpened:
-		m.sessionOpening(f.session, f.interest, f.at, f.registered)
+		m.sessionOpeningFor(f.session, f.interest, f.events, f.at, f.registered)
 	case factClosed:
 		m.sessionClosed(f.session)
 	case factStart:
