@@ -2628,6 +2628,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	// reading is a gap this recovery, asked before it, does not cover
 	m.seeEnabling(t)
 	t.active = nil
+	m.settleDeferredZero(t, a, false)
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
@@ -2840,6 +2841,30 @@ func (m *machine) askedAgainFrom(t *track, a *active) {
 	}
 }
 
+// settleDeferredZero settles what renumbering (renumbering) deferred for the recovery a: the
+// full snapshot's start it took off the gaps the recovery covered. A recovery that ended without
+// completing (restore: refused, not accepted, timed out, given up, lost with a queue or the
+// connection) never gave the session its snapshot, so the zero is put back and the next recovery
+// asks for it again. A completion closes what the recovery covered and leaves no zero. Every end
+// goes through here, by way of ended and complete.
+func (m *machine) settleDeferredZero(t *track, a *active, restore bool) {
+	settle := func(g *gap) {
+		if g != nil && g.renumberedFrom == a {
+			if restore {
+				g.asked = g.asked.with(time.Time{})
+			}
+			g.renumberedFrom = nil
+		}
+	}
+	settle(t.gap)
+	settle(t.rewind)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			settle(l.gap)
+		}
+	}
+}
+
 // How a recovery ended, as the net's warning says it.
 const (
 	endedRefused  = "refused by the API"
@@ -2858,6 +2883,7 @@ const (
 // it is what the net's warning says.
 func (m *machine) ended(t *track, a *active, mono time.Duration, how string, lost bool) {
 	t.active = nil
+	m.settleDeferredZero(t, a, true)
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
