@@ -2558,7 +2558,9 @@ func (c *Client) routingKeys(cfg subscribeConfig) ([]string, error) {
 
 	nodeID := c.cfg.SdkNodeID()
 	var snapshotKey string
-	if nodeID != nil {
+	// the feed writes the node digits of a routing key only for a positive node id and a
+	// dash for any other, so node 0 binds the snapshot key like no node id
+	if nodeID != nil && *nodeID > 0 {
 		snapshotKey = fmt.Sprintf("%s%d", snapshotKeyTemplate, *nodeID)
 	} else {
 		snapshotKey = fmt.Sprintf("%s%s", snapshotKeyTemplate, "-")
