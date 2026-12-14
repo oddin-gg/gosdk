@@ -696,9 +696,8 @@ func (f failingChannel) Consume(string, string, bool, bool, bool, bool, amqp.Tab
 	return nil, f.consumeErr
 }
 
-func (f failingChannel) QueueDelete(string, bool, bool, bool) (int, error) { return 0, nil }
-func (f failingChannel) Close() error                                      { return nil }
-func (f failingChannel) Qos(int, int, bool) error                          { return f.qosErr }
+func (f failingChannel) Close() error             { return nil }
+func (f failingChannel) Qos(int, int, bool) error { return f.qosErr }
 func (f failingChannel) QueueDeclare(string, bool, bool, bool, bool, amqp.Table) (amqp.Queue, error) {
 	return amqp.Queue{Name: "q"}, f.declareErr
 }
@@ -732,12 +731,6 @@ func TestCreateChannelErrorsAreRedacted(t *testing.T) {
 			var logs bytes.Buffer
 			c := NewClient(dialTestConfig{token: tok}, dialTestProbe{}, newJSONLogger(&logs))
 			c.conn.Store(&amqp.Connection{})
-			t.Cleanup(func() { // ends the cleanup worker a failed setup starts
-				c.conn.Store(nil)
-				if err := c.Close(context.Background()); err != nil {
-					t.Errorf("Close: %v", err)
-				}
-			})
 			setup(c)
 			_, _, err := c.CreateChannel(t.Context(), []string{"k"}, "ex", 5)
 			if err == nil {

@@ -119,17 +119,6 @@ type Client struct {
 	// Tests replace them to play a broker.
 	openChannel func(conn *amqp.Connection) (brokerChannel, error)
 	notifyClose func(conn *amqp.Connection, ch chan *amqp.Error) chan *amqp.Error
-	// cleanupTimeout overrides queueCleanupTimeout when positive (tests).
-	cleanupTimeout time.Duration
-	// cleanupBuffer overrides cleanupQueueSize when positive (tests).
-	cleanupBuffer int
-	// cleanupMu guards the lazily started cleanup worker's state. Nothing
-	// blocking runs under it.
-	cleanupMu      sync.Mutex
-	cleanupJobs    chan cleanupJob
-	cleanupStop    chan struct{} // closed by runShutdown before the connection closes
-	cleanupDone    chan struct{} // closed when the worker ended
-	cleanupStopped bool
 }
 
 // brokerChannel is the channel surface CreateChannel uses to set up a
@@ -140,23 +129,23 @@ type brokerChannel interface {
 	QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error)
 	QueueBind(name, key, exchange string, noWait bool, args amqp.Table) error
 	Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error)
-	QueueDelete(name string, ifUnused, ifEmpty, noWait bool) (int, error)
 }
 
-// queueCleanupTimeout bounds the deletion of a queue a failed setup declared,
-// so a stalled broker never holds the setup's outcome past this.
-const queueCleanupTimeout = 3 * time.Second
-
-// cleanupQueueSize is the number of failed setups' queue names that may wait
-// for the cleanup worker. A name beyond it is left to the connection teardown.
-const cleanupQueueSize = 64
-
-// cleanupJob is one queue of a failed setup to delete.
-type cleanupJob struct {
-	conn *amqp.Connection
-	open func(*amqp.Connection) (brokerChannel, error)
-	name string
-}
+// subscriptionQueueExpiry is the x-expires argument of the subscription
+// queue, in milliseconds (the broker takes it as an integer): the broker
+// deletes a queue that stayed unused (no consumer, no basic.get, no
+// redeclare) for that long. A live subscription's queue has a consumer and
+// never expires. The queue of a setup that failed or was cancelled after the
+// declare never gets one: it is exclusive, so only the connection close
+// would remove it, and it keeps collecting messages of the keys already
+// bound. The expiry removes it without any client action.
+//
+// The reopen retry pauses channelReopenRetry (500 ms) between attempts, so
+// at most expiry/pause (about 60) such queues exist at once, each gone
+// within the expiry. 30 s is far longer than a healthy declare-to-consume
+// gap; if a stalled broker exceeds it the consume fails and the setup is
+// retried. A broker policy with a shorter expires applies the lower value.
+const subscriptionQueueExpiry = int32(30_000)
 
 // openResult is one Open attempt's outcome record — see openAttempt.
 type openResult struct {
@@ -348,15 +337,6 @@ func (c *Client) runShutdown() {
 	if cancel != nil {
 		cancel()
 	}
-	// Stop the cleanup worker before the connection closes; the flag keeps a
-	// late failed setup from starting one afterwards.
-	c.cleanupMu.Lock()
-	c.cleanupStopped = true
-	if c.cleanupStop != nil {
-		close(c.cleanupStop)
-	}
-	workerDone := c.cleanupDone
-	c.cleanupMu.Unlock()
 
 	if conn := c.conn.Load(); conn != nil {
 		// CloseDeadline, not Close: the close handshake is a blocking
@@ -371,16 +351,6 @@ func (c *Client) runShutdown() {
 		c.conn.Store(nil)
 	}
 	c.wg.Wait()
-	if workerDone != nil {
-		// The worker ends at once unless a user logger holds it; do not let
-		// that hold the shutdown.
-		timer := time.NewTimer(closeHandshakeBudget)
-		select {
-		case <-workerDone:
-		case <-timer.C:
-		}
-		timer.Stop()
-	}
 	close(c.closed)
 }
 
@@ -467,21 +437,9 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 	}
 	setupCh := make(chan setupResult, 1)
 	go func() {
-		declared := ""
 		fail := func(step string, err error) {
-			var warn func()
-			if declared != "" {
-				warn = c.deleteAbandonedQueue(conn, openChannel, declared)
-			}
-			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, c.safeError(err))}
-			// Only after the outcome is delivered: Close waits for the
-			// broker and the logger is user code; neither may hold the
-			// setup. The channel goes first so a blocking logger cannot
-			// keep it open.
 			_ = channel.Close() // best-effort; may itself park until conn teardown
-			if warn != nil {
-				warn()
-			}
+			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, c.safeError(err))}
 		}
 		if prefetch > 0 {
 			if err := channel.Qos(prefetch, 0, false); err != nil {
@@ -489,17 +447,15 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 				return
 			}
 		}
-		queue, err := channel.QueueDeclare("", false, true, true, false, nil)
+		queue, err := channel.QueueDeclare("", false, true, true, false, amqp.Table{"x-expires": subscriptionQueueExpiry})
 		if err != nil {
 			fail("declare queue", err)
 			return
 		}
 		if queue.Name == "" {
-			// Nothing named, so nothing to clean up.
 			fail("declare queue", errors.New("the broker returned an empty queue name"))
 			return
 		}
-		declared = queue.Name
 		for _, routingKey := range routingKeys {
 			if err := channel.QueueBind(queue.Name, routingKey, exchangeName, false, nil); err != nil {
 				fail(fmt.Sprintf("bind %q", routingKey), err)
@@ -546,168 +502,6 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 		}()
 		return nil, nil, fmt.Errorf("feed: create channel: %w", ctx.Err())
 	}
-}
-
-// deleteAbandonedQueue hands the queue a failed setup declared to the cleanup
-// worker. An exclusive queue without a consumer outlives its channel for as
-// long as the shared connection lives (auto-delete only fires after a consumer
-// existed), and it keeps collecting the messages of the keys already bound.
-// It never blocks: when the worker's buffer is full the queue is left to the
-// connection teardown. The returned function logs that, or is nil; the caller
-// runs it once the setup's outcome is delivered, because the logger is user
-// code.
-func (c *Client) deleteAbandonedQueue(
-	conn *amqp.Connection,
-	openChannel func(*amqp.Connection) (brokerChannel, error),
-	name string,
-) (warn func()) {
-	c.cleanupMu.Lock()
-	if c.cleanupStopped {
-		c.cleanupMu.Unlock()
-		return nil // closing: the connection teardown removes the queue
-	}
-	if c.cleanupJobs == nil {
-		size := cleanupQueueSize
-		if c.cleanupBuffer > 0 {
-			size = c.cleanupBuffer
-		}
-		c.cleanupJobs = make(chan cleanupJob, size)
-		c.cleanupStop = make(chan struct{})
-		c.cleanupDone = make(chan struct{})
-		go c.cleanupWorker(c.cleanupJobs, c.cleanupStop, c.cleanupDone)
-	}
-	jobs := c.cleanupJobs
-	c.cleanupMu.Unlock()
-	select {
-	case jobs <- cleanupJob{conn: conn, open: openChannel, name: name}:
-		return nil
-	default:
-		return func() {
-			c.logger.Warn("feed: the cleanup queue is full: the queue of a failed subscription setup is left to the connection teardown")
-		}
-	}
-}
-
-// cleanupWorker deletes the queues of failed setups one after the other on
-// one cleanup channel, opened lazily and reused. It ends when the client
-// shuts down; names still waiting are dropped, the connection close removes
-// exclusive queues. The worker may block on the logger, a setup never does.
-func (c *Client) cleanupWorker(jobs <-chan cleanupJob, stop <-chan struct{}, done chan<- struct{}) {
-	defer close(done)
-	limit := queueCleanupTimeout
-	if c.cleanupTimeout > 0 {
-		limit = c.cleanupTimeout
-	}
-	var ch brokerChannel
-	var chConn *amqp.Connection
-	// drop gives up the cleanup channel without waiting for its Close,
-	// which may park on the broker.
-	drop := func() {
-		if ch != nil {
-			go func(old brokerChannel) { _ = old.Close() }(ch)
-		}
-		ch, chConn = nil, nil
-	}
-	defer drop()
-	for {
-		select {
-		case <-stop:
-			return
-		case job := <-jobs:
-			if job.conn.IsClosed() {
-				continue // the connection close removed the queue
-			}
-			if chConn != job.conn {
-				drop()
-			}
-			c.cleanupOne(job, limit, stop, &ch, &chConn, drop)
-		}
-	}
-}
-
-// cleanupOne deletes one queue. A delete that fails on a channel reused from
-// an earlier job is retried once on a new channel; a delete that times out
-// abandons the channel.
-func (c *Client) cleanupOne(
-	job cleanupJob,
-	limit time.Duration,
-	stop <-chan struct{},
-	ch *brokerChannel,
-	chConn **amqp.Connection,
-	drop func(),
-) {
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		reused := *ch != nil
-		if !reused {
-			type opened struct {
-				ch  brokerChannel
-				err error
-			}
-			res := make(chan opened, 1)
-			closeLate := func() { // a late channel is closed, not leaked
-				go func() {
-					if r := <-res; r.ch != nil {
-						_ = r.ch.Close()
-					}
-				}()
-			}
-			go func() {
-				o, err := job.open(job.conn)
-				res <- opened{o, err}
-			}()
-			timer := time.NewTimer(limit)
-			select {
-			case r := <-res:
-				timer.Stop()
-				if r.err != nil {
-					c.warnCleanup(r.err)
-					return
-				}
-				*ch, *chConn = r.ch, job.conn
-			case <-timer.C:
-				closeLate()
-				c.logger.Warn("feed: opening a channel to delete the queue of a failed subscription setup timed out")
-				return
-			case <-stop:
-				timer.Stop()
-				closeLate()
-				return
-			}
-		}
-		done := make(chan error, 1)
-		cur := *ch
-		go func() {
-			_, err := cur.QueueDelete(job.name, false, false, false)
-			done <- err
-		}()
-		timer := time.NewTimer(limit)
-		select {
-		case err := <-done:
-			timer.Stop()
-			if err == nil {
-				return
-			}
-			drop() // an errored channel is replaced
-			lastErr = err
-			if !reused {
-				c.warnCleanup(err)
-				return
-			}
-		case <-timer.C:
-			drop()
-			c.logger.Warn("feed: deleting the queue of a failed subscription setup timed out")
-			return
-		case <-stop:
-			timer.Stop()
-			return
-		}
-	}
-	c.warnCleanup(lastErr)
-}
-
-func (c *Client) warnCleanup(err error) {
-	c.logger.WithField("error", c.safeError(err).Error()).Warn("feed: could not delete the queue of a failed subscription setup")
 }
 
 // connection waits for a usable AMQP connection. Returns ctx.Err() if ctx
