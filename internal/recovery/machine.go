@@ -350,7 +350,7 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) *lane {
 		return l
 	}
 	// a session that opens while a full snapshot is in flight is not awaited by it
-	l.missedFull = t.active != nil && t.active.after.IsZero()
+	l.missedFull = t.active != nil && t.active.after.IsZero() && !m.coldStartReplaced(t)
 	if !t.everRecovered {
 		l.gap = m.openGap(nil, m.seedAt(t, openedAt), false, causeSessionOpened)
 		l.checkpoint = l.gap.from
@@ -729,6 +729,12 @@ func (m *machine) reseed(t *track, to time.Time, at Stamp) {
 	}
 	t.seeded = &to
 	seed := earlierOf(to, t.pointNow(at))
+	if m.coldStartReplaced(t) {
+		// the client states it has everything up to its start: that replaces the cold
+		// start's full snapshot, whatever order its end and this start come in
+		// (coldStartReplaced). What stood for the full snapshot goes, in every gap of the producer
+		m.dropColdStartFull(t)
+	}
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil || l.gap == nil {
@@ -745,11 +751,55 @@ func (m *machine) reseed(t *track, to time.Time, at Stamp) {
 			// no message moved it past the seed
 			l.checkpoint = from
 		}
+		if l.lateSet && l.lateFrom.IsZero() && m.coldStartReplaced(t) {
+			// found late from the cold start's full snapshot: the late start is the
+			// client's start now, as the gap's is
+			l.lateFrom = from
+		}
 		// a new number, so a recovery already asked for does not close it: it
 		// covered what the old seed said
 		m.renumbering(t, l.gap)
 		m.gapSeq++
 		l.gap.from, l.gap.seq = from, m.gapSeq
+	}
+}
+
+// coldStartReplaced says a start the client set stands for the full snapshot a producer that
+// has not recovered would ask: the client has everything up to its start, so what asks a full
+// snapshot again for that cold start (a refusal, a timeout, a give-up, a lost queue or
+// connection, a discard) asks from the start instead. A producer that has recovered keeps what
+// its sessions are owed: a start set then only lowers the next recovery's start (rewind).
+func (m *machine) coldStartReplaced(t *track) bool {
+	return t != nil && !t.everRecovered && !m.clientStart(t).IsZero()
+}
+
+// askedWith is ss and the start at, except the zero time, a full snapshot, where the client's
+// start replaced the cold start's (coldStartReplaced).
+func (m *machine) askedWith(t *track, ss starts, at time.Time) starts {
+	if at.IsZero() && m.coldStartReplaced(t) {
+		return ss
+	}
+	return ss.with(at)
+}
+
+// dropColdStartFull takes off the producer's gaps and lanes what asks the full snapshot again
+// for a cold start the client's start replaces: the zero of the producer's and the lanes' gaps and
+// late starts, and a lane that missed the snapshot. A zero a renumbering deferred is not taken
+// off: the end of that recovery puts it back through askedWith, which puts none back. Sessions on a producer that has
+// recovered never come here.
+func (m *machine) dropColdStartFull(t *track) {
+	drop := func(g *gap) {
+		if g != nil {
+			g.asked = g.asked.withoutFullSnapshot()
+		}
+	}
+	drop(t.gap)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			drop(l.gap)
+			l.lateAsked = l.lateAsked.withoutFullSnapshot()
+			l.missedFull = false
+		}
 	}
 }
 
@@ -1005,11 +1055,11 @@ func (m *machine) dropStart(s *session, l *lane) time.Time {
 func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) starts {
 	var asked starts
 	if a := t.active; a != nil {
-		asked = asked.with(a.after)
+		asked = m.askedWith(t, asked, a.after)
 	}
 	for _, e := range t.ended {
 		if e.undelivered[s.id] {
-			asked = asked.with(e.retry.after)
+			asked = m.askedWith(t, asked, e.retry.after)
 		}
 	}
 	for _, j := range l.jumps {
@@ -1044,7 +1094,7 @@ func (m *machine) holdsFullSnapshot(t *track, s *session, l *lane) bool {
 func (m *machine) lateOverRecovery(t *track, a *active) {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && l.lateSet {
-			l.lateAsked = l.lateAsked.with(a.after)
+			l.lateAsked = m.askedWith(t, l.lateAsked, a.after)
 		}
 	}
 }
@@ -2714,6 +2764,11 @@ func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 		// a full snapshot asked for what the gap's start would not: the gap still starts
 		// where the work it stands for does (the resume point), the zero is in gap.asked
 		from = r.from
+		if l.gap != nil && m.coldStartReplaced(m.byID[l.producer]) {
+			// the client's start replaced the cold start's full snapshot: the gap starts
+			// where it was reseeded, which r.from, the zero time, predates
+			from = l.gap.from
+		}
 	}
 	if r.hasOutage {
 		from = earlierOf(from, r.outage)
@@ -2724,7 +2779,7 @@ func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
 	// clamped to the window again a moment later, the gap's start would ask from past where
 	// the recovery it repeats asked: what lies between would never be asked for
-	l.gap.asked = l.gap.asked.with(r.after)
+	l.gap.asked = m.askedWith(m.byID[l.producer], l.gap.asked, r.after)
 }
 
 // witnessed reports whether a session still open saw the recovery's
@@ -2832,7 +2887,7 @@ func (m *machine) giveUp(t *track, mono time.Duration, reason string, lost bool)
 func (m *machine) askedAgainFrom(t *track, a *active) {
 	again := func(g *gap) {
 		if g != nil && (g.seq <= a.covers || g.renumberedFrom == a) {
-			g.asked = g.asked.with(a.after)
+			g.asked = m.askedWith(t, g.asked, a.after)
 		}
 	}
 	again(t.gap)
@@ -2854,7 +2909,7 @@ func (m *machine) settleDeferredZero(t *track, a *active, restore bool) {
 	settle := func(g *gap) {
 		if g != nil && g.renumberedFrom == a {
 			if restore {
-				g.asked = g.asked.with(time.Time{})
+				g.asked = m.askedWith(t, g.asked, time.Time{})
 			}
 			g.renumberedFrom = nil
 		}
@@ -3618,7 +3673,7 @@ func (m *machine) enabledAgain(t *track) {
 				// and the one in flight at the enable, asked after the late start was set: it
 				// is in neither lateAsked nor the gap's asked once the late start is cleared
 				// (loseLane takes it through heldAsked)
-				l.gap.asked = l.gap.asked.with(a.after)
+				l.gap.asked = m.askedWith(t, l.gap.asked, a.after)
 			}
 			l.lateSet, l.lateFrom, l.genuine, l.lateAsked = false, time.Time{}, false, nil
 		}
