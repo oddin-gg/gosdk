@@ -156,8 +156,13 @@ func TestFullSnapshotAgain_ResetOfASessionOpenedDuringAFullSnapshotThatItDidNotS
 // secondFullInFlight is secondFullFeed with the second full snapshot still in flight: session 2
 // opened while it was, and does not wait for it.
 func secondFullInFlight(t *testing.T) (*feed, snapshotRequest, snapshotRequest) {
+	return secondFullInFlightIn(t, statefulWindow)
+}
+
+// secondFullInFlightIn is secondFullInFlight with the producers' stateful window in minutes.
+func secondFullInFlightIn(t *testing.T, window int) (*feed, snapshotRequest, snapshotRequest) {
 	t.Helper()
-	f := newFeedWith(t, defaultSettings(), statefulWindow)
+	f := newFeedWith(t, defaultSettings(), window)
 	f.open(1, all)
 	f.startFeed()
 	f.alive(pre)
@@ -294,20 +299,22 @@ func TestFullSnapshotAgain_DiscardedByASessionThatMissedIt(t *testing.T) {
 	}
 }
 
-// Once the full snapshot has completed for every session, nothing keeps it: the next unrelated
+// Once a full snapshot has completed for every session, nothing keeps it: the next unrelated
 // gap asks a timed start.
 func TestFullSnapshotAgain_NoTraceOnceNothingIsMissing(t *testing.T) {
 	f, p, l := secondFullInFlight(t)
 	f.complete(p, 1)
 	f.complete(l, 1)
-	// session 2 has no complete to see: it takes a live message, and sees a later recovery's
+	// session 2 missed the full snapshot: its loss asks one again, and it sees that complete
 	f.clock.advance(time.Second)
 	f.live(1, pre, 0)
 	f.live(2, pre, 0)
-	f.unsubscribed(pre)
-	f.clock.advance(5 * time.Second)
-	f.alive(pre)
+	f.lost(2)
+	f.reopened(2)
 	r := askedAfter(t, f, pre, p)
+	if !r.after.IsZero() {
+		t.Fatalf("setup: the loss of a session that missed the full snapshot asked a start %s", fmtTime(r.after))
+	}
 	f.complete(r, 1, 2)
 	f.complete(f.lastSnapshot(live), 1, 2)
 	f.clock.advance(time.Second)

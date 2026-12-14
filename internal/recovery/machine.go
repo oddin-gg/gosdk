@@ -2645,7 +2645,11 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			l.hasLoss = false
 		}
 		if a.seen[s.id] {
-			l.missedFull = false
+			// only the full snapshot gives what the lane missed of it; a timed recovery's
+			// complete, issued for other lanes' gaps, does not
+			if a.after.IsZero() {
+				l.missedFull = false
+			}
 			// the snapshot is as of the request, and what came after was in the queue before it
 			l.jump(mono, a.after, a.after.After(a.netAfter))
 			l.checkpoint = laterOf(l.checkpoint, a.asOf)
@@ -4768,7 +4772,7 @@ type lane struct {
 	// missedFull says the session opened while a full snapshot of the producer was in flight
 	// that did not wait for it: it never sees that snapshot, and what it misses of it, state
 	// older than any timed start, only a full snapshot gives. Every gap of the lane asks for
-	// one (asksFullSnapshot) until the session has seen a snapshot_complete.
+	// one (asksFullSnapshot) until the session has seen the snapshot_complete of a full snapshot.
 	missedFull bool
 	// genuine says a delivery of the spell waited longer than the limit with the time the
 	// session spent on replayed messages taken out (see replayTime), or a quiet spell
