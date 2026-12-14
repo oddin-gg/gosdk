@@ -1,5 +1,7 @@
-// resume restores a persisted resume point and falls back to a full
-// snapshot when it is older than the producer's recovery window.
+// resume restores a persisted resume point, falls back to a start of no
+// point of its own (a full snapshot, or the WithInitialSnapshotTime interval)
+// when it is older than the producer's recovery window, and connects so the
+// first recovery of the producer starts from it.
 //
 // Env: TOKEN (required), PRODUCER_ID (required), RESUME_FROM (RFC 3339, the
 // value saved from Producer.TimestampForRecovery on the last run).
@@ -10,7 +12,9 @@ import (
 	"errors"
 	"log"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/oddin-gg/gosdk"
@@ -53,4 +57,31 @@ func main() {
 		log.Fatalf("connect: %v", err)
 	}
 	log.Println("connected")
+
+	// Subscribing opens the feed; the first recovery of the producer asks
+	// from the point set above. Subscribe's ctx bounds setup only.
+	subCtx, cancelSub := context.WithTimeout(context.Background(), 30*time.Second)
+	sub, err := c.Subscribe(subCtx, gosdk.WithMessageInterest(types.AllMessageInterest))
+	cancelSub()
+	if err != nil {
+		log.Fatalf("subscribe: %v", err)
+	}
+	go func() {
+		for range sub.Messages() {
+		}
+	}()
+	log.Println("subscribed")
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	<-sigCh
+
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelClose()
+	if err := sub.Close(closeCtx); err != nil {
+		log.Printf("close subscription: %v", err)
+	}
+	if p, err := c.Producer(closeCtx, id); err == nil {
+		log.Printf("persist this resume point: %s", p.TimestampForRecovery().Format(time.RFC3339))
+	}
 }

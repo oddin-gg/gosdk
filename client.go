@@ -2709,7 +2709,8 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // SetProducerRecoveryFromTimestamp sets the point the first snapshot recovery of
 // the producer starts from, for consumers that persist processed timestamps
 // externally and want recovery to resume from a specific point on next connect.
-// Before Connect the zero time clears a start set earlier (a full snapshot); after
+// Before Connect the zero time clears a start set earlier (the first recovery then has
+// no start of its own, see below); after
 // Connect it does nothing. After Connect, until the producer has completed a first
 // recovery, the start replaces the one set before Connect, earlier or later (a
 // recovery already in flight keeps what it asked for and one more is asked for from
@@ -2720,8 +2721,9 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // A nonzero start older than the producer's stateful recovery window is rejected with
 // an error that matches ErrRecoveryStartTooOld (errors.Is). The persisted point is not
 // clamped, so a restart after a downtime longer than the window always meets it; the
-// fallback is to call this again with the zero time, which clears the start and lets
-// the SDK take a full snapshot.
+// fallback is to call this again with the zero time, which clears the start, so the
+// first recovery has no start of its own: it is a full snapshot, or, when
+// WithInitialSnapshotTime is set, that interval back from the feed's start.
 //
 // The point to persist is Producer.TimestampForRecovery: the oldest time a
 // subscription may still be missing messages from. It does not cover the

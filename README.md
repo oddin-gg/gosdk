@@ -486,8 +486,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   own margin to the window's edge, since the recovery after a reset starts there once the
   window has passed the checkpoint.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
-  is the seed of a producer's first recovery, and the zero time clears it (a full
-  snapshot). After `Connect` the zero time does nothing: what was set before it stays
+  is the seed of a producer's first recovery, and the zero time clears it (no start of
+  its own: a full snapshot, or the `WithInitialSnapshotTime` interval back). After `Connect` the zero time does nothing: what was set before it stays
   the seed. Until the producer has completed a first recovery its start is the seed,
   and a value the client sets after `Connect` replaces it, whether it is earlier or
   later (a value the seed already has does nothing; a lane whose queue was lost starts
@@ -504,12 +504,14 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer's stateful recovery window is rejected with an error that matches
   `gosdk.ErrRecoveryStartTooOld`. The persisted `TimestampForRecovery()` is not
   clamped, so a restart after a downtime longer than the window always meets it.
-  Fall back to the zero time, which asks for a full snapshot:
+  Fall back to the zero time, which clears the start: the first recovery then has no
+  start of its own and is a full snapshot, or the `WithInitialSnapshotTime` interval
+  back when that option is set:
 
   ```go
   err := c.SetProducerRecoveryFromTimestamp(ctx, id, saved)
   if errors.Is(err, gosdk.ErrRecoveryStartTooOld) {
-      err = c.SetProducerRecoveryFromTimestamp(ctx, id, time.Time{}) // full snapshot
+      err = c.SetProducerRecoveryFromTimestamp(ctx, id, time.Time{}) // no start of its own
   }
   ```
 
