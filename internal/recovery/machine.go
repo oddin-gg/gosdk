@@ -1385,13 +1385,16 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 	}
 	jumped := l.jumpedBy(taken.mono)
 	m.seeEnabling(t)
-	if !held {
-		m.settle(s, taken.mono)
-	}
 	current := m.current(s, gen)
 	if current {
 		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
 		l.evGen = max(l.evGen, gen)
+	}
+	if !held {
+		// after the take moves lastAt, as for a message (processed): a jump of a completion
+		// before this alive is settled by it, not left for the next delivery, which a loss of
+		// the queue in between would read as held (heldAsked)
+		m.settle(s, taken.mono)
 	}
 	m.heard(t, id, generatedAt, 0)
 	switch {

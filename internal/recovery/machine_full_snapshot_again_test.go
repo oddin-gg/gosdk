@@ -469,7 +469,18 @@ func TestFullSnapshotAgain_LateLaneKeepsTheFullSnapshot(t *testing.T) {
 	if !l.lateAsked.fullSnapshot() {
 		t.Fatalf("the late lane's starts %v do not hold the full snapshot that ended over it", l.lateAsked)
 	}
-	if !f.m.holdsFullSnapshot(f.m.byID[pre], s2, l) {
+	// another late take settles the completion's jump: the lane stays late, and what it holds of
+	// the full snapshot is its late start's alone (the completion's jump holds none now)
+	f.advance(time.Second)
+	f.live(2, pre, 40*time.Second)
+	tr := f.m.byID[pre]
+	if len(l.jumps) != 0 || !l.lateSet {
+		t.Fatalf("setup: jumps %v, late %v: want a late lane with no jump", l.jumps, l.lateSet)
+	}
+	if m := f.m; m.heldAsked(tr, s2, l, m.dropStart(s2, l)).fullSnapshot() {
+		t.Fatalf("setup: the held starts still hold the zero")
+	}
+	if !f.m.holdsFullSnapshot(tr, s2, l) {
 		t.Errorf("a lane late over a full snapshot does not hold it")
 	}
 	n := len(f.snapshots(pre))

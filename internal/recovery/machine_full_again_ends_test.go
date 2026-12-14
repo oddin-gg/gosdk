@@ -25,8 +25,27 @@ func unsubscribedFull(t *testing.T, alivesMore int) (*feed, snapshotRequest) {
 	if f.m.byID[pre].active == nil || f.m.byID[pre].active.requestID != p.requestID {
 		t.Fatalf("setup: the full snapshot is not in flight")
 	}
+	tr := f.m.byID[pre]
+	if tr.gap == nil || tr.gap.renumberedFrom == nil || tr.gap.asked.fullSnapshot() {
+		t.Fatalf("setup: the producer's gap is not renumbered with its zero deferred: %+v", tr.gap)
+	}
+	// the cold-start lane's gap starts at the zero time and asks a full snapshot on its own,
+	// which would hide a producer's gap that lost its zero: it starts where the producer's does
+	l := f.m.session(sid(1)).lane(pre)
+	l.gap.from, l.checkpoint = tr.gap.from, tr.gap.from
 	checkResume(t, f, pre, "after renumbering")
 	return f, p
+}
+
+// producerZeroBack says the producer's gap, which a recovery's renumbering stripped the zero
+// of, has it back and no deferral left: the end of that recovery put it there, the lane's gap
+// being timed.
+func producerZeroBack(t *testing.T, f *feed, what string) {
+	t.Helper()
+	g := f.m.byID[pre].gap
+	if g == nil || !g.asked.fullSnapshot() || g.renumberedFrom != nil {
+		t.Errorf("%s: the producer's gap after the end: %+v, want the zero back and no deferral", what, g)
+	}
 }
 
 func expectFullNext(t *testing.T, f *feed, first snapshotRequest, what string) snapshotRequest {
@@ -42,6 +61,7 @@ func expectFullNext(t *testing.T, f *feed, first snapshotRequest, what string) s
 func TestFullAgain_RenumberedThenRefused(t *testing.T) {
 	f, p := unsubscribedFull(t, 0)
 	f.refuse(p)
+	producerZeroBack(t, f, "refused")
 	expectFullNext(t, f, p, "refused")
 }
 
@@ -52,6 +72,7 @@ func TestFullAgain_RenumberedThenAcceptedTimedOut(t *testing.T) {
 	if f.m.byID[pre].active != nil && f.m.byID[pre].active.requestID == p.requestID {
 		t.Fatalf("not timed out")
 	}
+	producerZeroBack(t, f, "timed out")
 	expectFullNext(t, f, p, "timed out")
 }
 
@@ -237,7 +258,9 @@ func TestFullAgain_ReseedOverFirstFullEnds(t *testing.T) {
 	}
 }
 
-// A late take: the session saw the complete, then takes a delivery older than the lane checkpoint the snapshot set. What it asks is reported, see the PR notes.
+// A late take: the session saw the complete, then takes a delivery older than the lane checkpoint
+// the snapshot set. The late start is that checkpoint and asks no zero (the snapshot was taken
+// before it), and the request after it is timed, from no later than the late start.
 func TestFullAgain_LateTakeOlderThanTheFullSnapshot(t *testing.T) {
 	f := newFeedWith(t, defaultSettings(), statefulWindow)
 	f.open(1, all)
@@ -255,15 +278,28 @@ func TestFullAgain_LateTakeOlderThanTheFullSnapshot(t *testing.T) {
 	f.advance(10 * time.Second)
 	f.alive(pre)
 	l := f.m.session(sid(2)).lane(pre)
-	cp := l.checkpoint
 	f.live(2, pre, 9*time.Second) // generated 1 s after the first request: in order, on time
 	f.advance(time.Second)
+	cp := l.checkpoint
 	f.live(2, pre, 5*time.Minute) // older than the checkpoint: out of order by 5 minutes
-	t.Logf("checkpoint %s, lateSet %v, lateAsked %v, lateFrom %s", fmtTime(cp), l.lateSet, l.lateAsked, fmtTime(l.lateFrom))
+	if !l.lateSet || !l.genuine {
+		t.Fatalf("late %v genuine %v: want a late lane", l.lateSet, l.genuine)
+	}
+	// the snapshot and its marker came off the queue before the take: nothing of them was dropped
+	if l.lateAsked.fullSnapshot() {
+		t.Errorf("the late start asks %v: the full snapshot was taken before it", l.lateAsked)
+	}
+	expectTime(t, l.lateFrom, cp, "the late start is the checkpoint before the take")
 	n := len(f.snapshots(pre))
-	f.bothTake(120, 0, func() bool { return len(f.snapshots(pre)) > n })
-	if len(f.snapshots(pre)) > n {
-		t.Logf("request after: start %s", fmtTime(f.lastSnapshot(pre).after))
+	if !f.bothTake(120, 0, func() bool { return len(f.snapshots(pre)) > n }) {
+		t.Fatalf("no request once the lane is on time again")
+	}
+	next := f.lastSnapshot(pre)
+	if next.after.IsZero() {
+		t.Errorf("the request after the late lane is a full snapshot, want a timed start")
+	}
+	if next.after.After(cp) {
+		t.Errorf("the request starts at %s, after the late start %s", fmtTime(next.after), fmtTime(cp))
 	}
 	checkResume(t, f, pre, "late take")
 }

@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -299,7 +300,14 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 		return
 	}
 	genuine := age-s.replayed.within(at-age, at) > limit
+	// the replay of a completion at or before the take came off the queue ahead of it, and no
+	// limit of the queue can have dropped it since: only the jumps after the take (a delivery
+	// held until the session settled, judged after a completion it did not wait behind) are
+	// the starts the late start keeps (heldAsked)
+	kept := l.jumps
+	l.jumps = slices.DeleteFunc(slices.Clone(kept), func(j jump) bool { return j.at <= at })
 	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(at)), at, genuine)
+	l.jumps = kept
 	l.lateAsked = l.lateAsked.withAll(jumped.asked)
 }
 
@@ -511,6 +519,12 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 	// late: the recovery of the gap asks from no later than the earliest still inside the
 	// window
 	l.gap.asked = l.gap.asked.withAll(l.lateAsked)
+	if a := t.active; a != nil {
+		// and the one in flight, asked after the late start was set or last moved: it is in
+		// neither lateAsked nor the gap's asked once the late start is cleared, and the end of
+		// the recovery (lateOverRecovery) finds no late start to keep it in
+		l.gap.asked = l.gap.asked.with(a.after)
+	}
 	// where the lateness may have dropped messages from, as for a lost queue: a seed the
 	// client sets later does not move it
 	if l.hasLoss {
