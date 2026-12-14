@@ -121,6 +121,11 @@ type Client struct {
 	notifyClose func(conn *amqp.Connection, ch chan *amqp.Error) chan *amqp.Error
 	// cleanupTimeout overrides queueCleanupTimeout when positive (tests).
 	cleanupTimeout time.Duration
+	// cleanupBusy is set while a queue cleanup of a failed setup runs. A
+	// cleanup parked on a stalled broker holds a goroutine and possibly a
+	// channel until the connection is torn down; a second one is not started
+	// meanwhile, so repeated failures cannot add one per attempt.
+	cleanupBusy atomic.Bool
 }
 
 // brokerChannel is the channel surface CreateChannel uses to set up a
@@ -434,13 +439,13 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 			if declared != "" {
 				warn = c.deleteAbandonedQueue(conn, channel, openChannel, declared)
 			}
-			_ = channel.Close() // best-effort; may itself park until conn teardown
 			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, c.safeError(err))}
 			// Only after the outcome is delivered: the logger is user code
-			// and must not hold the setup, whatever it does.
+			// and Close waits for the broker; neither may hold the setup.
 			if warn != nil {
 				warn()
 			}
+			_ = channel.Close() // best-effort; may itself park until conn teardown
 		}
 		if prefetch > 0 {
 			if err := channel.Qos(prefetch, 0, false); err != nil {
@@ -523,8 +528,16 @@ func (c *Client) deleteAbandonedQueue(
 	openChannel func(*amqp.Connection) (brokerChannel, error),
 	name string,
 ) (warn func()) {
+	if !c.cleanupBusy.CompareAndSwap(false, true) {
+		// An earlier cleanup is still parked on the broker; the queue is
+		// reclaimed with the connection.
+		return func() {
+			c.logger.Warn("feed: the queue of a failed subscription setup was not deleted: an earlier cleanup is still waiting for the broker")
+		}
+	}
 	done := make(chan error, 1)
 	go func() {
+		defer c.cleanupBusy.Store(false)
 		_, err := channel.QueueDelete(name, false, false, false)
 		if err == nil {
 			done <- nil
@@ -536,8 +549,8 @@ func (c *Client) deleteAbandonedQueue(
 			return
 		}
 		_, err = fresh.QueueDelete(name, false, false, false)
+		done <- err // the outcome first: Close waits for the broker
 		_ = fresh.Close()
-		done <- err
 	}()
 	limit := queueCleanupTimeout
 	if c.cleanupTimeout > 0 {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,12 @@ type cleanupBroker struct {
 	deleteHang     chan struct{} // QueueDelete parks until closed, on any channel
 	openFreshErr   error         // opening a channel after the first one fails
 	declareEmpty   bool          // declare returns no error and no name
+
+	freshDeleteErr error         // QueueDelete on a cleanup channel fails with it
+	closeHangSetup chan struct{} // Close of the setup channel parks until closed
+	closeHangFresh chan struct{} // Close of a cleanup channel parks until closed
+	bindParked     chan struct{} // closed when the bind at blockBindAt is reached
+	deleteCalls    int           // QueueDelete calls, on any channel
 }
 
 func newCleanupBroker() *cleanupBroker {
@@ -55,7 +62,7 @@ func (b *cleanupBroker) open(*amqp.Connection) (brokerChannel, error) {
 	if len(b.channels) > 0 && b.openFreshErr != nil {
 		return nil, b.openFreshErr
 	}
-	ch := &cleanupChannel{b: b}
+	ch := &cleanupChannel{b: b, fresh: len(b.channels) > 0}
 	b.channels = append(b.channels, ch)
 	return ch, nil
 }
@@ -65,6 +72,7 @@ type cleanupChannel struct {
 	b      *cleanupBroker
 	closed bool
 	binds  int
+	fresh  bool // opened for the cleanup, not the setup
 }
 
 func (c *cleanupChannel) guard() error {
@@ -86,6 +94,13 @@ func (c *cleanupChannel) fail(err error) error {
 }
 
 func (c *cleanupChannel) Close() error {
+	hang := c.b.closeHangSetup
+	if c.fresh {
+		hang = c.b.closeHangFresh
+	}
+	if hang != nil {
+		<-hang
+	}
 	c.b.mu.Lock()
 	c.closed = true
 	c.b.mu.Unlock()
@@ -116,6 +131,9 @@ func (c *cleanupChannel) QueueBind(string, string, string, bool, amqp.Table) err
 	n := c.binds
 	c.b.mu.Unlock()
 	if c.b.blockBindAt == n {
+		if c.b.bindParked != nil {
+			close(c.b.bindParked)
+		}
 		<-c.b.gate
 		if err := c.guard(); err != nil {
 			return err
@@ -139,6 +157,12 @@ func (c *cleanupChannel) Consume(string, string, bool, bool, bool, bool, amqp.Ta
 }
 
 func (c *cleanupChannel) QueueDelete(name string, _, _, _ bool) (int, error) {
+	c.b.mu.Lock()
+	c.b.deleteCalls++
+	c.b.mu.Unlock()
+	if c.fresh && c.b.freshDeleteErr != nil {
+		return 0, c.b.freshDeleteErr
+	}
 	if c.b.deleteHang != nil {
 		<-c.b.deleteHang
 	}
@@ -196,8 +220,13 @@ func (l *logSink) waitFor(t *testing.T, substr string) {
 
 func cleanupClient(t *testing.T, b *cleanupBroker) (*Client, *logSink) {
 	t.Helper()
+	return cleanupClientToken(t, b, "tok")
+}
+
+func cleanupClientToken(t *testing.T, b *cleanupBroker, token string) (*Client, *logSink) {
+	t.Helper()
 	logs := newLogSink()
-	c := NewClient(dialTestConfig{token: "tok"}, dialTestProbe{}, newJSONLogger(logs))
+	c := NewClient(dialTestConfig{token: token}, dialTestProbe{}, newJSONLogger(logs))
 	c.conn.Store(&amqp.Connection{})
 	c.openChannel = b.open
 	return c, logs
@@ -256,29 +285,38 @@ func TestChannelClosedMidSetupStillDeletesTheQueue(t *testing.T) {
 }
 
 // The caller's ctx ends while the setup is parked between steps: the call
-// returns at once, and the abandoned setup still removes its queue.
+// returns at once with the ctx's own error, and the abandoned setup still
+// removes its queue. The "timeout" case is never cancelled: only its
+// deadline ends the wait.
 func TestCancelledSetupDeletesTheDeclaredQueue(t *testing.T) {
-	for name, mk := range map[string]func() (context.Context, context.CancelFunc){
-		"cancel": func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
-		"timeout": func() (context.Context, context.CancelFunc) {
-			return context.WithTimeout(context.Background(), 50*time.Millisecond)
-		},
-	} {
+	cases := map[string]struct {
+		mk   func() (context.Context, context.CancelFunc)
+		want error
+	}{
+		"cancel": {func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }, context.Canceled},
+		"timeout": {func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 100*time.Millisecond)
+		}, context.DeadlineExceeded},
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			b := newCleanupBroker()
 			b.blockBindAt = 2
 			b.gate = make(chan struct{})
+			b.bindParked = make(chan struct{})
 			c, _ := cleanupClient(t, b)
-			ctx, cancel := mk()
+			ctx, cancel := tc.mk()
 			defer cancel()
-			go func() {
-				time.Sleep(20 * time.Millisecond)
-				cancel()
-			}()
+			if name == "cancel" {
+				go func() {
+					<-b.bindParked // cancel only once the setup is parked
+					cancel()
+				}()
+			}
 			start := time.Now()
 			_, _, err := c.CreateChannel(ctx, []string{"a", "b", "c"}, "ex", 0)
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("err = %v, want the ctx error", err)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 			if d := time.Since(start); d > 2*time.Second {
 				t.Fatalf("CreateChannel took %v", d)
@@ -406,5 +444,198 @@ func TestSuccessfulSetupKeepsItsQueue(t *testing.T) {
 	}
 	if got := len(b.live()); got != 1 {
 		t.Fatalf("live queues = %d, want 1", got)
+	}
+}
+
+// A Close that waits for a stalled broker never holds the setup's outcome:
+// the failure returns while the setup channel's Close is still parked.
+func TestBlockingSetupChannelCloseDoesNotHoldTheSetup(t *testing.T) {
+	for name, hangDelete := range map[string]bool{"delete bounded": true, "delete answered": false} {
+		t.Run(name, func(t *testing.T) {
+			b := newCleanupBroker()
+			b.bindFailAt = 1
+			b.closeHangSetup = make(chan struct{})
+			t.Cleanup(func() { close(b.closeHangSetup) })
+			if hangDelete {
+				b.deleteHang = make(chan struct{})
+				t.Cleanup(func() { close(b.deleteHang) })
+			}
+			c, _ := cleanupClient(t, b)
+			c.cleanupTimeout = 100 * time.Millisecond
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "bind") {
+					t.Fatalf("err = %v, want the bind failure", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the setup was held by the Close of its channel")
+			}
+		})
+	}
+}
+
+// A slow Close of the cleanup channel does not turn a delete that worked into
+// a timeout: the outcome is reported before the Close.
+func TestSlowFreshChannelCloseDoesNotTurnASuccessIntoAWarning(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	b.closeOnFailure = true // the setup channel refuses, the delete goes to a fresh one
+	b.closeHangFresh = make(chan struct{})
+	t.Cleanup(func() { close(b.closeHangFresh) })
+	c, logs := cleanupClient(t, b)
+	c.cleanupTimeout = 5 * time.Second
+	start := time.Now()
+	_, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0)
+	if err == nil {
+		t.Fatal("CreateChannel succeeded")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("CreateChannel took %v: it waited for the Close", d)
+	}
+	noQueueLeft(t, b)
+	if got := logs.String(); got != "" {
+		t.Fatalf("a successful delete logged: %s", got)
+	}
+}
+
+// The delete failing on the cleanup channel is logged, leaves the setup's
+// error unchanged, and the cleanup channel is closed.
+func TestFailedDeleteOnTheCleanupChannelIsLoggedNotReturned(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	b.closeOnFailure = true
+	b.freshDeleteErr = errors.New("delete refused")
+	c, logs := cleanupClient(t, b)
+	_, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0)
+	if err == nil || !strings.Contains(err.Error(), "bind") || strings.Contains(err.Error(), "delete") {
+		t.Fatalf("err = %v, want the bind failure alone", err)
+	}
+	logs.waitFor(t, "could not delete the queue")
+	waitChannelClosed(t, b, 1)
+}
+
+// waitChannelClosed waits, without sleeping, for the Close that follows the
+// reported outcome of a failed setup.
+func waitChannelClosed(t *testing.T, b *cleanupBroker, idx int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b.mu.Lock()
+		closed := len(b.channels) > idx && b.channels[idx].closed
+		b.mu.Unlock()
+		if closed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("channel %d was never closed", idx)
+		}
+		runtime.Gosched()
+	}
+}
+
+// A failed setup closes its own channel once the outcome is reported.
+func TestFailedSetupClosesItsChannel(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	c, _ := cleanupClient(t, b)
+	if _, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0); err == nil {
+		t.Fatal("CreateChannel succeeded")
+	}
+	waitChannelClosed(t, b, 0)
+}
+
+// The warning of a failed cleanup never carries the access token, whichever
+// step failed and in whichever encoding the broker echoed it.
+func TestCleanupWarningNeverCarriesTheToken(t *testing.T) {
+	tok := `dummy"AAAA\BBBB@secret%part+x/y`
+	echo := "refused for " + strings.Join(tokenForms(tok), " | ")
+	cases := map[string]func(b *cleanupBroker){
+		"fresh channel does not open": func(b *cleanupBroker) { b.openFreshErr = errors.New(echo) },
+		"delete on the fresh channel": func(b *cleanupBroker) { b.freshDeleteErr = errors.New(echo) },
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			b := newCleanupBroker()
+			b.bindFailAt = 1
+			b.closeOnFailure = true
+			setup(b)
+			c, logs := cleanupClientToken(t, b, tok)
+			if _, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0); err == nil {
+				t.Fatal("CreateChannel succeeded")
+			}
+			logs.waitFor(t, "could not delete the queue")
+			out := logs.String()
+			values := decodedLogValues(t, []byte(out))
+			for _, form := range tokenForms(tok) {
+				if strings.Contains(out, form) {
+					t.Errorf("the warning carries the token form %q: %s", form, out)
+				}
+				for _, v := range values {
+					if strings.Contains(v, form) {
+						t.Errorf("a logged value carries the token form %q: %q", form, v)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A cleanup parked on the broker is the only one: further failed setups start
+// no second cleanup goroutine or channel, and return within their bound; once
+// the parked one ends, cleanups run again.
+func TestRepeatedFailuresDoNotAccumulateCleanups(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	b.deleteHang = make(chan struct{})
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			close(b.deleteHang)
+		}
+	}
+	t.Cleanup(release)
+	c, logs := cleanupClient(t, b)
+	c.cleanupTimeout = 100 * time.Millisecond
+	fail := func() {
+		t.Helper()
+		b.mu.Lock()
+		b.channels = nil // each setup opens a first channel again
+		b.mu.Unlock()
+		if _, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0); err == nil {
+			t.Fatal("CreateChannel succeeded")
+		}
+	}
+	fail()
+	logs.waitFor(t, "timed out")
+	for range 5 {
+		fail()
+	}
+	logs.waitFor(t, "earlier cleanup is still waiting")
+	b.mu.Lock()
+	calls := b.deleteCalls
+	b.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("QueueDelete calls = %d after 6 failures with the first parked, want 1", calls)
+	}
+
+	release()
+	deadline := time.Now().Add(5 * time.Second)
+	for c.cleanupBusy.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the parked cleanup never ended")
+		}
+		runtime.Gosched()
+	}
+	fail()
+	select {
+	case <-b.deletes:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no cleanup ran after the parked one ended")
 	}
 }
