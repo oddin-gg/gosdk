@@ -82,20 +82,26 @@ func finalMarkerHarnessWith(t *testing.T, buffer int, timeout time.Duration, wit
 // finalMarkerHarnessMarkers is finalMarkerHarnessWith with the recovery markers on or off.
 func finalMarkerHarnessMarkers(t *testing.T, buffer int, timeout time.Duration, withGone, markers bool) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
 	t.Helper()
+	return finalMarkerHarnessConfig(t, buffer, timeout, withGone, Config{recoveryMarkers: markers})
+}
+
+// finalMarkerHarnessConfig is the harness with the Config the client is given.
+func finalMarkerHarnessConfig(t *testing.T, buffer int, timeout time.Duration, withGone bool, cfg Config) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
+	t.Helper()
 	l := &factLog{}
 	o := factSession(l, &stepClock{})
 	if withGone {
 		o.gone = &sessionGone{post: o.postGone}
 	}
 	o.msgCh = make(chan sessionEnvelope)
-	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger(), cfg: Config{recoveryMarkers: markers}}
+	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger(), cfg: cfg}
 	a := &delayedActor{factLog: l, c: c, release: make(chan struct{})}
 	o.recoveryMessageProcessor = a
 	sub := &Subscription{
 		id: uuid.New(), messages: make(chan types.SessionMessage, buffer), closed: make(chan struct{}),
 		underlying: &pumpFakeSession{respCh: o.msgCh, of: o}, client: c, pumpDone: make(chan struct{}),
 		pumpStop: make(chan struct{}), markerWake: make(chan struct{}, 1), shutdownTimeout: timeout,
-		watchTerminal: markers,
+		watchTerminal: cfg.recoveryMarkers,
 	}
 	c.subs[sub.id] = sub
 	c.opening = map[uuid.UUID]*Subscription{harnessSession: sub}

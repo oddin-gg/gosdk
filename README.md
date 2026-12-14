@@ -850,8 +850,10 @@ channels, read independently, so the SDK orders what it publishes:
   messages when it reads the marker. The feed can send a `snapshot_complete` when the
   recovery's deadline passes, or when part of it failed, while replay of that request is
   still on its way or is missing, and the SDK cannot tell it from a full one: replay
-  that arrives after it comes as ordinary messages after the marker, so a consumer that
-  flushes at a completed marker can see late replay over newer live data and should
+  that arrives after it comes as ordinary messages, before or after the marker (the marker
+  is queued when the whole recovery has ended, not at that session's `snapshot_complete`),
+  so a consumer that flushes at a completed marker can see late replay over newer live
+  data and should
   compare the replay's own timestamps and request ids with what it holds. A failed marker means the SDK stopped waiting for that recovery: replay
   messages of it that the broker still delivers afterwards are not dropped, they arrive
   as ordinary messages after the marker (carrying its request id where the message type
@@ -1005,9 +1007,12 @@ way, from a few MiB of gzip traffic on the wire.
 
 The worst case in process is larger, since the broker's prefetch window comes on top:
 deliveries are acked when they are admitted to the buffer, so the buffer and the unacked
-window are different messages, and a client that does not read can hold up to
+window are different messages, and a subscription that is not read can hold up to
 (`WithSubscriptionBuffer` + `WithAMQPPrefetch`) × 8 MiB of message bodies: with the
-defaults (256 + 1000) × 8 MiB, about 9.8 GiB. A delivery received over the limit is held
+defaults (256 + 1000) × 8 MiB, about 9.8 GiB. This is per subscription: each
+`Subscribe` has its own buffer and its own consumer with its own prefetch window, so a
+client with several subscriptions that are not read can hold the sum, for example about
+19.6 GiB with two. A delivery received over the limit is held
 as received until it is handled, which the SDK does not bound; the broker's own message
 size limit does. Size the buffer and the prefetch for the memory you have, and read
 `Messages()`.

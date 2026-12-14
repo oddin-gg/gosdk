@@ -454,7 +454,8 @@ func WithExtendedDataReporting(b bool) Option {
 // before the request's snapshot_complete has been handed over. The feed can send a
 // snapshot_complete when the recovery's deadline passes, or when part of it failed, while
 // replay of that request is still on its way or is missing; the SDK cannot tell it from a
-// full one, and such replay arrives as ordinary messages after the marker. A failed marker says the SDK stopped waiting for the recovery:
+// full one, and such replay arrives as ordinary messages that may come before or after the
+// marker (the marker is queued when the whole recovery has ended). A failed marker says the SDK stopped waiting for the recovery:
 // replay messages of it that the broker still delivers afterwards are valid feed data and
 // are not dropped, so they arrive as ordinary messages after the marker (they carry the
 // request id of the recovery where the message type has one), and the follow-up recovery

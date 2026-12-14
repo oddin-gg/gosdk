@@ -212,7 +212,8 @@ func TestRecoveryMarker_LateReplayOfAFailedRecoveryArrivesAfterItsMarkerAndIsNot
 // With the default Config (markers off) Messages() carries the replay of a recovery and
 // nothing else: no marker, and no envelope for its snapshot_complete.
 func TestRecoveryMarker_ADefaultConfigCarriesOnlyTheReplayOnMessages(t *testing.T) {
-	o, _, c, sub := finalMarkerHarnessMarkers(t, 8, time.Second, false, false)
+	// the Config a caller gets without WithRecoveryMarkers, not one with the field set by hand
+	o, _, c, sub := finalMarkerHarnessConfig(t, 8, time.Second, false, NewConfig("token", types.IntegrationEnvironment))
 	if c.cfg.recoveryMarkers {
 		t.Fatal("test setup: the markers are on")
 	}
