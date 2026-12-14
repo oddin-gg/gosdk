@@ -878,8 +878,8 @@ func TestSetProducerRecoveryFromTimestamp_RoundTrips(t *testing.T) {
 
 	// Out-of-range timestamps should error.
 	tooOld := time.Now().Add(-2 * time.Hour)
-	if err := mgr.SetProducerRecoveryFromTimestamp(t.Context(), 1, tooOld); err == nil {
-		t.Error("expected error for too-old timestamp")
+	if err := mgr.SetProducerRecoveryFromTimestamp(t.Context(), 1, tooOld); !errors.Is(err, ErrRecoveryStartTooOld) {
+		t.Errorf("too-old timestamp: err = %v, want ErrRecoveryStartTooOld", err)
 	}
 
 	// FUTURE timestamps must error too: time.Since(future) is negative,

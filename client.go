@@ -2717,6 +2717,12 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // where the next recovery starts and opens no recovery by itself, and a later one is
 // ignored, with a warning.
 //
+// A nonzero start older than the producer's stateful recovery window is rejected with
+// an error that matches ErrRecoveryStartTooOld (errors.Is). The persisted point is not
+// clamped, so a restart after a downtime longer than the window always meets it; the
+// fallback is to call this again with the zero time, which clears the start and lets
+// the SDK take a full snapshot.
+//
 // The point to persist is Producer.TimestampForRecovery: the oldest time a
 // subscription may still be missing messages from. It does not cover the
 // messages still in a subscription's buffer when the process ends without

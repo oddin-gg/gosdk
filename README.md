@@ -500,6 +500,20 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer has a point of its own, an earlier value only lowers where the next
   recovery starts and opens no request, the point it is at does nothing, and a later
   one is ignored, with a WARN.
+- **A start older than the recovery window.** A nonzero start older than the
+  producer's stateful recovery window is rejected with an error that matches
+  `gosdk.ErrRecoveryStartTooOld`. The persisted `TimestampForRecovery()` is not
+  clamped, so a restart after a downtime longer than the window always meets it.
+  Fall back to the zero time, which asks for a full snapshot:
+
+  ```go
+  err := c.SetProducerRecoveryFromTimestamp(ctx, id, saved)
+  if errors.Is(err, gosdk.ErrRecoveryStartTooOld) {
+      err = c.SetProducerRecoveryFromTimestamp(ctx, id, time.Time{}) // full snapshot
+  }
+  ```
+
+  See [examples/resume/](examples/resume/main.go).
 - **A producer the client disables and enables again.** While the client has a
   producer disabled (`SetProducerEnabled(ctx, id, false)`), every subscription drops
   and acks its messages and alives, and nothing is asked for it. Each subscription
@@ -1046,6 +1060,7 @@ See [examples/](examples/) for working programs:
 - [examples/api_only/](examples/api_only/main.go) — catalog reads without AMQP
 - [examples/recovery/](examples/recovery/main.go) — RecoveryHandle usage
 - [examples/multi_locale/](examples/multi_locale/main.go) — locale fill-in
+- [examples/resume/](examples/resume/main.go) — restore the resume point, with the too-old fallback
 - [examples/replay/](examples/replay/main.go) — replay API
 - [examples/graceful/](examples/graceful/main.go) — clean shutdown
 

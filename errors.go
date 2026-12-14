@@ -66,6 +66,14 @@ var (
 	// member. Match with errors.Is.
 	ErrProducerNotFound = producer.ErrProducerNotFound
 
+	// ErrRecoveryStartTooOld is returned (wrapped) by
+	// Client.SetProducerRecoveryFromTimestamp when a nonzero start is older than the
+	// producer's stateful recovery window, which the server will not serve. A persisted
+	// Producer.TimestampForRecovery is not clamped, so a restart after a downtime longer
+	// than the window always meets it. Fall back to the zero time, which clears the
+	// start and lets the SDK take a full snapshot. Match with errors.Is.
+	ErrRecoveryStartTooOld = producer.ErrRecoveryStartTooOld
+
 	// ErrManagerNotOpen is returned by feed-dependent operations
 	// (RecoverEventOdds, RecoverEventStateful) invoked before the feed
 	// pipeline is up — call Connect first, or let Subscribe lazy-connect
