@@ -572,3 +572,37 @@ func TestSettled_AnUnsettledSnapshotRecoveryEndsAtTheMaximumTimeWhileTheProducer
 		t.Fatalf("ends = %+v past the maximum recovery time with the producer disabled, want one failed", es)
 	}
 }
+
+// Three sessions await an event recovery: one settles through it and closes (it delivered), one
+// closes unsettled, and the last takes it out as not delivered because the producer was
+// disabled while it arrived. What the first delivered stands: the recovery completes, it does
+// not fail for the drop.
+func TestSettled_ADropOfTheLastAwaitedSessionAfterAnotherDeliveredAndClosedCompletes(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.open(3, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	for _, s := range []int{1, 2, 3} {
+		f.snapshotComplete(s, pre, r.requestID)
+	}
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	for _, s := range []int{2, 3} { // session 1 never gets it: its replay is dropped
+		f.snapshotCompleteReceived(s, pre, id)
+	}
+	f.markerSettled(2, pre, id)
+	f.close(2) // delivered
+	f.close(3) // closed unsettled
+	if es := finishesOf(f, id); len(es) != 0 {
+		t.Fatalf("ended while session 1 was still awaited: %+v", es)
+	}
+	f.cat.disabled[pre] = true
+	f.m.recoveryDiscarded(sid(1), pre, id)
+	if es := finishesOf(f, id); len(es) != 1 || !es[0].Completed || !es[0].Event {
+		t.Fatalf("ends = %+v, want one completed event recovery through session 2", es)
+	}
+}
