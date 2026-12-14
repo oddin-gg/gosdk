@@ -529,8 +529,8 @@ func WithHTTPClient(h *http.Client) Option {
 // work (Client.Close teardown, Subscription.Close drain, partial-init
 // rollback inside Connect). The same budget is shared across session and
 // broker teardown so a stuck broker can't compound across sub-shutdowns.
-// Note Client.Close is ABRUPT for active subscriptions — the graceful
-// drain is Subscription.Close. Default 5s. Lower in tests for faster
+// Note Client.Close is ABRUPT for active subscriptions, which is what keeps the
+// resume point safe (see Client.Close). Default 5s. Lower in tests for faster
 // failure; raise for slow brokers.
 func WithShutdownTimeout(d time.Duration) Option {
 	return func(c *Config) { c.shutdownTimeout = d }

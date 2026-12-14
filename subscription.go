@@ -213,7 +213,11 @@ func (s *Subscription) Err() error {
 	}
 }
 
-// Close requests a graceful drain. Idempotent. Like Client.Close, the
+// Close requests a graceful drain. Idempotent. A subscription closed while
+// the client runs leaves the resume point (Producer.TimestampForRecovery) and
+// the SDK no longer recovers for it; closing subscriptions one by one before
+// Client.Close can move the point forward past what one that is behind still
+// missed. To shut down, call Client.Close, which freezes the point first. Like Client.Close, the
 // supplied ctx bounds the CALLER'S WAIT, not the drain work itself:
 //   - On a nil return, shutdown has completed — Done() is closed and
 //     Err() reflects the result.

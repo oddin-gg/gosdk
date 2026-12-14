@@ -1,7 +1,9 @@
-// graceful demonstrates a clean shutdown: drain the subscription on
-// SIGINT, wait up to a deadline, then close the client. The subscription
-// surfaces termination via Done()+Err() so callers can distinguish
-// graceful drain from abrupt failure.
+// graceful demonstrates a clean shutdown that keeps the resume point safe:
+// on SIGINT close the client (it freezes the point before it closes the
+// subscription), then wait up to a deadline for the consumer to read what the
+// subscription had admitted. Closing the subscription first would take it out of
+// the point and could move the point forward past what it missed, so this
+// example does not. The subscription surfaces termination via Done()+Err().
 //
 // Env: TOKEN, ENV.
 package main
@@ -28,10 +30,9 @@ func main() {
 	}
 	cfg := gosdk.NewConfig(token, parseEnv(),
 		gosdk.WithMaxInactivity(20*time.Second),
-		// WithShutdownTimeout IS the drain budget (the ctx passed to
-		// Subscription.Close bounds only the caller's wait) — raise it to
-		// the window this example advertises, or the drain is silently
-		// capped at the 5s default.
+		// WithShutdownTimeout is the budget of the shutdown work (the ctx passed
+		// to Client.Close bounds only the caller's wait) — raise it to the
+		// window this example advertises, or it is capped at the 5s default.
 		gosdk.WithShutdownTimeout(drainDeadline),
 	)
 
@@ -43,8 +44,8 @@ func main() {
 	}
 
 	// Subscribe's ctx bounds SETUP only (lazy-connect dial, queue
-	// topology); the subscription's lifetime is governed by sub.Close /
-	// client.Close below.
+	// topology); the subscription's lifetime is governed by client.Close
+	// below.
 	subCtx, cancelSub := context.WithTimeout(context.Background(), 30*time.Second)
 	sub, err := c.Subscribe(subCtx,
 		gosdk.WithMessageInterest(types.AllMessageInterest),
@@ -65,45 +66,31 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	<-sigCh
-	log.Println("signal received — draining")
+	log.Println("signal received — closing")
 
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainDeadline)
-	defer drainCancel()
-
-	if err := sub.Close(drainCtx); err != nil {
-		log.Printf("subscription drain incomplete: %v", err)
-	}
-
-	// Do NOT block on the consumer here. A clean drain closes Messages()
-	// once the public buffer has been emptied, so THIS example's range-
-	// over-Messages consumer then exits (a slower per-message handler would
-	// still be finishing its last item). On a deadline-bounded drain
-	// Messages() may still be open (e.g. a broker ACK wedged on a stalled
-	// transport keeps the pump from closing it). An unconditional
-	// `<-consumed` here would deadlock: the pump only closes Messages()
-	// once the transport is torn down, and the teardown is client.Close
-	// below — which we would never reach.
-	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// client.Close freezes the resume point, then aborts the subscription:
+	// no new deliveries are pumped, and what it already admitted stays
+	// readable in Messages() until the consumer has read it.
+	closeCtx, cancel := context.WithTimeout(context.Background(), drainDeadline)
 	defer cancel()
 	if err := c.Close(closeCtx); err != nil {
 		log.Printf("client close: %v", err)
 	}
 
-	// After a SUCCESSFUL client.Close the transport is down, so any wedged
-	// ACK is released and Messages() has closed — the consumer goroutine
-	// finishes. If Close returned an error above (deadline/ctx), teardown
-	// may still be completing in the background, which is exactly why the
-	// join below is BOUNDED, never unconditional.
+	// Wait for the consumer to read the admitted rest, BOUNDED: what is not
+	// read before the process ends is lost, and the resume point does not
+	// cover it. After a successful Close Messages() is closed, so the range
+	// loop ends once the buffer is empty.
 	select {
 	case <-consumed:
-	case <-time.After(5 * time.Second):
-		log.Println("consumer goroutine did not finish within the join deadline")
+	case <-time.After(drainDeadline):
+		log.Println("consumer did not read everything within the deadline")
 	}
 
-	if subErr := sub.Err(); subErr != nil && !errors.Is(subErr, context.Canceled) {
+	if subErr := sub.Err(); subErr != nil && !errors.Is(subErr, context.Canceled) && !errors.Is(subErr, gosdk.ErrAlreadyClosed) {
 		log.Printf("subscription terminated abruptly: %v", subErr)
 	} else {
-		log.Println("subscription drained gracefully")
+		log.Println("subscription closed with the client")
 	}
 }
 

@@ -17,4 +17,4 @@ TOKEN=<your-token> ENV=test go run ./examples/basic
 | [recovery/](recovery/main.go) | Explicit event recovery with `RecoveryHandle` (`Done()` / `Result()`), plus connection-event handling. |
 | [multi_locale/](multi_locale/main.go) | Fetching the same entities in several locales; per-locale cache fill-in. |
 | [replay/](replay/main.go) | Replay queue management and playback via `client.Replay()`. |
-| [graceful/](graceful/main.go) | Clean shutdown: drain subscriptions with `sub.Close(ctx)` before `client.Close(ctx)`. |
+| [graceful/](graceful/main.go) | Clean shutdown that keeps the resume point safe: `client.Close(ctx)`, then wait for the consumer to read what was admitted. |
