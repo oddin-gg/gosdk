@@ -30,6 +30,7 @@ type cleanupBroker struct {
 	gate           chan struct{}
 	deleteHang     chan struct{} // QueueDelete parks until closed, on any channel
 	openFreshErr   error         // opening a channel after the first one fails
+	declareEmpty   bool          // declare returns no error and no name
 }
 
 func newCleanupBroker() *cleanupBroker {
@@ -97,6 +98,9 @@ func (c *cleanupChannel) QueueDeclare(string, bool, bool, bool, bool, amqp.Table
 	}
 	c.b.mu.Lock()
 	defer c.b.mu.Unlock()
+	if c.b.declareEmpty {
+		return amqp.Queue{}, nil
+	}
 	c.b.next++
 	name := fmt.Sprintf("amq.gen-%d", c.b.next)
 	c.b.queues[name] = true
@@ -150,9 +154,49 @@ func (c *cleanupChannel) QueueDelete(name string, _, _, _ bool) (int, error) {
 	return 0, nil
 }
 
-func cleanupClient(t *testing.T, b *cleanupBroker) (*Client, *bytes.Buffer) {
+// logSink collects log output; each write is announced on wrote, so a test
+// waits for the line it expects instead of sleeping. The warning of a failed
+// cleanup is logged after the setup returned.
+type logSink struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	wrote chan struct{}
+}
+
+func newLogSink() *logSink { return &logSink{wrote: make(chan struct{}, 64)} }
+
+func (l *logSink) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	l.buf.Write(p)
+	l.mu.Unlock()
+	select {
+	case l.wrote <- struct{}{}:
+	default:
+	}
+	return len(p), nil
+}
+
+func (l *logSink) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func (l *logSink) waitFor(t *testing.T, substr string) {
 	t.Helper()
-	logs := &bytes.Buffer{}
+	timeout := time.After(5 * time.Second)
+	for !strings.Contains(l.String(), substr) {
+		select {
+		case <-l.wrote:
+		case <-timeout:
+			t.Fatalf("%q was never logged: %s", substr, l.String())
+		}
+	}
+}
+
+func cleanupClient(t *testing.T, b *cleanupBroker) (*Client, *logSink) {
+	t.Helper()
+	logs := newLogSink()
 	c := NewClient(dialTestConfig{token: "tok"}, dialTestProbe{}, newJSONLogger(logs))
 	c.conn.Store(&amqp.Connection{})
 	c.openChannel = b.open
@@ -267,9 +311,7 @@ func TestHangingCleanupIsBounded(t *testing.T) {
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("CreateChannel took %v with a hanging cleanup", d)
 	}
-	if !strings.Contains(logs.String(), "timed out") {
-		t.Errorf("the timeout was not logged: %s", logs.String())
-	}
+	logs.waitFor(t, "timed out")
 }
 
 // A cleanup that fails (the channel is closed and no fresh one opens) is
@@ -284,8 +326,74 @@ func TestFailedCleanupIsLoggedNotReturned(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "bind") {
 		t.Fatalf("err = %v, want the bind failure", err)
 	}
-	if !strings.Contains(logs.String(), "could not delete the queue") {
-		t.Errorf("the failed cleanup was not logged: %s", logs.String())
+	logs.waitFor(t, "could not delete the queue")
+}
+
+// blockingWriter parks every write until released.
+type blockingWriter struct {
+	release chan struct{}
+	hit     chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.hit) })
+	<-w.release
+	return len(p), nil
+}
+
+// A user logger that blocks on the cleanup warning does not hold the setup's
+// outcome, and the warning is still logged.
+func TestBlockingLoggerDoesNotHoldTheSetup(t *testing.T) {
+	b := newCleanupBroker()
+	b.bindFailAt = 1
+	b.closeOnFailure = true
+	b.openFreshErr = errors.New("no channel") // the cleanup fails, so it warns
+	w := &blockingWriter{release: make(chan struct{}), hit: make(chan struct{})}
+	t.Cleanup(func() { close(w.release) })
+	c, _ := cleanupClient(t, b)
+	c.logger = newJSONLogger(w)
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("CreateChannel succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the setup was held by the logger")
+	}
+	select {
+	case <-w.hit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the warning was never logged")
+	}
+}
+
+// A declare that returns no error and no name fails the setup: nothing is
+// bound or consumed on a nameless queue.
+func TestDeclareWithoutAQueueNameFailsTheSetup(t *testing.T) {
+	b := newCleanupBroker()
+	b.declareEmpty = true
+	c, _ := cleanupClient(t, b)
+	_, ch, err := c.CreateChannel(t.Context(), []string{"a"}, "ex", 0)
+	if err == nil || !strings.Contains(err.Error(), "empty queue name") {
+		t.Fatalf("err = %v, want the empty queue name failure", err)
+	}
+	if ch != nil {
+		t.Fatal("a channel was returned")
+	}
+	b.mu.Lock()
+	binds := 0
+	for _, chn := range b.channels {
+		binds += chn.binds
+	}
+	b.mu.Unlock()
+	if binds != 0 {
+		t.Fatalf("binds on a nameless queue = %d", binds)
 	}
 }
 

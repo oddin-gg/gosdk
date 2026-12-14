@@ -430,11 +430,17 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 	go func() {
 		declared := ""
 		fail := func(step string, err error) {
+			var warn func()
 			if declared != "" {
-				c.deleteAbandonedQueue(conn, channel, openChannel, declared)
+				warn = c.deleteAbandonedQueue(conn, channel, openChannel, declared)
 			}
 			_ = channel.Close() // best-effort; may itself park until conn teardown
 			setupCh <- setupResult{err: fmt.Errorf("feed: %s: %w", step, c.safeError(err))}
+			// Only after the outcome is delivered: the logger is user code
+			// and must not hold the setup, whatever it does.
+			if warn != nil {
+				warn()
+			}
 		}
 		if prefetch > 0 {
 			if err := channel.Qos(prefetch, 0, false); err != nil {
@@ -445,6 +451,11 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 		queue, err := channel.QueueDeclare("", false, true, true, false, nil)
 		if err != nil {
 			fail("declare queue", err)
+			return
+		}
+		if queue.Name == "" {
+			// Nothing named, so nothing to clean up.
+			fail("declare queue", errors.New("the broker returned an empty queue name"))
 			return
 		}
 		declared = queue.Name
@@ -503,13 +514,15 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 // tries the setup channel; if that is closed (the broker closes a channel on
 // the error that failed the setup) it opens a short-lived one on the same
 // connection. The wait is bounded by queueCleanupTimeout; a failed or timed
-// out cleanup is logged, never returned.
+// out cleanup is never returned: it comes back as a function that logs the
+// warning (nil when there is none), for the caller to run once the setup's
+// outcome is delivered, because the logger is user code.
 func (c *Client) deleteAbandonedQueue(
 	conn *amqp.Connection,
 	channel brokerChannel,
 	openChannel func(*amqp.Connection) (brokerChannel, error),
 	name string,
-) {
+) (warn func()) {
 	done := make(chan error, 1)
 	go func() {
 		_, err := channel.QueueDelete(name, false, false, false)
@@ -535,11 +548,14 @@ func (c *Client) deleteAbandonedQueue(
 	select {
 	case err := <-done:
 		if err != nil {
-			c.logger.WithField("error", c.safeError(err).Error()).Warn("feed: could not delete the queue of a failed subscription setup")
+			return func() {
+				c.logger.WithField("error", c.safeError(err).Error()).Warn("feed: could not delete the queue of a failed subscription setup")
+			}
 		}
 	case <-timer.C:
-		c.logger.Warn("feed: deleting the queue of a failed subscription setup timed out")
+		return func() { c.logger.Warn("feed: deleting the queue of a failed subscription setup timed out") }
 	}
+	return nil
 }
 
 // connection waits for a usable AMQP connection. Returns ctx.Err() if ctx
