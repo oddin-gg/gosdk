@@ -549,3 +549,26 @@ func TestSettled_DelayStabilizationDoesNotBringUpWhileARecoveryAwaitsASettlement
 	}
 	expect(t, f.lastStatus(pre).cause, causeRecoveryCompleted, "cause of the completion")
 }
+
+// A snapshot recovery that every awaited session took but one has not settled through is
+// bound by the maximum recovery time while the producer is disabled, as an event recovery
+// is: it ends failed, with its end told, and the producer is not left with it for ever.
+func TestSettled_AnUnsettledSnapshotRecoveryEndsAtTheMaximumTimeWhileTheProducerIsDisabled(t *testing.T) {
+	f := withSettings(t, func(s *recoverySettings) { s.maxRecoveryTime = 10 * time.Minute })
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	id := r.requestID
+	f.accept(r)
+	f.snapshotCompleteReceived(1, pre, id) // taken, not settled through
+	f.cat.setDisabled(pre, true)
+	f.runWithAlives(10*time.Minute - 2*time.Second)
+	if es := finishesOf(f, id); len(es) != 0 {
+		t.Fatalf("ended before the maximum time: %+v", es)
+	}
+	f.runWithAlives(4 * time.Second)
+	if es := finishesOf(f, id); len(es) != 1 || es[0].Completed {
+		t.Fatalf("ends = %+v past the maximum recovery time with the producer disabled, want one failed", es)
+	}
+}
