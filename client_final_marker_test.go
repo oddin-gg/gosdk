@@ -76,13 +76,19 @@ func finalMarkerHarness(t *testing.T, buffer int, timeout time.Duration) (*oddsF
 // (o.gone.consumerExited, o.gone.loopExited).
 func finalMarkerHarnessWith(t *testing.T, buffer int, timeout time.Duration, withGone bool) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
 	t.Helper()
+	return finalMarkerHarnessMarkers(t, buffer, timeout, withGone, true)
+}
+
+// finalMarkerHarnessMarkers is finalMarkerHarnessWith with the recovery markers on or off.
+func finalMarkerHarnessMarkers(t *testing.T, buffer int, timeout time.Duration, withGone, markers bool) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
+	t.Helper()
 	l := &factLog{}
 	o := factSession(l, &stepClock{})
 	if withGone {
 		o.gone = &sessionGone{post: o.postGone}
 	}
 	o.msgCh = make(chan sessionEnvelope)
-	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger(), cfg: Config{recoveryMarkers: true}}
+	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger(), cfg: Config{recoveryMarkers: markers}}
 	a := &delayedActor{factLog: l, c: c, release: make(chan struct{})}
 	o.recoveryMessageProcessor = a
 	sub := &Subscription{
@@ -524,5 +530,35 @@ func TestMarkerSend_WarnsAboutASlowConsumerLikeAnEnvelope(t *testing.T) {
 	m := <-sub.messages
 	if m.RecoveryMarker == nil || m.RecoveryMarker.RequestID != 5 {
 		t.Fatalf("message = %+v, want the marker of request 5", m)
+	}
+}
+
+// With the markers off a terminal error of the session does not abort the subscription while
+// the stream is open: the pump holds a delivery for a consumer that is late, and it still
+// sends it (as StrategyThrow always did) before it sees the error at the close of the stream.
+func TestTerminalError_WithMarkersOffDoesNotDropTheDeliveryThePumpHolds(t *testing.T) {
+	o, _, _, sub := finalMarkerHarnessMarkers(t, 1, 50*time.Millisecond, false, false)
+	sub.messages <- types.SessionMessage{} // full: the next delivery waits in the pump's hand
+	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), nil), types.AllMessageInterest, nil, false, nil, 0, 1)
+	boom := errors.New("terminal")
+	o.setErr(boom)
+	select {
+	case <-sub.Done():
+		t.Fatal("the subscription was aborted at the terminal error while the pump held a delivery")
+	case <-time.After(300 * time.Millisecond): // six times the shutdown budget
+	}
+	<-sub.Messages() // the late consumer reads: the held delivery is admitted
+	m := readMessage(t, sub)
+	if !replayOf(m) {
+		t.Fatalf("held delivery = %+v, want the message the pump held", m)
+	}
+	close(o.msgCh)
+	select {
+	case <-sub.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done() did not close at the end of the stream")
+	}
+	if !errors.Is(sub.Err(), boom) {
+		t.Fatalf("Err() = %v, want the terminal error", sub.Err())
 	}
 }

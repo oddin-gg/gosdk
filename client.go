@@ -1953,7 +1953,10 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 	}
 	// a terminal error of the session reaches the subscription whatever the pump is blocked
 	// on: a full Messages() must not hide it (abortWithErr never blocks)
-	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok {
+	// Only with recovery markers on: they are what a pump can be blocked on while the stream is
+	// open. Without them the pump sees the terminal error when the stream closes, and the
+	// abort of a watcher would drop the delivery the pump holds for a consumer that is late.
+	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok && c.cfg.recoveryMarkers {
 		go func() {
 			select {
 			case <-t.terminal():
