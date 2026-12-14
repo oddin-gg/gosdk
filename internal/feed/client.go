@@ -140,12 +140,19 @@ type brokerChannel interface {
 // would remove it, and it keeps collecting messages of the keys already
 // bound. The expiry removes it without any client action.
 //
-// The reopen retry pauses channelReopenRetry (500 ms) between attempts, so
-// at most expiry/pause (about 60) such queues exist at once, each gone
-// within the expiry. 30 s is far longer than a healthy declare-to-consume
-// gap; if a stalled broker exceeds it the consume fails and the setup is
-// retried. A broker policy with a shorter expires applies the lower value.
-const subscriptionQueueExpiry = int32(30_000)
+// Binding is not use: the expiry runs from the declare until the consume
+// starts, and an event-specific subscription binds one routing key per event,
+// one broker round trip each. 10 minutes leaves a wide margin for thousands
+// of binds even at a slow round trip, and a setup that needs longer fails
+// at the consume and is retried.
+//
+// The trade-off: the queue of an abandoned setup lives up to that long on
+// the broker, collecting the messages of the keys already bound. How many
+// such queues exist at once is not bounded by the expiry: it follows the
+// rate of failed setups (the reopen retry pauses channelReopenRetry between
+// attempts); each one is gone within the expiry. A broker policy with a
+// shorter expires applies the lower value.
+const subscriptionQueueExpiry = int32(600_000)
 
 // openResult is one Open attempt's outcome record — see openAttempt.
 type openResult struct {

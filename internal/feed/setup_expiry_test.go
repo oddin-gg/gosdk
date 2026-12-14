@@ -60,7 +60,7 @@ func expiryClient(ch *expiryChannel) *Client {
 	return c
 }
 
-// The declare carries x-expires with the constant, so the broker removes the
+// The declare carries x-expires (10 minutes), so the broker removes the
 // queue of a setup that never got a consumer.
 func TestSubscriptionQueueIsDeclaredWithExpiry(t *testing.T) {
 	ch := newExpiryChannel()
@@ -74,11 +74,10 @@ func TestSubscriptionQueueIsDeclaredWithExpiry(t *testing.T) {
 	if !ok {
 		t.Fatalf("declare arguments %v carry no x-expires", args)
 	}
-	if got != subscriptionQueueExpiry {
-		t.Errorf("x-expires = %v, want %v", got, subscriptionQueueExpiry)
-	}
-	if subscriptionQueueExpiry <= 0 {
-		t.Errorf("x-expires must be positive, got %d", subscriptionQueueExpiry)
+	// The literal on purpose: a wrong constant must fail here. The broker
+	// takes x-expires in milliseconds as an integer (10 minutes).
+	if v, isInt32 := got.(int32); !isInt32 || v != 600000 {
+		t.Errorf("x-expires = %#v, want int32(600000)", got)
 	}
 }
 
