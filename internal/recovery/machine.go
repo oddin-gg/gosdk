@@ -2518,7 +2518,7 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 // (wouldReset): the running machine would have made it then, with the gaps read at that time
 // (lane.resetAsksZero), which a later fresh sample does not undo.
 func (m *machine) netResetAsksZero(s *session, t *track, l *lane) bool {
-	if s.wouldReset {
+	if s.wouldReset && l.resetNoted {
 		return l.resetAsksZero
 	}
 	return m.netMayReset(s) && m.netGapAsksZero(s, t, l)
@@ -3458,7 +3458,7 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 			if l.disabledSet {
 				consider(l.disabledFrom)
 			}
-			if s.wouldReset {
+			if s.wouldReset && l.resetNoted {
 				consider(l.resetFrom)
 			}
 		}
@@ -3956,6 +3956,7 @@ func (m *machine) noteWouldReset(s *session) {
 		// where the reset's loseLane would open the lane's gap: it can reach back past the
 		// checkpoint through a completion's jump the lane has not settled
 		l.resetFrom = m.lossStart(s, l)
+		l.resetNoted = true
 	}
 }
 
@@ -5103,6 +5104,10 @@ type lane struct {
 	// resetFrom is where the loseLane of that reset would have opened the lane's gap
 	// (lossStart), read with resetAsksZero: the resume point is no later than it.
 	resetFrom time.Time
+	// resetNoted says the lane was in the session when the would-be reset was recorded, so
+	// resetAsksZero and resetFrom hold a decision (a zero is a valid one); a lane that joined
+	// later has none and follows its own rule.
+	resetNoted bool
 	// owed are the starts of the recoveries that ended without reaching the lane, whose record
 	// (ended.undelivered) was forgotten for the later ones (remembered): the lane's queue may
 	// still hold their replay, so a recovery that asks for it again asks from them too
