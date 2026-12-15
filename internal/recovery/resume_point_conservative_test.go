@@ -122,8 +122,11 @@ func TestResumePointZeroWhileALateAliveIsHeldOverACompletedFullSnapshot(t *testi
 }
 
 // The client's start X is set after the first full snapshot was refused, a new subscription opens
-// during the backoff, and the original one closes. The owed zero goes with the closed session: the
-// remaining lane starts from X, never later, the client's own statement of what it has processed.
+// during the backoff, and the original one closes. Design decision: an obligation (the owed zero)
+// belongs to a lane. When the lane's session closes, its obligation goes with it, like its gap;
+// the remaining subscription starts no later than the client's own start X, the client's
+// statement of what it has processed. A full snapshot stays owed to a lane until one completes
+// for it or the lane's session closes.
 func TestNewSubscriptionDuringBackoffStartsFromTheClientStart(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
@@ -140,5 +143,22 @@ func TestNewSubscriptionDuringBackoffStartsFromTheClientStart(t *testing.T) {
 	}
 	if !ln.checkpoint.Equal(ln.gap.from) || ln.checkpoint.After(x) {
 		t.Fatalf("the new lane's checkpoint %s, want %s no later than %s", fmtTime(ln.checkpoint), fmtTime(ln.gap.from), fmtTime(x))
+	}
+	// the owed zero is session 1's obligation: while it is open it is still asked
+	checkResume(t, f, pre, "the original session still open")
+	if got, ok := f.resume(pre); !ok || !got.IsZero() {
+		t.Fatalf("with session 1 open the point is %s (%v), want the zero time", fmtTime(got), ok)
+	}
+	f.close(1)
+	if one := f.m.session(sid(1)); one != nil {
+		t.Fatal("setup: session 1 is open")
+	}
+	next := askedAfter(t, f, pre, req)
+	if next.after.IsZero() || next.after.After(x) {
+		t.Fatalf("the request after session 1 closed asks %s, want a timed start no later than the client start %s", fmtTime(next.after), fmtTime(x))
+	}
+	checkResume(t, f, pre, "the remaining subscription")
+	if got, ok := f.resume(pre); !ok || got.IsZero() || got.After(x) {
+		t.Fatalf("the point after session 1 closed is %s (%v), want a time no later than %s", fmtTime(got), ok, fmtTime(x))
 	}
 }
