@@ -2720,10 +2720,16 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 //
 // A nonzero start older than the producer's stateful recovery window is rejected with
 // an error that matches ErrRecoveryStartTooOld (errors.Is). The persisted point is not
-// clamped, so a restart after a downtime longer than the window always meets it; the
-// fallback is to call this again with the zero time, which clears the start, so the
-// first recovery has no start of its own: it is a full snapshot, or, when
-// WithInitialSnapshotTime is set, that interval back from the feed's start.
+// clamped, so a restart after a downtime longer than the window always meets it. The
+// fallbacks work only before Connect: after it a retry with the zero time returns nil
+// and the first recovery still uses the start set before. A consumer that keeps its
+// own state calls this again with a start just inside the window: now less
+// Producer.StatefulRecoveryWindowInMinutes, plus the SDK's edge margin (one minute, at
+// most a quarter of the window); it still covers a match that closed during the
+// downtime. The zero time clears the start and suits a fresh start only: the first
+// recovery has no start of its own, and with the default settings it recovers only the
+// matches that are not closed or cancelled; when WithInitialSnapshotTime is set it
+// asks that interval back from the producer's time when the subscription opens.
 //
 // The point to persist is Producer.TimestampForRecovery: the oldest time a
 // subscription may still be missing messages from. It does not cover the

@@ -69,7 +69,7 @@ var ErrNotOpened = errors.New("producer manager: not opened (call Open first)")
 
 // ErrRecoveryStartTooOld is returned (wrapped) by SetProducerRecoveryFromTimestamp
 // when a nonzero start is older than the producer's stateful recovery window.
-var ErrRecoveryStartTooOld = errors.New("producer manager: recovery start older than the stateful recovery window")
+var ErrRecoveryStartTooOld = errors.New("recovery start older than the stateful recovery window")
 
 // producerCached returns a producer by id WITHOUT triggering a lazy Open.
 // Callers must have ensured Open was called first (recovery hot path

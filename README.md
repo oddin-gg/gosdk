@@ -504,14 +504,28 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer's stateful recovery window is rejected with an error that matches
   `gosdk.ErrRecoveryStartTooOld`. The persisted `TimestampForRecovery()` is not
   clamped, so a restart after a downtime longer than the window always meets it.
-  Fall back to the zero time, which clears the start: the first recovery then has no
-  start of its own and is a full snapshot, or the `WithInitialSnapshotTime` interval
-  back when that option is set:
+  The fallbacks work only before `Connect`: after it a retry with the zero time
+  returns nil and changes nothing, and the first recovery still uses the start set
+  before.
+  - A consumer that keeps its own state takes a start just inside the window: the
+    producer's window (`Producer.StatefulRecoveryWindowInMinutes()`) back from now, plus
+    the SDK's edge margin (one minute, at most a quarter of the window). It still covers
+    a match that closed during the downtime.
+  - The zero time suits a fresh start only. It clears the start, so the first recovery
+    has no start of its own: with the default settings it recovers only the matches
+    that are not closed or cancelled, and a match that closed during the downtime gets
+    no result again. With `WithInitialSnapshotTime` set it asks that interval back from
+    the producer's time when the subscription opens.
 
   ```go
+  // before c.Connect
   err := c.SetProducerRecoveryFromTimestamp(ctx, id, saved)
   if errors.Is(err, gosdk.ErrRecoveryStartTooOld) {
-      err = c.SetProducerRecoveryFromTimestamp(ctx, id, time.Time{}) // no start of its own
+      p, perr := c.Producer(ctx, id)
+      if perr != nil { /* handle */ }
+      window := time.Duration(p.StatefulRecoveryWindowInMinutes()) * time.Minute
+      inside := time.Now().Add(-window + min(time.Minute, window/4)) // just inside the window
+      err = c.SetProducerRecoveryFromTimestamp(ctx, id, inside)
   }
   ```
 
@@ -527,7 +541,7 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   the producer, the producer's clock is not known yet, and the SDK cannot place the
   disable on it: until that alive `TimestampForRecovery()` is the zero time, a full
   snapshot, whatever start the client set (with an initial snapshot interval, the start
-  a cold start asks from, the interval back from the feed's start, or the point itself
+  a cold start asks from, the interval back from the producer's time when the subscription opens, or the point itself
   where that is earlier, also for a producer the SDK learns later), also for a producer disabled before the feed
   opened and never enabled since. When the client enables the producer
   again, every subscription that receives it gets a gap from its disabled start (one

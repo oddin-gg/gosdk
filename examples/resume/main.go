@@ -1,10 +1,13 @@
-// resume restores a persisted resume point, falls back to a start of no
-// point of its own (a full snapshot, or the WithInitialSnapshotTime interval)
-// when it is older than the producer's recovery window, and connects so the
-// first recovery of the producer starts from it.
+// resume restores a persisted resume point, falls back to a start just inside
+// the producer's recovery window when it is older than the window, and connects
+// so the first recovery of the producer starts from it. The fallback is for a
+// consumer that keeps its own state: the zero time would ask without a start,
+// which recovers only the matches that are not closed or cancelled, so it is
+// for a fresh start only.
 //
-// Env: TOKEN (required), PRODUCER_ID (required), RESUME_FROM (RFC 3339, the
-// value saved from Producer.TimestampForRecovery on the last run).
+// Env: TOKEN (required), PRODUCER_ID (required), ENV (integration, test or
+// production; default integration), RESUME_FROM (RFC 3339, the value saved
+// from Producer.TimestampForRecovery on the last run).
 package main
 
 import (
@@ -21,6 +24,20 @@ import (
 	"github.com/oddin-gg/gosdk/types"
 )
 
+func env() types.Environment {
+	switch v := os.Getenv("ENV"); v {
+	case "production":
+		return types.ProductionEnvironment
+	case "test":
+		return types.TestEnvironment
+	case "integration", "":
+		return types.IntegrationEnvironment
+	default:
+		log.Fatalf("ENV=%q not recognized (want production / test / integration)", v)
+		return types.UnknownEnvironment // unreachable
+	}
+}
+
 func main() {
 	token := os.Getenv("TOKEN")
 	id, err := strconv.Atoi(os.Getenv("PRODUCER_ID"))
@@ -34,35 +51,62 @@ func main() {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	c, err := gosdk.New(ctx, gosdk.NewConfig(token, types.IntegrationEnvironment))
+	// A fresh bounded context per operation, so a slow step does not eat the
+	// budget of the next.
+	op := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 30*time.Second)
+	}
+
+	ctx, cancel := op()
+	c, err := gosdk.New(ctx, gosdk.NewConfig(token, env()))
+	cancel()
 	if err != nil {
 		log.Fatalf("gosdk.New: %v", err)
 	}
 	defer func() { _ = c.Close(context.Background()) }()
 
-	// Restore the point before Connect. A start older than the producer's
-	// recovery window is rejected; start from zero (a full snapshot) then.
+	// Restore the point before Connect (after it a retry with the zero time
+	// does nothing). A start older than the producer's recovery window is
+	// rejected; take a start just inside the window then: the window back
+	// from now plus the SDK's edge margin (one minute, at most a quarter of
+	// the window). It still covers a match that closed during the downtime,
+	// which the zero time (no start) would not, so the zero time is for a
+	// fresh start only.
+	ctx, cancel = op()
 	err = c.SetProducerRecoveryFromTimestamp(ctx, id, saved)
+	cancel()
 	if errors.Is(err, gosdk.ErrRecoveryStartTooOld) {
-		log.Printf("resume point %s is too old, taking a full snapshot", saved.Format(time.RFC3339))
-		err = c.SetProducerRecoveryFromTimestamp(ctx, id, time.Time{})
+		ctx, cancel = op()
+		prod, perr := c.Producer(ctx, id)
+		cancel()
+		if perr != nil {
+			log.Fatalf("producer: %v", perr)
+		}
+		window := time.Duration(prod.StatefulRecoveryWindowInMinutes()) * time.Minute
+		inside := time.Now().Add(-window + min(time.Minute, window/4))
+		log.Printf("resume point %s is too old, resuming from %s, just inside the window",
+			saved.Format(time.RFC3339), inside.Format(time.RFC3339))
+		ctx, cancel = op()
+		err = c.SetProducerRecoveryFromTimestamp(ctx, id, inside)
+		cancel()
 	}
 	if err != nil {
 		log.Fatalf("set recovery start: %v", err)
 	}
 
-	if err := c.Connect(ctx); err != nil {
+	ctx, cancel = op()
+	err = c.Connect(ctx)
+	cancel()
+	if err != nil {
 		log.Fatalf("connect: %v", err)
 	}
 	log.Println("connected")
 
 	// Subscribing opens the feed; the first recovery of the producer asks
 	// from the point set above. Subscribe's ctx bounds setup only.
-	subCtx, cancelSub := context.WithTimeout(context.Background(), 30*time.Second)
-	sub, err := c.Subscribe(subCtx, gosdk.WithMessageInterest(types.AllMessageInterest))
-	cancelSub()
+	ctx, cancel = op()
+	sub, err := c.Subscribe(ctx, gosdk.WithMessageInterest(types.AllMessageInterest))
+	cancel()
 	if err != nil {
 		log.Fatalf("subscribe: %v", err)
 	}
@@ -76,14 +120,33 @@ func main() {
 
 	// The producer's accessors read its live state, so this handle still
 	// reports the resume point after the client is closed.
+	ctx, cancel = op()
 	prod, err := c.Producer(ctx, id)
+	cancel()
 	if err != nil {
 		log.Fatalf("producer: %v", err)
 	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
+	// A signal is a clean stop. Messages() closing first means the
+	// subscription ended on its own (for example under StrategyThrow): report
+	// sub.Err() and persist no point after a failed run.
+	var runErr error
+	select {
+	case <-sigCh:
+	case <-consumed:
+		// Err is set once Done is closed.
+		select {
+		case <-sub.Done():
+		case <-time.After(5 * time.Second):
+		}
+		runErr = sub.Err()
+		if runErr == nil {
+			runErr = errors.New("the subscription ended")
+		}
+		log.Printf("subscription ended: %v", runErr)
+	}
 
 	// Shut down with Client.Close: it freezes the resume point before it
 	// closes the subscriptions. Do not close the subscription first: one
@@ -103,6 +166,10 @@ func main() {
 	}
 	if closeErr != nil {
 		log.Printf("close: %v; not persisting a resume point", closeErr)
+		return
+	}
+	if runErr != nil {
+		log.Print("the run failed; not persisting a resume point")
 		return
 	}
 	log.Printf("persist this resume point: %s", prod.TimestampForRecovery().Format(time.RFC3339))

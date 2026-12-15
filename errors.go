@@ -70,9 +70,18 @@ var (
 	// Client.SetProducerRecoveryFromTimestamp when a nonzero start is older than the
 	// producer's stateful recovery window, which the server will not serve. A persisted
 	// Producer.TimestampForRecovery is not clamped, so a restart after a downtime longer
-	// than the window always meets it. Fall back to the zero time, which clears the
-	// start, so the first recovery has no start of its own: a full snapshot, or
-	// the WithInitialSnapshotTime interval when set. Match with errors.Is.
+	// than the window always meets it. Match with errors.Is.
+	//
+	// Two fallbacks, both only before Connect: after it a retry with the zero time
+	// returns nil and changes nothing, the first recovery still uses the start set
+	// before. A consumer that keeps its own state takes a start just inside the window:
+	// the producer's window (Producer.StatefulRecoveryWindowInMinutes) back from now,
+	// plus the SDK's edge margin (one minute, at most a quarter of the window). It still
+	// covers a match that closed during the downtime. The zero time suits a fresh start
+	// only: it clears the start, so the request has no start of its own, and with the
+	// default settings it recovers only the matches that are not closed or cancelled
+	// (with WithInitialSnapshotTime, that interval back from the producer's time when
+	// the subscription opens).
 	ErrRecoveryStartTooOld = producer.ErrRecoveryStartTooOld
 
 	// ErrManagerNotOpen is returned by feed-dependent operations
