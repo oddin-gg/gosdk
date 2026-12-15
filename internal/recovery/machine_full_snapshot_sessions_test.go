@@ -12,10 +12,15 @@ import (
 func checkResume(t *testing.T, f *feed, p int, what string) {
 	t.Helper()
 	got, ok := f.resume(p)
+	tr := f.m.byID[p]
 	if !ok {
+		for _, s := range f.m.sessions {
+			if s.lane(p) != nil {
+				t.Fatalf("%s: a session receives producer %d and no resume point was ever published", what, p)
+			}
+		}
 		return
 	}
-	tr := f.m.byID[p]
 	var earliest time.Time
 	first := true
 	see := func(g *gap) {

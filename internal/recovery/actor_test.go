@@ -3534,3 +3534,53 @@ func TestActor_AMarkerOfAnotherProducerSharingTheIDIsForeign(t *testing.T) {
 		t.Fatalf("the genuine marker: awaits=%v err=%v, want true", got, err)
 	}
 }
+
+// A channel loss left unhandled at the close (the shutdown budget is spent) of a lane that keeps
+// the jump of a completed full snapshot would open a gap that asks a full snapshot: the point
+// the client keeps is the zero time, as handling the loss makes it, not the lane's timed start.
+func TestActor_LossLeftUnhandledAtTheCloseOfALaneThatWouldAskAFullSnapshotPublishesTheZero(t *testing.T) {
+	run := func(finishWait time.Duration) time.Time {
+		r := newActorRig(t)
+		blockRecoveryPosts(r)
+		r.startWith(types.AllMessageInterest, 1)
+		r.postAlive(liveID, true)
+		r.a.drain()
+		first := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: first, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: first})
+		// the session takes a message, so that its checkpoint is a time, and then a full snapshot
+		// completes again (a recovery asked after a loss, its jump the lane keeps until it takes
+		// something after it): the same state as that completion leaves, set up directly
+		r.clock.advance(5 * time.Second)
+		taken := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.drainAll()
+		r.clock.advance(time.Second)
+		m := r.a.machine
+		l := m.session(sid(1)).lane(liveID)
+		l.jump(m.mono(), time.Time{}, false)
+		if len(l.jumps) != 1 || l.gap != nil || l.missedFull || l.checkpoint.IsZero() {
+			t.Fatalf("setup: jumps %+v gap %+v checkpoint %v", l.jumps, l.gap, l.checkpoint)
+		}
+		if got := r.timestampForRecovery(liveID); got.IsZero() {
+			t.Fatalf("setup: the point before the loss is the zero time")
+		}
+		if m.lossStart(m.session(sid(1)), l).IsZero() || !m.lossNeedsFull(m.session(sid(1)), l) {
+			t.Fatalf("setup: the loss start is zero or needs no full snapshot")
+		}
+		r.a.finishWait = finishWait
+		r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+		r.closeBeforeRunning()
+		return r.timestampForRecovery(liveID)
+	}
+	for _, c := range []struct {
+		name       string
+		finishWait time.Duration
+	}{{"handled", 2 * time.Second}, {"left unhandled", 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			if point := run(c.finishWait); !point.IsZero() {
+				t.Fatalf("the point = %v, want the zero time (a full snapshot)", point)
+			}
+		})
+	}
+}

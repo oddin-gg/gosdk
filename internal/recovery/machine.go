@@ -989,6 +989,15 @@ func (m *machine) lossStart(s *session, l *lane) time.Time {
 	return earlierOf(l.start(), m.dropStart(s, l))
 }
 
+// lossNeedsFull says a loss of the session's queue now would make the lane's gap ask a full
+// snapshot through what the queue may hold of the recoveries the gap's start reaches back past
+// (laneHeldAsked), as loseLane decides it. The other holder, a lane that missed a full snapshot
+// (missedFull), keeps the published point at the zero time already (owesFullSnapshot).
+func (m *machine) lossNeedsFull(s *session, l *lane) bool {
+	t := m.byID[l.producer]
+	return t != nil && m.laneHeldAsked(t, s, l, m.lossStart(s, l)).fullSnapshot()
+}
+
 // dropStart is where what a loss of the session's queue drops itself starts: the lane's
 // checkpoint, or earlier the checkpoint it had at the first delivery the session took and
 // has not reported yet, or at its own last take, completions since accounted for. A late
@@ -2383,15 +2392,18 @@ func (m *machine) asksFullSnapshot(t *track) bool {
 	return false
 }
 
-// owesFullSnapshot says the resume point published to the client is the zero time: the
-// producer asks a full snapshot again (asksFullSnapshot), or one is owed that the next request
-// does not ask for yet. A full snapshot in flight that a gap's renumbering took the zero from
-// (gap.renumberedFrom) is no snapshot complete for anyone until it completes: the zero is
-// still owed, and settleDeferredZero puts it back or closes it at the end of the recovery. A
-// late lane's lateAsked holding the zero is what the lane's gap would ask for if the late
-// spell became one, so the point stays the zero too: at worst one needless full snapshot after
-// a restart, never a loss. asksFullSnapshot itself stays as it is, as it decides the request:
-// a request made while the snapshot is in flight asks a timed start for the rest of the gap.
+// owesFullSnapshot says the resume point published to the client is the zero time. It is a
+// superset predicate, conservative by design (the owner's choice: a needless full snapshot
+// after a restart is acceptable, a timed point that can skip state is not): it holds whenever
+// any state exists from which the running machine could still come to ask a full snapshot.
+// That is the producer asking one again (asksFullSnapshot); a gap's renumbering that took the
+// zero off gap.asked (gap.renumberedFrom, put back or closed by settleDeferredZero); any lane
+// of the session set that missed a full snapshot (missedFull), with a gap or not, late or
+// not, as catching up may open the gap that asks it; a late lane's lateAsked holding the zero;
+// and a lane with a late alive held and not judged yet next to a full snapshot's jump
+// (heldFull), which judging would turn into lateAsked. asksFullSnapshot itself stays as it is,
+// as it decides the request: a request made while the snapshot is in flight asks a timed
+// start for the rest of the gap.
 func (m *machine) owesFullSnapshot(t *track) bool {
 	if m.asksFullSnapshot(t) {
 		return true
@@ -2401,7 +2413,7 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 	}
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
-			if l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() {
+			if l.missedFull || l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() || l.heldFull() {
 				return true
 			}
 		}
@@ -4898,6 +4910,22 @@ type lane struct {
 	// every delivery it took before it (session.settled) and the lane has taken something
 	// after it (lastAt): a quiet lane starts at the checkpoint of its last take.
 	jumps []jump
+}
+
+// heldFull says the lane keeps a late alive not judged yet while a full snapshot's jump is
+// kept: judging the alive may put the zero into lateAsked, so the lane may come to ask a full
+// snapshot (owesFullSnapshot). Conservative: the jump need not come after the alive's take.
+// (The starts a held alive carries, jumpedBy, are later than the checkpoint, never the zero.)
+func (l *lane) heldFull() bool {
+	if len(l.held) == 0 {
+		return false
+	}
+	for _, j := range l.jumps {
+		if j.asked.fullSnapshot() {
+			return true
+		}
+	}
+	return false
 }
 
 // heldLate is a late alive not judged yet: when the session took it, on the monotonic

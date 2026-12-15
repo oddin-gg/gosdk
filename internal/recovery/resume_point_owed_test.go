@@ -87,7 +87,10 @@ func TestResumePointZeroWhenClientStartSetDuringFirstFullSnapshot(t *testing.T) 
 			f.m.beginClosing()
 			f.m.publishResumePoints()
 			f.close(1)
-			point, _ := f.out.lastPoint(pre)
+			point, ok := f.out.lastPoint(pre)
+			if !ok {
+				t.Fatalf("%s: no point published", mode)
+			}
 			if first := restartFirstRequest(t, point); !first.after.IsZero() {
 				t.Errorf("%s: first full snapshot never completed, client start set to %s meanwhile; point %s, restart asks timed %s", mode, fmtTime(x), fmtTime(point), fmtTime(first.after))
 			}
@@ -105,7 +108,17 @@ func TestResumePointZeroWhileLateLaneKeepsFullSnapshot(t *testing.T) {
 	f.complete(p, 1, 2)
 	f.m.publishResumePoints()
 	if !l.lateSet || !l.lateAsked.fullSnapshot() {
-		t.Skipf("setup: lane late=%v lateAsked=%v gap=%+v", l.lateSet, l.lateAsked, l.gap)
+		t.Fatalf("setup: lane late=%v lateAsked=%v gap=%+v", l.lateSet, l.lateAsked, l.gap)
+	}
+	// the late lane's lateAsked is the only holder of the zero
+	if l.gap != nil || l.missedFull || len(l.held) != 0 {
+		t.Fatalf("setup: another holder of the zero: gap=%+v missedFull=%v held=%d", l.gap, l.missedFull, len(l.held))
+	}
+	if tr := f.m.byID[pre]; tr.gap != nil || tr.rewind != nil || f.m.asksFullSnapshot(tr) || !f.m.owesFullSnapshot(tr) {
+		t.Fatalf("setup: owes=%v asks=%v, want lateAsked alone to owe", f.m.owesFullSnapshot(tr), f.m.asksFullSnapshot(tr))
+	}
+	if got, ok := f.out.lastPoint(pre); !ok || !got.IsZero() {
+		t.Fatalf("published point %s (%v) while lateAsked holds the zero, want the zero time", fmtTime(got), ok)
 	}
 	f.m.beginClosing()
 	f.m.publishResumePoints()
@@ -137,21 +150,21 @@ func TestResumePointAfterEveryEndOfFullSnapshot(t *testing.T) {
 		{"refused pre, completed live for all", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.refuse(p)
 			f.complete(l, 1, 2)
-		}, true, false, false},
-		{"completed for session 1 only (2 opened mid-flight, lost nothing: owes nothing)", func(t *testing.T, f *feed, p, l snapshotRequest) {
+		}, true, true, false},
+		{"completed for session 1 only (2 opened mid-flight keeps missedFull: conservative zero)", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.complete(p, 1)
 			f.complete(l, 1)
-		}, false, false, false},
+		}, true, true, false},
 		{"completed for session 1 only, 2 then loses its queue", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.complete(p, 1)
 			f.complete(l, 1)
 			f.lost(2)
 			f.reopened(2)
 		}, true, true, false},
-		{"completed for all", func(t *testing.T, f *feed, p, l snapshotRequest) {
+		{"completed for all (2 opened mid-flight, was not awaited: missedFull stays, conservative zero)", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.complete(p, 1, 2)
 			f.complete(l, 1, 2)
-		}, false, false, false},
+		}, true, true, false},
 		{"discarded", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.accept(p)
 			f.m.recoveryDiscarded(sid(1), pre, p.requestID)
@@ -187,8 +200,11 @@ func TestResumePointAfterEveryEndOfFullSnapshot(t *testing.T) {
 			f.m.publishResumePoints()
 			f.close(1)
 			f.close(2)
-			pp, _ := f.out.lastPoint(pre)
-			lp, _ := f.out.lastPoint(live)
+			pp, pok := f.out.lastPoint(pre)
+			lp, lok := f.out.lastPoint(live)
+			if !pok || !lok {
+				t.Fatalf("a point of every producer is published at the close: pre %v live %v", pok, lok)
+			}
 			if pp.IsZero() != c.pre {
 				t.Errorf("pre point zero=%v (%s), want %v", pp.IsZero(), fmtTime(pp), c.pre)
 			}
@@ -225,9 +241,50 @@ func TestResumePointZeroWhileProducerOrRewindGapIsRenumbered(t *testing.T) {
 			f.m.renumbering(tr, g)
 			g.seq = a.covers + 1
 			f.m.publishResumePoints()
-			if point, _ := f.out.lastPoint(pre); !point.IsZero() {
+			if point, ok := f.out.lastPoint(pre); !ok || !point.IsZero() {
 				t.Errorf("point %s while the full snapshot in flight is complete for no one, want the zero time", fmtTime(point))
 			}
 		})
+	}
+}
+
+// With no session opened mid-flight nothing is missed: once the full snapshot completes for the
+// only session the point is a time again (no needless zero), and a transition from the timed
+// point published before to an owed full snapshot replaces it.
+func TestResumePointTimedThenOwedThenTimedAgain(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), statefulWindow)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	f.alive(live)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.complete(f.lastSnapshot(live), 1)
+	f.advance(10 * time.Second)
+	f.alive(pre)
+	f.alive(live)
+	timed, ok := f.resume(pre)
+	if !ok || timed.IsZero() {
+		t.Fatalf("the point after the first full snapshot is %s (%v), want a time", fmtTime(timed), ok)
+	}
+	f.lost(1)
+	f.reopened(1)
+	f.alive(pre)
+	f.alive(live)
+	p := f.lastSnapshot(pre)
+	if !p.after.IsZero() {
+		t.Fatalf("setup: the second request is a start %s", fmtTime(p.after))
+	}
+	owed, ok := f.resume(pre)
+	if !ok || !owed.IsZero() {
+		t.Fatalf("the point while a full snapshot is owed is %s (%v), want the zero time replacing %s", fmtTime(owed), ok, fmtTime(timed))
+	}
+	if pts := f.out.pointsOf(pre); len(pts) < 2 || pts[len(pts)-2].IsZero() || !pts[len(pts)-1].IsZero() {
+		t.Fatalf("points %v: want a timed point followed by the zero", pts)
+	}
+	f.complete(p, 1)
+	f.complete(f.lastSnapshot(live), 1)
+	again, ok := f.resume(pre)
+	if !ok || again.IsZero() {
+		t.Fatalf("the point after the full snapshot completed is %s (%v), want a time", fmtTime(again), ok)
 	}
 }
