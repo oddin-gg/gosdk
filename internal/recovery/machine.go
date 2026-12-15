@@ -2383,6 +2383,32 @@ func (m *machine) asksFullSnapshot(t *track) bool {
 	return false
 }
 
+// owesFullSnapshot says the resume point published to the client is the zero time: the
+// producer asks a full snapshot again (asksFullSnapshot), or one is owed that the next request
+// does not ask for yet. A full snapshot in flight that a gap's renumbering took the zero from
+// (gap.renumberedFrom) is no snapshot complete for anyone until it completes: the zero is
+// still owed, and settleDeferredZero puts it back or closes it at the end of the recovery. A
+// late lane's lateAsked holding the zero is what the lane's gap would ask for if the late
+// spell became one, so the point stays the zero too: at worst one needless full snapshot after
+// a restart, never a loss. asksFullSnapshot itself stays as it is, as it decides the request:
+// a request made while the snapshot is in flight asks a timed start for the rest of the gap.
+func (m *machine) owesFullSnapshot(t *track) bool {
+	if m.asksFullSnapshot(t) {
+		return true
+	}
+	if t.gap != nil && t.gap.renumberedFrom != nil || t.rewind != nil && t.rewind.renumberedFrom != nil {
+		return true
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			if l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // earliestInWindow is the earliest time at or after low among the starts of the producer's
 // gap, the client's rewind and its lanes' gaps, and the starts of the recoveries that its
 // lanes' gaps ask for again (gap.asked), and whether there is one. The producer's own gap asks
@@ -3325,10 +3351,11 @@ func (m *machine) publishResumePoints() {
 			// or the point itself where that is earlier (coldStart)
 			point = earlierOf(point, t.coldStart)
 		}
-		if m.asksFullSnapshot(t) {
+		if m.owesFullSnapshot(t) {
 			// a full snapshot is owed for the producer, the one the next request asks for
-			// (after): a timed point would restart without it, and a restart from the point
-			// would miss the state older than it. The zero time is the full snapshot.
+			// (after) or one a gap's renumbering deferred, or a late lane may have lost: a
+			// timed point would restart without it, and a restart from the point would miss
+			// the state older than it. The zero time is the full snapshot.
 			point = time.Time{}
 		}
 		point = m.capped(t, point)

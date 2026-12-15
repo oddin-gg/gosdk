@@ -6,9 +6,9 @@ import (
 )
 
 // the resume point is never later than the earliest outstanding gap start, and zero only when a
-// gap starts at zero itself or a full snapshot is owed for the producer (the predicate that
-// decides the request); with nothing outstanding it is not zero or a full snapshot is owed for the producer (the predicate that
-// decides the request); with nothing outstanding it is not zero
+// gap starts at zero itself or a full snapshot is owed for the producer (owesFullSnapshot, the
+// predicate of the point, which includes the zero a renumbering deferred); with nothing
+// outstanding it is not zero
 func checkResume(t *testing.T, f *feed, p int, what string) {
 	t.Helper()
 	got, ok := f.resume(p)
@@ -33,7 +33,7 @@ func checkResume(t *testing.T, f *feed, p int, what string) {
 			see(l.gap)
 		}
 	}
-	owed := f.m.asksFullSnapshot(tr)
+	owed := f.m.owesFullSnapshot(tr)
 	if owed && !got.IsZero() {
 		t.Errorf("%s: a full snapshot is owed, resume point %s is not the zero time", what, fmtTime(got))
 	}
