@@ -201,6 +201,10 @@ type machine struct {
 	// settled says the close has handled and judged everything it was given (settleAtClose):
 	// the resume point is decided over the settled state.
 	settled bool
+	// offsetMoves counts the alives handled, each of which sets the offset a sample's age is
+	// judged by (track.offset): the actor reads again at the close the samples judged against an
+	// offset a fact handled since has moved.
+	offsetMoves uint64
 	// closed says the feed has closed: nothing is asked for after it.
 	closed bool
 	// startedAt is when the feed opened, on the monotonic clock.
@@ -664,11 +668,19 @@ func (m *machine) unhandledAtClose(backTo map[int]time.Time) {
 		if at, ok := backTo[t.id]; ok {
 			floor = earlierOf(floor, at)
 		}
-		if t.fullAsked || !t.everRecovered && m.clientStart(t).IsZero() {
+		unbacked := !t.everRecovered && m.clientStart(t).IsZero()
+		switch {
+		case t.fullAsked || unbacked && m.settings.initialSnapshot == 0:
 			// a full snapshot was asked since the feed started, or the point is not backed by a
-			// completed recovery (a zero seed, the first recovery pending): what the facts left would do to the
+			// completed recovery and its zero seed is a full snapshot (no initial snapshot
+			// interval, the first recovery pending): what the facts left would do to the
 			// lanes is not reasoned about, the point is the zero time
 			floor = time.Time{}
+		case unbacked && !t.coldStart.IsZero():
+			// with an initial snapshot interval the zero time is a cold start, which asks the
+			// interval back from its own now, later than the seed: the start the cold start
+			// asked from is the earliest safe point (publishResumePoints)
+			floor = earlierOf(floor, t.coldStart)
 		}
 		if floor.Equal(*t.published) {
 			continue
@@ -1208,6 +1220,7 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	t.lastAliveAt = received.mono
 	t.offset = measureOffset(generatedAt, received)
 	t.recentOffsets = recentOffsets(t.recentOffsets, t.offset, received.mono)
+	m.offsetMoves++
 	// the mark is a point: no later than the producer's now as the SDK has evidence
 	// for it, which this alive alone does not move forward
 	point := t.pointNow(received)
@@ -2442,8 +2455,9 @@ func (m *machine) asksFullSnapshot(t *track) bool {
 // ask a full snapshot over the state it is in, which no request asks for yet:
 //   - a lane that missed a full snapshot (missedFull) and is late (late, lateSet: a late start
 //     becomes a gap when the lane is on time again), is held for the producer's disabled period
-//     (disabledSet: the enable opens a gap) or is above the stale limit (above: the net's reset
-//     opens one): every gap of such a lane asks a full snapshot. A lane that is none of these,
+//     (disabledSet: the enable opens a gap) or its session could be reset by the safety net
+//     (netMayReset: a lane of the session is above the stale limit, and the reset opens a gap for
+//     every enabled lane of the session, the producer's included): every gap of such a lane asks a full snapshot. A lane that is none of these,
 //     the session that merely opened while the first full snapshot was in flight, keeps the
 //     timed point;
 //   - a full snapshot is in flight and a lane of the producer is late: the lane's late start
@@ -2464,13 +2478,24 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 			}
 			if m.settled {
 				late := l.late || l.lateSet
-				if l.missedFull && (late || l.disabledSet || l.above) || inFlight && late {
+				if l.missedFull && (late || l.disabledSet || m.netMayReset(s, t)) || inFlight && late {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// netMayReset reports whether the safety net could still reset the session for the producer's
+// lane: the producer is enabled and an enabled lane of the session is above the stale limit
+// (above). trigger resets the whole session, which opens a gap for each of its enabled lanes
+// whichever lane was stale, so a stale lane of another producer counts as the lane's own.
+func (m *machine) netMayReset(s *session, t *track) bool {
+	if !m.catalog.enabled(t.id) {
+		return false
+	}
+	return slices.ContainsFunc(s.lanes, func(o *lane) bool { return o.above && m.catalog.enabled(o.producer) })
 }
 
 // earliestInWindow is the earliest time at or after low among the starts of the producer's

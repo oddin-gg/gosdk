@@ -2070,7 +2070,8 @@ func TestMachineTime_SampleBeforeItsSessionsClosureIsLateWhateverAStaleOffsetSay
 	f.clock.advance(time.Hour) // the offset is long stale
 	at := f.now()
 	sample := factProcessed{gen: f.gen(1), session: sid(1), producer: pre, generatedAt: at, taken: f.stamp()}
-	expect(t, f.m.sampleAtClose(sample), true, "the sample is left for a fresh alive")
+	stale, _ := f.m.sampleAtClose(sample)
+	expect(t, stale, true, "the sample is left for a fresh alive")
 	expect(t, f.m.session(sid(1)).lane(pre).lateSet, false, "late set by a sample left for an alive")
 	f.m.sampleBeforeClosure(sample)
 	expect(t, f.m.session(sid(1)).lane(pre).lateSet, true, "late set before the closure")

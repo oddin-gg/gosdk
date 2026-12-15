@@ -97,14 +97,14 @@ func (r *actorRig) drainAll() {
 	r.t.Fatal("the queues did not empty")
 }
 
-// closeBeforeRunning has the close in place before the actor's loop starts, so
-// the facts queued are those the close finds.
 // withoutFullAsked clears what the close's fallback reads of the live producer: the producer
 // had a full snapshot asked at its start (the zero time of a cold start), which the fallback
 // answers with the zero time (TestActorClose_FallbackIsTheZeroTime...). The rule the test is of,
 // where the facts left would take a timed point, is the one for a producer that had none.
 func withoutFullAsked(r *actorRig) { r.a.machine.byID[liveID].fullAsked = false }
 
+// closeBeforeRunning has the close in place before the actor's loop starts, so
+// the facts queued are those the close finds.
 func (r *actorRig) closeBeforeRunning() {
 	r.t.Helper()
 	r.a.signalStop()

@@ -131,6 +131,7 @@ func TestActorClose_DrainDeadlineMovesOnWithProgressAndIsCappedByTheClose(t *tes
 	const window = 10 * time.Second
 	run := func(t *testing.T, step time.Duration, n int, by time.Duration) (handled int, left uint64) {
 		r := newActorRig(t)
+		blockRecoveryPosts(r)
 		r.startWith(types.AllMessageInterest, 1)
 		r.postAlive(liveID, true)
 		r.a.drain()

@@ -87,6 +87,12 @@ type recoveryActor struct {
 	// producer: read again after each essential fact the close handles (rereadStaleSamplesAtClose),
 	// the first fresh alive judging them; judged at their session's closure, or at the end.
 	staleAtClose []fact
+	// judgedAtClose are the samples read at the close against a fresh offset, and offsetsAtLook
+	// the count of offsets (machine.offsetMoves) they were read against: the running actor handles
+	// the essential facts before the samples, so a queued alive that moves the producer's offset
+	// is handled ahead of them, and these are read again once one has (rereadStaleSamplesAtClose).
+	judgedAtClose []fact
+	offsetsAtLook uint64
 
 	// openAlives is, per producer, the last alives fact queued for it, and otherSeq
 	// counts the essential facts that are not alives: an alive joins its producer's
@@ -1050,8 +1056,12 @@ func (a *recoveryActor) finish() {
 	// the enable epochs first: a SetProducerEnabled since the last tick is read as the tick
 	// reads it, so that the facts below are handled with the disabled period it opened
 	a.guard(a.machine.reconcileEnabling)
-	// the samples first: a session's closure among the essential facts below takes its
-	// lane, and with it the checkpoint a late sample of it would take the point back to
+	// the samples are read first only so that a session's closure among the essential facts
+	// below does not take its lane, and with it the checkpoint a late sample of it would take the
+	// point back to, before they are looked at. The running loop handles the essential facts
+	// before the samples, so a sample is judged after the alives queued ahead of it have moved
+	// the producer's clock: each sample is read again after every fact handled that moved an
+	// offset (rereadStaleSamplesAtClose), as the running machine would have judged it after them
 	a.readSamplesAtClose()
 	if left := a.finishEssential(pending); len(left) > 0 {
 		a.counters.unhandledAtClose.Add(1)
@@ -1176,6 +1186,7 @@ func (a *recoveryActor) readSamplesAtClose() {
 	for len(a.samples) > 0 {
 		a.readSampleAtClose(<-a.samples)
 	}
+	a.offsetsAtLook = a.machine.offsetMoves
 	a.guard(a.machine.publishResumePoints)
 }
 
@@ -1183,8 +1194,12 @@ func (a *recoveryActor) readSamplesAtClose() {
 // producer's clock offset is stale (machine.sampleAtClose).
 func (a *recoveryActor) readSampleAtClose(f fact) {
 	a.guard(func() {
-		if a.machine.sampleAtClose(f) {
+		stale, judged := a.machine.sampleAtClose(f)
+		switch {
+		case stale:
 			a.staleAtClose = append(a.staleAtClose, f)
+		case judged:
+			a.judgedAtClose = append(a.judgedAtClose, f)
 		}
 	})
 }
@@ -1194,11 +1209,32 @@ func (a *recoveryActor) readSampleAtClose(f fact) {
 // it, the first fresh alive after it and not a later, delayed one that the end would judge it
 // by (its offset makes a late sample look on time).
 func (a *recoveryActor) rereadStaleSamplesAtClose() {
+	moved := a.machine.offsetMoves != a.offsetsAtLook
+	a.offsetsAtLook = a.machine.offsetMoves
 	stale := a.staleAtClose
 	a.staleAtClose = nil
 	for _, f := range stale {
 		a.readSampleAtClose(f)
 	}
+	if !moved {
+		return
+	}
+	judged := a.judgedAtClose
+	a.judgedAtClose = nil
+	for _, f := range judged {
+		a.readSampleAtClose(f)
+	}
+}
+
+// sampleSession is the session a sample was taken on.
+func sampleSession(f fact) uuid.UUID {
+	switch f := f.(type) {
+	case factProcessed:
+		return f.session
+	case factSessionAlive:
+		return f.session
+	}
+	return uuid.Nil
 }
 
 // judgeStaleSamplesAtEnd judges the samples that still met a stale clock offset as the actor
@@ -1230,6 +1266,8 @@ func (a *recoveryActor) readStaleSamplesBeforeClosure(session uuid.UUID) {
 		a.guard(func() { a.machine.sampleBeforeClosure(f) })
 	}
 	a.staleAtClose = rest
+	// the lane goes with the closure: what was judged on time stays judged
+	a.judgedAtClose = slices.DeleteFunc(a.judgedAtClose, func(f fact) bool { return sampleSession(f) == session })
 	a.guard(a.machine.publishResumePoints)
 }
 

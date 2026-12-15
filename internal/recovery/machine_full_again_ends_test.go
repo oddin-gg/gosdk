@@ -246,6 +246,15 @@ func TestFullAgain_ReseedOverFirstFullEnds(t *testing.T) {
 			f.alive(live)
 		case "refused-after-accept":
 			f.refuse(p)
+			// a refusal after the acceptance is ignored: the request is still the one in flight
+			// and its deferred zero is intact; only the timeout ends it
+			if a := f.m.byID[live].active; a == nil || a.requestID != p.requestID {
+				t.Fatalf("%s: the late refusal ended the request in flight", end)
+			}
+			if g := f.m.session(sid(1)).lane(live).gap; g == nil || g.renumberedFrom == nil {
+				t.Fatalf("%s: the late refusal took the deferred zero off the gap", end)
+			}
+			f.runWithAlives(8 * time.Minute)
 		}
 		n = askedAfter(t, f, live, p)
 		if !n.after.IsZero() {

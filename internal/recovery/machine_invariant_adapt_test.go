@@ -35,7 +35,7 @@ type closingFact struct {
 func closeWithSamplesQueued(m *machine, facts []fact, closing []closingFact) {
 	var stale []fact
 	for _, f := range facts {
-		if m.sampleAtClose(f) {
+		if stale1, _ := m.sampleAtClose(f); stale1 {
 			stale = append(stale, f)
 		}
 	}
@@ -63,7 +63,7 @@ func closeWithSamplesQueued(m *machine, facts []fact, closing []closingFact) {
 		again := stale
 		stale = nil
 		for _, f := range again {
-			if m.sampleAtClose(f) {
+			if stale1, _ := m.sampleAtClose(f); stale1 {
 				stale = append(stale, f)
 			}
 		}
