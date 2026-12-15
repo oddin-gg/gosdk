@@ -25,32 +25,69 @@ func closedPoint(t *testing.T, f *feed, sessions ...int) time.Time {
 	return point
 }
 
-// A session opened during a later full snapshot has missedFull and no gap. The snapshot ends
-// (not awaited for it), and the lane is quiet or becomes genuinely late: catching up would open
-// a gap that asks a full snapshot, so the point stays the zero time whichever it is.
-func TestResumePointZeroWhileALaneMissedAFullSnapshot(t *testing.T) {
-	for _, late := range []bool{false, true} {
-		name := map[bool]string{false: "quiet lane", true: "genuinely late lane"}[late]
-		t.Run(name, func(t *testing.T) {
+// A session opened during a later full snapshot has missedFull and no gap. Once the snapshot ends
+// (not awaited for it) a quiet lane keeps the timed point (it starts at "now" and loses nothing);
+// a lane that is genuinely late, holds a late alive not judged yet, or has a gap could come to ask
+// a full snapshot, so the point is the zero time.
+func TestResumePointWithAMissedFullSnapshotLane(t *testing.T) {
+	cases := []struct {
+		name  string
+		do    func(t *testing.T, f *feed)
+		owed  bool
+		check func(t *testing.T, ln *lane)
+	}{
+		{"quiet lane", func(t *testing.T, f *feed) {}, false, func(t *testing.T, ln *lane) {
+			if ln.gap != nil || ln.lateSet || len(ln.held) != 0 {
+				t.Fatalf("setup: gap=%+v late=%v held=%d", ln.gap, ln.lateSet, len(ln.held))
+			}
+		}},
+		{"genuinely late lane", func(t *testing.T, f *feed) { f.live(2, pre, 40*time.Second) }, true, func(t *testing.T, ln *lane) {
+			if !ln.lateSet || ln.gap != nil || ln.lateAsked.fullSnapshot() {
+				t.Fatalf("setup: late=%v gap=%+v lateAsked=%v", ln.lateSet, ln.gap, ln.lateAsked)
+			}
+		}},
+		{"late alive held", func(t *testing.T, f *feed) {
+			at := f.now().Add(-time.Minute)
+			f.m.sessionAlive(sid(2), f.gen(2), pre, at, at, f.stamp(), true, true)
+		}, true, func(t *testing.T, ln *lane) {
+			if len(ln.held) != 1 || ln.lateSet || ln.gap != nil {
+				t.Fatalf("setup: held=%d late=%v gap=%+v", len(ln.held), ln.lateSet, ln.gap)
+			}
+		}},
+		{"lane with a gap", func(t *testing.T, f *feed) {
+			f.lost(2)
+			f.reopened(2)
+		}, true, func(t *testing.T, ln *lane) {
+			if ln.gap == nil {
+				t.Fatalf("setup: no gap")
+			}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
 			f, p, l := secondFullInFlight(t)
 			f.complete(p, 1)
 			f.complete(l, 1)
 			f.advance(10 * time.Second)
 			f.alive(pre)
 			f.alive(live)
-			if late {
-				f.live(2, pre, 40*time.Second)
-			}
+			c.do(t, f)
 			ln := f.m.session(sid(2)).lane(pre)
-			if !ln.missedFull || ln.gap != nil || ln.lateSet != late || ln.lateAsked.fullSnapshot() {
-				t.Fatalf("setup: missedFull=%v gap=%+v late=%v lateAsked=%v", ln.missedFull, ln.gap, ln.lateSet, ln.lateAsked)
+			if !ln.missedFull {
+				t.Fatalf("setup: missedFull is not set")
 			}
-			if tr := f.m.byID[pre]; f.m.asksFullSnapshot(tr) || !f.m.owesFullSnapshot(tr) {
-				t.Fatalf("setup: asks=%v owes=%v, want missedFull alone to owe", f.m.asksFullSnapshot(tr), f.m.owesFullSnapshot(tr))
+			c.check(t, ln)
+			if tr := f.m.byID[pre]; f.m.owesFullSnapshot(tr) != c.owed {
+				t.Fatalf("owesFullSnapshot = %v, want %v", f.m.owesFullSnapshot(tr), c.owed)
 			}
 			point := closedPoint(t, f, 1, 2)
-			if first := restartFirstRequest(t, point); !point.IsZero() || !first.after.IsZero() {
-				t.Errorf("point %s, restart asks %s: want the zero time and a full snapshot", fmtTime(point), fmtTime(first.after))
+			if point.IsZero() != c.owed {
+				t.Errorf("point %s, zero = %v, want %v", fmtTime(point), point.IsZero(), c.owed)
+			}
+			if c.owed {
+				if first := restartFirstRequest(t, point); !first.after.IsZero() {
+					t.Errorf("restart asks %s, want a full snapshot", fmtTime(first.after))
+				}
 			}
 		})
 	}

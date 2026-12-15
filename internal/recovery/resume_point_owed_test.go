@@ -150,21 +150,21 @@ func TestResumePointAfterEveryEndOfFullSnapshot(t *testing.T) {
 		{"refused pre, completed live for all", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.refuse(p)
 			f.complete(l, 1, 2)
-		}, true, true, false},
-		{"completed for session 1 only (2 opened mid-flight keeps missedFull: conservative zero)", func(t *testing.T, f *feed, p, l snapshotRequest) {
+		}, true, false, false},
+		{"completed for session 1 only (2 opened mid-flight, lost nothing: owes nothing)", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.complete(p, 1)
 			f.complete(l, 1)
-		}, true, true, false},
+		}, false, false, false},
 		{"completed for session 1 only, 2 then loses its queue", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.complete(p, 1)
 			f.complete(l, 1)
 			f.lost(2)
 			f.reopened(2)
 		}, true, true, false},
-		{"completed for all (2 opened mid-flight, was not awaited: missedFull stays, conservative zero)", func(t *testing.T, f *feed, p, l snapshotRequest) {
+		{"completed for all", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.complete(p, 1, 2)
 			f.complete(l, 1, 2)
-		}, true, true, false},
+		}, false, false, false},
 		{"discarded", func(t *testing.T, f *feed, p, l snapshotRequest) {
 			f.accept(p)
 			f.m.recoveryDiscarded(sid(1), pre, p.requestID)

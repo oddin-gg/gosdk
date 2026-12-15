@@ -2398,8 +2398,10 @@ func (m *machine) asksFullSnapshot(t *track) bool {
 // any state exists from which the running machine could still come to ask a full snapshot.
 // That is the producer asking one again (asksFullSnapshot); a gap's renumbering that took the
 // zero off gap.asked (gap.renumberedFrom, put back or closed by settleDeferredZero); any lane
-// of the session set that missed a full snapshot (missedFull), with a gap or not, late or
-// not, as catching up may open the gap that asks it; a late lane's lateAsked holding the zero;
+// of the session set that missed a full snapshot (missedFull) and is late or holds a late
+// alive not judged yet, as catching up opens the gap that asks it (with a gap open it is
+// asksFullSnapshot already; a quiet lane with nothing else starts at "now" and keeps the timed
+// point); a late lane's lateAsked holding the zero;
 // and a lane with a late alive held and not judged yet next to a full snapshot's jump
 // (heldFull), which judging would turn into lateAsked. asksFullSnapshot itself stays as it is,
 // as it decides the request: a request made while the snapshot is in flight asks a timed
@@ -2413,7 +2415,7 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 	}
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
-			if l.missedFull || l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() || l.heldFull() {
+			if l.missedFull && (l.lateSet || len(l.held) > 0) || l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() || l.heldFull() {
 				return true
 			}
 		}
