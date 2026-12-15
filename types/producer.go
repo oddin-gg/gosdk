@@ -74,6 +74,12 @@ type Producer interface {
 	// returns an error, whose point must not be persisted. A Close during the
 	// first full snapshot, or with a subscription idle for longer than
 	// WithMaxInactivity that missed a full snapshot, gives the zero time.
+	// A point that has already fallen out of the producer's recovery window
+	// is not recoverable beyond the window's start: a restart clamps it from
+	// its own clock, which may put its first request up to one minute (a
+	// quarter of the window for a window of under four minutes) after the
+	// request the running client would have made. Messages older than the
+	// window are lost to any request; none inside it are.
 	//
 	// The SDK acks a message when it enters the subscription's buffer, and the
 	// point counts it from then on, whether or not the client has read it. After

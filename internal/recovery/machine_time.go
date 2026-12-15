@@ -332,22 +332,21 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 // alive of a session's current queue is a start of its lane, so that the resume point
 // published does not pass what the queue may have dropped before it. The machine is closing
 // (m.closing); what differs from the running loop is only this:
-//   - the checkpoint is not moved: the handler gets the zero time as the mark (laterOf keeps
-//     the lane's checkpoint), since the point only goes back at the close and a sample the
-//     machine was not told of in time must not carry it forward;
-//   - the safety net starts no reset: trigger refuses once the machine is closing, and the lane
-//     stays marked above the stale limit as the running sample marks it, which is what
-//     owesFullSnapshot reads for "the net could still have come to reset the session";
+//   - the safety net starts no reset: trigger notes the reset it would have made
+//     (session.wouldReset, with what each lane's gap would have asked), and the lane stays marked
+//     above the stale limit as the running sample marks it;
 //   - a delivery whose age no fresh clock offset shows counts as late (lateUnknownAtClose).
 //
-// None of them changes what the point should be: the first would only move it forward, the
-// second is the reset itself, which the predicate covers, and the third errs earlier.
+// The checkpoints move as the running handler moves them (markOf), so the net's checks read the
+// state it would. The published point does not move later while the feed closes: that is the
+// publication rule (publishResumePoints takes only a point that goes back), not a frozen
+// checkpoint.
 func (m *machine) sampleAtClose(f fact) {
 	switch f := f.(type) {
 	case factProcessed:
-		m.processed(f.session, f.gen, f.producer, f.generatedAt, time.Time{}, f.taken, f.requestID)
+		m.processed(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.requestID)
 	case factSessionAlive:
-		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, time.Time{}, f.taken, f.subscribed, f.held)
+		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
 	case factForeignMarker:
 		// ends the time of a replayed message before it, as the running loop's handler does
 		m.foreignMarker(f.session, f.taken)

@@ -184,3 +184,23 @@ func TestActorClose_EndsWithTheActorGoneWhateverIsLeft(t *testing.T) {
 		t.Fatalf("unhandled-at-close = %d, want 1", left)
 	}
 }
+
+// A disable and an enable of the producer with no tick between, then the close with the
+// closure of the session that missed the full snapshot queued: the close reads the changed epoch
+// before it handles the closure, so the lane has the enabled-again gap, which asks the full
+// snapshot, when the session disappears. Read after the facts, the epoch would find no lane.
+func TestActorClose_DisableAndEnableBeforeTheCloseAreReadBeforeAQueuedClosure(t *testing.T) {
+	r := missedFullActor(t)
+	for _, enabled := range []bool{false, true} {
+		if err := r.pm.SetProducerState(t.Context(), liveID, enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if two := r.a.machine.session(sid(2)).lane(liveID); two.disabledSet || two.gap != nil {
+		t.Fatal("setup: the machine has read the toggle already")
+	}
+	point, unhandled := closeWith(r, 2*time.Second, factClosed{session: sid(2)})
+	if unhandled != 0 || !point.IsZero() {
+		t.Fatalf("unhandled %d point %v, want none unhandled and the zero time", unhandled, point)
+	}
+}

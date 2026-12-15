@@ -76,7 +76,7 @@ func runningHandles(f *feed, d fact) {
 }
 
 // For each kind of delivery the close handling and the running handling leave the lane in the
-// same state (the checkpoint apart, which the close does not move).
+// same state.
 func TestSampleAtClose_LeavesTheLaneAsTheRunningHandlerDoes(t *testing.T) {
 	type laneState struct {
 		LastAt                            time.Duration
@@ -89,10 +89,11 @@ func TestSampleAtClose_LeavesTheLaneAsTheRunningHandlerDoes(t *testing.T) {
 		AboveSince, SampledAt             time.Duration
 		HasAge                            bool
 		Age                               time.Duration
+		Checkpoint                        time.Time
 	}
 	read := func(l *lane) laneState {
 		return laneState{l.lastAt, l.taken, l.late, l.lateSet, l.above, l.sampled, l.lateFrom, l.lateAsked, l.genuine,
-			len(l.held), len(l.jumps), l.aboveSince, l.sampledAt, l.hasAge, l.age}
+			len(l.held), len(l.jumps), l.aboveSince, l.sampledAt, l.hasAge, l.age, l.checkpoint}
 	}
 	cases := []struct {
 		name  string
@@ -155,11 +156,7 @@ func TestSampleAtClose_LeavesTheLaneAsTheRunningHandlerDoes(t *testing.T) {
 				run.m.settings.staleLimit, closing.m.settings.staleLimit = 12*time.Second, 12*time.Second
 				runningHandles(run, c.build(run))
 				closing.m.beginClosing()
-				before := laneOf(closing, 1, live).checkpoint
 				closing.m.sampleAtClose(c.build(closing))
-				if after := laneOf(closing, 1, live).checkpoint; !after.Equal(before) {
-					t.Fatalf("the close moved the lane's checkpoint from %s to %s", fmtTime(before), fmtTime(after))
-				}
 				got, want := read(laneOf(closing, 1, live)), read(laneOf(run, 1, live))
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("close handling %+v, running handling %+v", got, want)
