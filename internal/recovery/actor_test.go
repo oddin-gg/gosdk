@@ -2936,12 +2936,17 @@ func TestActor_LateSampleWhoseQueueIsLostBehindTheFreshAliveIsDropped(t *testing
 	lateSampleAtTheClose(t, false, false, true, "alive", "lost", "reopen")
 }
 
-// The running loop's order: a late delivery of session 1, 25 s old, is queued with the offset
-// lapsed; behind it come an on-time alive, the closure of session 2 and an alive delayed by 10 s.
-// The facts are handled first, the delayed alive's offset is the last, and the sample is judged by
-// it, 15 s old, on time: as the running loop would judge it.
-func TestActor_LateSampleJudgedByAnOnTimeAliveBeforeADelayedOneIsJudgedAsTheRunningLoopWould(t *testing.T) {
-	lateSampleAtTheClose(t, false, false, true, "alive", "closeOther", "aliveDelayed")
+// A late delivery of session 1, 25 s old, is queued; behind it come an on-time alive, the
+// closure of session 2 and an alive delayed by 10 s. The facts are handled first and the delayed
+// alive's offset is the last, which alone would show the delivery 15 s old, on time. The
+// delivery is judged by the larger age of that offset and the one known when it was taken: late,
+// by the running actor and by the close alike.
+func TestActor_LateSampleIsNotHiddenByADelayedAliveQueuedBehindIt(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("running=%v", running), func(t *testing.T) {
+			lateSampleScenario(t, running, false, false, true, "alive", "closeOther", "aliveDelayed")
+		})
+	}
 }
 
 // Every order of up to two essential facts queued behind a late sample at the close: the
@@ -3007,6 +3012,13 @@ func TestActor_StaleLateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(
 // session 1 and of session 2); by default the closure of session 1 if sessionCloses, then
 // the alive if offsetLapsed.
 func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, offsetLapsed bool, order ...string) {
+	t.Helper()
+	lateSampleScenario(t, false, takenAsTheCloseComes, sessionCloses, offsetLapsed, order...)
+}
+
+// lateSampleScenario is lateSampleAtTheClose, or with running the same facts handled by the
+// running actor (drain) instead of the close.
+func lateSampleScenario(t *testing.T, running, takenAsTheCloseComes, sessionCloses, offsetLapsed bool, order ...string) {
 	t.Helper()
 	if len(order) == 0 {
 		if sessionCloses {
@@ -3122,11 +3134,15 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 			r.a.postEssential(factChannelReopened{session: sid(1), gen: 2})
 		}
 	}
-	r.closeBeforeRunning()
+	if running {
+		r.drainAll()
+	} else {
+		r.closeBeforeRunning()
+	}
 	if slices.Contains(order, "close") || slices.Contains(order, "lost") || slices.Contains(order, "aliveDelayed") {
 		// the running loop handles the facts first: the sample of a session a closure took, or of a
-		// queue a loss replaced, is dropped, and one an alive of a delayed clock refreshed the
-		// offset for is judged by that offset, on time: the sample's late start is nowhere
+		// queue a loss replaced, is dropped; one a delayed alive refreshed the offset for is
+		// judged by the offset as of its take as well (the larger age), so the delay cannot hide it
 		got := r.timestampForRecovery(preID)
 		session := m.session(sid(1))
 		var one *lane
@@ -3150,8 +3166,8 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 			t.Errorf("the lane keeps a late start %s of a sample of the queue the loss replaced", fmtTime(one.lateFrom))
 		}
 		if slices.Contains(order, "aliveDelayed") {
-			if one == nil || one.lateSet || one.late || !got.After(finished) {
-				t.Errorf("lane %+v point %s, want a lane that is not late and a point past %s: the delayed offset judges the sample on time", one, fmtTime(got), fmtTime(finished))
+			if one == nil || !one.lateSet || got.After(finished) {
+				t.Errorf("running=%v lane %+v point %s, want a late lane and a point no later than %s: a delayed alive must not hide the late delivery", running, one, fmtTime(got), fmtTime(finished))
 			}
 		}
 		return

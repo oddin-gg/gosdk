@@ -265,7 +265,21 @@ func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Ti
 		m.lateUnknownAtClose(s, l, t, taken, jumped)
 		return
 	}
-	m.judge(s, l, t, t.producerNow(taken).Sub(generatedAt), taken.mono, jumped)
+	m.judge(s, l, t, m.ageOf(t, generatedAt, taken), taken.mono, jumped)
+}
+
+// ageOf is how old a message generated at generatedAt was when the session took it: by the
+// producer's clock as its alives show it now, and, when the alive channel knew an offset at the
+// take, as that showed it: the larger of the two. Lateness is evidence that only grows: a
+// delayed alive handled between the take and the judgment makes the offset larger and the age
+// smaller, and must not take a late delivery back. With no offset known at the take, only the
+// offset now judges. One rule for the running machine and the close, which share the handler.
+func (m *machine) ageOf(t *track, generatedAt time.Time, taken Stamp) time.Duration {
+	age := t.producerNow(taken).Sub(generatedAt)
+	if taken.known {
+		age = max(age, taken.wall.Add(-taken.offset.at(taken)).Sub(generatedAt))
+	}
+	return age
 }
 
 // lateUnknownAtClose says a delivery the close handles, whose age no fresh clock offset
@@ -288,7 +302,7 @@ func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time,
 		m.lateUnknownAtClose(s, l, t, taken, jumped)
 		return
 	}
-	age := t.producerNow(taken).Sub(generatedAt)
+	age := m.ageOf(t, generatedAt, taken)
 	if age <= m.settings.maxInactivity {
 		return
 	}

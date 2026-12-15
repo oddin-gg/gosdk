@@ -440,6 +440,51 @@ func TestDelay_NewerOnTimeAliveDoesNotHideTheLateDelivery(t *testing.T) {
 	expectTime(t, l.lateFrom, finished, "its start")
 }
 
+// A delayed alive handled between a delivery's take and its judgment makes the offset larger
+// and the delivery younger; the offset known at the take (Stamp.offset) keeps it late, for a
+// delivery, for an alive held behind a message not reported yet, and for the age the lane
+// records.
+func TestDelay_DelayedAliveHandledAfterTheTakeDoesNotHideALateSample(t *testing.T) {
+	for _, kind := range []string{"delivery", "held alive"} {
+		for _, knownAtTake := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s known=%v", kind, knownAtTake), func(t *testing.T) {
+				f, finished, _ := quietThenLate(t)
+				taken := f.stamp()
+				if knownAtTake {
+					// the alive channel's last offset at the take: the producer's clock is the SDK's
+					taken.offset, taken.known = clockOffset{skew: wallMinusMono(taken)}, true
+				}
+				f.clock.advance(10 * time.Millisecond)
+				// an alive 10 s old when received: the offset now is 10 s
+				f.m.alive(pre, f.now().Add(-10*time.Second), f.now().Add(-10*time.Second), f.stamp(), true)
+				at := finished.Add(100 * time.Millisecond)
+				if kind == "delivery" {
+					f.m.processed(sid(1), f.gen(1), pre, at, at, taken, 0)
+				} else {
+					f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, taken, true, true)
+					f.m.sessionAlive(sid(1), f.gen(1), pre, f.now(), f.now(), f.stamp(), true, false) // settles the held one
+				}
+				l := laneOf(f, 1, pre)
+				expect(t, l.lateSet, knownAtTake, "the late sample is recorded exactly when its offset at the take is known")
+				if knownAtTake {
+					expectTime(t, l.lateFrom, finished, "its start")
+				}
+			})
+		}
+	}
+	// the age the lane records is the larger one
+	f, finished, _ := quietThenLate(t)
+	taken := f.stamp()
+	taken.offset, taken.known = clockOffset{skew: wallMinusMono(taken)}, true
+	f.clock.advance(10 * time.Millisecond)
+	f.m.alive(pre, f.now().Add(-10*time.Second), f.now().Add(-10*time.Second), f.stamp(), true)
+	at := finished.Add(100 * time.Millisecond)
+	f.m.processed(sid(1), f.gen(1), pre, at, at, taken, 0)
+	if age := laneOf(f, 1, pre).age; age <= f.m.settings.maxInactivity {
+		t.Errorf("recorded age %s, want the age by the offset at the take, above %s", age, f.m.settings.maxInactivity)
+	}
+}
+
 // A delivery taken before a request went out, handled after it (the actor handles the
 // essential facts first), was ahead of the snapshot: it counts.
 func TestDelay_DeliveryTakenBeforeARequestCountsWhenHandledAfterIt(t *testing.T) {

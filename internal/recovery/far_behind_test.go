@@ -140,3 +140,97 @@ func TestFarClocks_FollowsSixtyFourProducersAtMost(t *testing.T) {
 	}
 	expect(t, len(c.clocks), farClocksKept, "producers followed")
 }
+
+// The offset a sample's take reads is that of the last alive received at or before the take,
+// within the offset window; an alive received after the take, or none, tells nothing.
+func TestFarClocks_OffsetBeforeIsTheLastAliveReceivedAtOrBeforeTheTake(t *testing.T) {
+	var c farClocks
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	at := func(sec int) Stamp {
+		return NewStamp(base.Add(time.Duration(sec)*time.Second), time.Duration(sec)*time.Second)
+	}
+	if _, ok := c.offsetBefore(1, at(5)); ok {
+		t.Fatal("an offset is known before any alive")
+	}
+	// an on-time alive at 10 s, a delayed one (10 s behind) at 20 s
+	c.clock(1, at(10).Wall(), at(10))
+	c.clock(1, at(20).Wall().Add(-10*time.Second), at(20))
+	if _, ok := c.offsetBefore(1, at(9)); ok {
+		t.Error("an offset is known before the first alive was received")
+	}
+	if o, ok := c.offsetBefore(1, at(15)); !ok || o.offset != 0 {
+		t.Errorf("take at 15 s: offset %v known %v, want the on-time alive's 0", o.offset, ok)
+	}
+	if o, ok := c.offsetBefore(1, at(20)); !ok || o.offset != 10*time.Second {
+		t.Errorf("take at 20 s: offset %v known %v, want the delayed alive's 10 s", o.offset, ok)
+	}
+	if _, ok := c.offsetBefore(1, at(20+int(offsetWindow/time.Second)+1)); ok {
+		t.Error("an offset is known beyond the offset window")
+	}
+	if _, ok := c.offsetBefore(2, at(15)); ok {
+		t.Error("an offset is known for another producer")
+	}
+}
+
+// A sample's age is the larger of the age by the offset as of its take and the one by the
+// offset now; with no offset known at the take, the offset now alone judges.
+func TestMachineTime_AgeIsTheLargerOfTheOffsetAtTheTakeAndNow(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	taken := NewStamp(base, time.Hour)
+	tr := &track{hasAlive: true, offset: clockOffset{offset: 10 * time.Second, skew: wallMinusMono(taken)}}
+	m := &machine{}
+	generated := base.Add(-25 * time.Second)
+	for _, c := range []struct {
+		name  string
+		known bool
+		at    time.Duration
+		want  time.Duration
+	}{
+		{"unknown at the take: the offset now (10 s) alone", false, 0, 15 * time.Second},
+		{"known, smaller than now: the offset at the take", true, 0, 25 * time.Second},
+		{"known, larger than now: the offset now", true, 20 * time.Second, 15 * time.Second},
+	} {
+		s := taken
+		s.known, s.offset = c.known, clockOffset{offset: c.at, skew: wallMinusMono(taken)}
+		if got := m.ageOf(tr, generated, s); got != c.want {
+			t.Errorf("%s: age %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+// The alive that ends a run of far-behind alives is a clock like any, and a sample taken after it
+// reads its offset.
+func TestFarClocks_OffsetBeforeKnowsTheAliveThatEndsARunOfFarBehindAlives(t *testing.T) {
+	var c farClocks
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var last Stamp
+	for i := 1; i <= farRun; i++ {
+		last = NewStamp(base.Add(time.Duration(10*i)*time.Second), time.Duration(10*i)*time.Second)
+		c.clock(1, last.Wall().Add(-dayAndAnHour), last)
+	}
+	if o, ok := c.offsetBefore(1, last); !ok || o.offset != dayAndAnHour {
+		t.Errorf("offset %v known %v, want the run's %v", o.offset, ok, dayAndAnHour)
+	}
+}
+
+// A sample is posted with the offset the alive channel knew at its take, whichever kind of
+// sample it is, and with none known before the first alive.
+func TestActor_SamplesCarryTheOffsetKnownAtTheirTake(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	post := func() (Stamp, Stamp) {
+		now := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall(), taken: now})
+		r.a.postSample(factSessionAlive{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall(), taken: now, subscribed: true})
+		return (<-r.a.samples).(factProcessed).taken, (<-r.a.samples).(factSessionAlive).taken
+	}
+	if p, a := post(); p.known || a.known {
+		t.Errorf("an offset is known before the first alive: delivery %v alive %v", p.known, a.known)
+	}
+	r.clock.advance(time.Second)
+	r.postAlive(liveID, true)
+	r.clock.advance(time.Second)
+	if p, a := post(); !p.known || !a.known {
+		t.Errorf("the offset of the alive is not carried: delivery %v alive %v", p.known, a.known)
+	}
+}

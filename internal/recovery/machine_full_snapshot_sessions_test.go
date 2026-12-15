@@ -208,10 +208,24 @@ func TestFullSnapshotAgainSessions_EventCompleteDoesNotClearMissedFull(t *testin
 	}
 }
 
-// A snapshot_complete of the OTHER producer must not clear missedFull of this one.
+// A snapshot_complete of the OTHER producer must not clear missedFull of this one. Session 2
+// opens while the prematch full snapshot is in flight; the live producer is then asked for again
+// (after a disable and an enable), and that request awaits session 2, whose marker is consumed.
 func TestFullSnapshotAgainSessions_OtherProducersCompleteDoesNotClearMissedFull(t *testing.T) {
 	f, p, l := secondFullInFlight(t)
-	f.complete(l, 1, 2) // session 2 is not awaited by l; its id's complete is ignored
+	f.complete(l, 1) // session 2 opened after it was asked for: not awaited
+	f.advance(time.Second)
+	f.cat.setDisabled(live, true)
+	f.advance(time.Second)
+	f.cat.setDisabled(live, false)
+	l2 := askedAfter(t, f, live, l)
+	if !f.m.byID[live].active.awaited[sid(2)] {
+		t.Fatalf("setup: the live request does not await session 2")
+	}
+	f.complete(l2, 1, 2) // session 2 completes the live request: its marker is consumed
+	if f.m.byID[live].active != nil {
+		t.Fatalf("setup: the live request is still in flight")
+	}
 	f.complete(p, 1)
 	f.clock.advance(time.Second)
 	f.live(2, pre, 0)

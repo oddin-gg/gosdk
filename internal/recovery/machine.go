@@ -1517,7 +1517,7 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 	// one subtraction, against the producer's estimated now: two would wrap a
 	// timestamp so far ahead that the first saturates, and a timestamp after the
 	// producer's now has no age
-	l.age = max(t.producerNow(taken).Sub(generatedAt), 0)
+	l.age = max(m.ageOf(t, generatedAt, taken), 0)
 	l.hasAge = true
 	if l.age > m.settings.maxInactivity {
 		m.seenLate(t, s, l, taken.mono)
