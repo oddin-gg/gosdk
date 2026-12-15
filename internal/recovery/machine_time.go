@@ -261,11 +261,28 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 // session had finished before it, and no on-time alive taken meanwhile hides it. jumped is read
 // before the delivery's take and settle (lane.jumpedBy).
 func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp, jumped priorJumps) {
+	age, ok := m.lateAge(t, generatedAt, taken)
+	if ok {
+		m.judge(s, l, t, age, taken.mono, jumped)
+	}
 	if !m.offsetFresh(t, m.mono()) {
 		m.lateUnknownAtClose(s, l, t, taken, jumped)
-		return
 	}
-	m.judge(s, l, t, m.ageOf(t, generatedAt, taken), taken.mono, jumped)
+}
+
+// lateAge is the age that shows a delivery late: by ageOf while the current offset is fresh;
+// when it has expired, the offset known at the take alone, which an alive that came after the
+// take can bring back to fresh before the delivery is judged: lateness it showed is evidence
+// all the same. Not ok when neither is known. Whether the lane is caught up, and the safety
+// net, keep reading the freshness of the current offset.
+func (m *machine) lateAge(t *track, generatedAt time.Time, taken Stamp) (time.Duration, bool) {
+	switch {
+	case m.offsetFresh(t, m.mono()):
+		return m.ageOf(t, generatedAt, taken), true
+	case taken.known:
+		return taken.wall.Add(-taken.offset.at(taken)).Sub(generatedAt), true
+	}
+	return 0, false
 }
 
 // ageOf is how old a message generated at generatedAt was when the session took it: by the
@@ -298,12 +315,11 @@ func (m *machine) lateUnknownAtClose(s *session, l *lane, t *track, taken Stamp,
 // session reports something taken after it (settle). Beyond maxHeld the oldest is judged at
 // once, with the replay time known then: possibly less than there was.
 func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp, jumped priorJumps) {
+	age, ok := m.lateAge(t, generatedAt, taken)
 	if !m.offsetFresh(t, m.mono()) {
 		m.lateUnknownAtClose(s, l, t, taken, jumped)
-		return
 	}
-	age := m.ageOf(t, generatedAt, taken)
-	if age <= m.settings.maxInactivity {
+	if !ok || age <= m.settings.maxInactivity {
 		return
 	}
 	l.held = append(l.held, heldLate{at: taken.mono, age: age, jumped: jumped})

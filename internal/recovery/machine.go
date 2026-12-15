@@ -2430,6 +2430,12 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		low = earlierOf(t.latestNow(now).Add(-window), low.Add(edgeMargin(t)))
 	}
 	if !oldestGap.Before(low) {
+		// a start a gap asks for again that lies inside the window before the gap's own (never
+		// later than the oldest gap's: earliestInWindow reads those too): the recovery asks from it,
+		// as the resume point does (gap.start)
+		if at, ok := m.earliestInWindow(t, low); ok {
+			oldestGap = at
+		}
 		after = m.capped(t, oldestGap)
 		return after, after
 	}
@@ -2493,6 +2499,9 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 		return true
 	}
 	inFlight := m.settled && t.active != nil && t.active.after.IsZero()
+	if inFlight && m.coveredGap(t, t.active) {
+		return true
+	}
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
 			if l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() {
@@ -2504,6 +2513,22 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+// coveredGap says a gap of the producer, its own, the rewind's or a lane's, is one the recovery
+// a covers: a recovery that ends without completing has it ask from a (askedAgainFrom), the zero
+// for a full snapshot, whichever lane forced the full snapshot and whether it is still open.
+func (m *machine) coveredGap(t *track, a *active) bool {
+	covered := func(g *gap) bool { return g != nil && g.seq <= a.covers }
+	if covered(t.gap) || covered(t.rewind) {
+		return true
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && covered(l.gap) {
+			return true
 		}
 	}
 	return false
@@ -3442,18 +3467,23 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 		}
 	}
 	if t.gap != nil {
-		consider(t.gap.from)
+		consider(t.gap.start())
 	}
 	if t.rewind != nil {
-		consider(t.rewind.from)
+		consider(t.rewind.start())
 	}
 	received := false
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
 			received = true
 			consider(l.start())
+			if at, ok := l.lateAsked.earliestTimed(); l.lateSet && ok {
+				// the late start asks for the recoveries its queue may have lost again (lateAsked),
+				// as the delay recovery of the gap it becomes does (after)
+				consider(at)
+			}
 			if l.gap != nil {
-				consider(l.gap.from)
+				consider(l.gap.start())
 			}
 			if l.disabledSet {
 				consider(l.disabledFrom)
@@ -5265,6 +5295,17 @@ type gap struct {
 	renumberedFrom *active
 }
 
+// start is where a recovery of the gap starts before the window clamps it: its own start, or
+// earlier the earliest timed start it asks for again (gap.asked: a recovery given up, one a
+// session dropped, one its queue evicted undelivered). The zero time of a full snapshot is not
+// one: the request and the resume point read it from asked itself.
+func (g *gap) start() time.Time {
+	if at, ok := g.asked.earliestTimed(); ok {
+		return earlierOf(g.from, at)
+	}
+	return g.from
+}
+
 // starts are where recoveries asked from (active.after), each on its own, ascending: a
 // recovery that asks for their messages again asks from no later than the earliest still
 // inside the window, and one that has left the window hides none of the later ones. At
@@ -5319,6 +5360,16 @@ func (ss starts) withAll(more starts) starts {
 		ss = ss.with(at)
 	}
 	return ss
+}
+
+// earliestTimed is the earliest start that is no full snapshot's, and whether there is one.
+func (ss starts) earliestTimed() (time.Time, bool) {
+	for _, at := range ss {
+		if !at.IsZero() {
+			return at, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // earliestFrom is the earliest start at or after floor, and whether there is one.

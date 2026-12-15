@@ -803,7 +803,11 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	f.clock.advance(10 * time.Second)
 	f.alive(pre)
 	f.m.tick()
-	expectTime(t, f.lastSnapshot(pre).after, c, "the recovery starts at the lost queue's checkpoint")
+	// the refused recovery asked from the hour back may have sent into the queue that is lost, so the
+	// recovery asks from no later than it did; never later than the checkpoint
+	if at := f.lastSnapshot(pre).after; at.After(c) {
+		t.Errorf("the recovery starts at %s, after the lost queue's checkpoint %s", fmtTime(at), fmtTime(c))
+	}
 	// an earlier start still goes earlier than the checkpoint
 	g := newFeed(t)
 	g.cat.from[pre] = g.now().Add(-time.Hour)
@@ -820,7 +824,9 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	g.clock.advance(10 * time.Second)
 	g.alive(pre)
 	g.m.tick()
-	expectTime(t, g.lastSnapshot(pre).after, c2.Add(-30*time.Minute), "an earlier start")
+	if at := g.lastSnapshot(pre).after; at.After(c2.Add(-30 * time.Minute)) {
+		t.Errorf("an earlier start: got %s, want no later than %s", fmtTime(at), fmtTime(c2.Add(-30*time.Minute)))
+	}
 }
 
 // The same start set again once the producer has recovered and a second recovery for it

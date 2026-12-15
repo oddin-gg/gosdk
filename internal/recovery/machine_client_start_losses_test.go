@@ -72,6 +72,13 @@ func TestClientStart_ColdQueueLossThenADisabledPeriodLossThenAStart(t *testing.T
 				}
 				n := askedAfterCount(t, f, live, before)
 				noLaterThan(t, n, takenAt, order+"/"+end)
+				// no full snapshot completed: the retry is one, and the point is the zero time
+				if !n.after.IsZero() {
+					t.Errorf("%s: the retry starts %s, a full snapshot is still owed", order+"/"+end, fmtTime(n.after))
+				}
+				if got, ok := f.resume(live); !ok || !got.IsZero() {
+					t.Errorf("%s: the point is %s (%v), want the zero time", order+"/"+end, fmtTime(got), ok)
+				}
 				checkResume(t, f, live, order)
 				if got, ok := f.resume(live); ok && got.After(takenAt) && !got.IsZero() {
 					t.Errorf("the resume point %s passes the loss at %s", fmtTime(got), fmtTime(takenAt))
@@ -121,6 +128,16 @@ func TestClientStart_LearnedLateDisabledPeriodThenAStart(t *testing.T) {
 				}
 				n := askedAfter(t, f, live, p)
 				noLaterThan(t, n, at.wall, order+"/"+end)
+				// a first recovery that was a full snapshot no session has completed: the retry is
+				// one, and the point the zero time (one that began at the client's start is timed)
+				if p.after.IsZero() {
+					if !n.after.IsZero() {
+						t.Errorf("%s: the retry starts %s, a full snapshot is still owed", order+"/"+end, fmtTime(n.after))
+					}
+					if got, ok := f.resume(live); !ok || !got.IsZero() {
+						t.Errorf("%s: the point is %s (%v), want the zero time", order+"/"+end, fmtTime(got), ok)
+					}
+				}
 				checkResume(t, f, live, order)
 			})
 		}

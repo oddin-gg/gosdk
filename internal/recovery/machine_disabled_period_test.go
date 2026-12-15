@@ -1002,7 +1002,10 @@ func TestDisabledPeriod_ALaneStillLateAfterTheEnableKeepsANewLateStartAndWaitsFo
 		f.m.tick()
 	}
 	expectCalls(t, f, live, asked+2, "once the interval is up")
-	expectTime(t, f.lastSnapshot(live).after, newLate, "the delay recovery's start: where the session was late from after the enable")
+	// the new late start is newLate; the recovery of the disabled period, asked from cp, was in
+	// flight while the lane turned late and may have lost what it sent to the queue's limit with the
+	// rest of the backlog, so the delay recovery asks from no later than it did (gap.start)
+	expectTime(t, f.lastSnapshot(live).after, cp, "the delay recovery's start: no later than the recovery the late lane may have lost")
 }
 
 // A session registers while the producer, recovered before, has no other session; its open is

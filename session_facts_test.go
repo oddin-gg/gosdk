@@ -490,23 +490,37 @@ func TestSession_CancelledSendHoldsNothing(t *testing.T) {
 }
 
 // clockedLog is a factLog whose WithClock marks the stamp it is given, as the recovery manager
-// adds the producer's clock offset to it.
-type clockedLog struct{ *factLog }
+// adds the producer's clock offset to it: the mark is the hours the test has set, and every call
+// is counted.
+type clockedLog struct {
+	*factLog
+	hours *atomic.Int64
+	calls *atomic.Int64
+}
 
-func (clockedLog) WithClock(_ int, taken recovery.Stamp) recovery.Stamp {
-	return recovery.NewStamp(taken.Wall(), taken.Mono()+time.Hour)
+func (c clockedLog) WithClock(_ int, taken recovery.Stamp) recovery.Stamp {
+	c.calls.Add(1)
+	return recovery.NewStamp(taken.Wall(), taken.Mono()+time.Duration(c.hours.Load())*time.Hour)
 }
 
 // The producer's clock is read when the session takes the message, and the stamp that carries
-// it is the one the processed fact reports, however long the settlement waits.
+// it is the one the processed fact reports, however long the settlement waits: an offset that
+// changes while the envelope waits is not read, and the clock is looked up once.
 func TestSession_ProcessedFactCarriesTheStampTheTakeWasGivenTheClockIn(t *testing.T) {
 	l := &factLog{}
 	o := factSession(l, &stepClock{})
-	o.recoveryMessageProcessor = clockedLog{l}
+	log := clockedLog{factLog: l, hours: new(atomic.Int64), calls: new(atomic.Int64)}
+	log.hours.Store(1)
+	o.recoveryMessageProcessor = log
 	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_699_999_000, 0), nil), types.AllMessageInterest, nil, false, nil, 0, 1)
-	(<-o.msgCh).settled()
+	env := <-o.msgCh
+	log.hours.Store(5) // the offset the producer's clock has while the envelope waits
+	env.settled()
 	got := l.of("processed")
 	if len(got) != 1 || got[0].taken.Mono() != time.Hour+time.Millisecond {
 		t.Fatalf("processed = %+v, want the stamp the take was given the clock in", got)
+	}
+	if n := log.calls.Load(); n != 1 {
+		t.Fatalf("the clock was looked up %d times, want once at the take", n)
 	}
 }
