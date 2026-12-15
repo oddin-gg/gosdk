@@ -1084,7 +1084,7 @@ func (a *recoveryActor) finish() {
 
 // lossStartsOf tells earliest where a loss of the session's queue would open each of its
 // lanes' gaps (machine.lossStart): a loss left unhandled at the close takes the point back
-// there, or at the zero time when it would ask a full snapshot (lossNeedsFull), as handling it would, before the published point and the last subscribed alive
+// there, as handling it would, before the published point and the last subscribed alive
 // when a completion has moved the checkpoint past a delivery not reported yet.
 func (a *recoveryActor) lossStartsOf(session uuid.UUID, earliest func(int, time.Time)) {
 	s := a.machine.session(session)
@@ -1092,11 +1092,6 @@ func (a *recoveryActor) lossStartsOf(session uuid.UUID, earliest func(int, time.
 		return
 	}
 	for _, l := range s.lanes {
-		if a.machine.lossNeedsFull(s, l) {
-			// the loss would open a gap that asks a full snapshot: the zero time is the point
-			earliest(l.producer, time.Time{})
-			continue
-		}
 		earliest(l.producer, a.machine.lossStart(s, l))
 	}
 }

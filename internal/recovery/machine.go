@@ -598,13 +598,7 @@ func (m *machine) quietStartsWithAlive(producerID int, received time.Duration, e
 	}
 	for _, s := range m.sessions {
 		if l := s.lane(producerID); l != nil && m.bound(s) && l.taken && mono-l.silentSince(t) > limit {
-			from := l.checkpointAt(l.lastAt)
-			if l.missedFull || m.laneHeldAsked(t, s, l, from).fullSnapshot() {
-				// the late start would hold a full snapshot (missedFull, or a recovery it reaches
-				// back past that was one, heldAsked): owesFullSnapshot makes the point the zero time
-				from = time.Time{}
-			}
-			earliest(producerID, from)
+			earliest(producerID, l.checkpointAt(l.lastAt))
 		}
 	}
 }
@@ -993,17 +987,6 @@ func (l *lane) lose(from time.Time) {
 // late start until the next tick.
 func (m *machine) lossStart(s *session, l *lane) time.Time {
 	return earlierOf(l.start(), m.dropStart(s, l))
-}
-
-// lossNeedsFull says a loss of the session's queue now would make the lane's gap ask a full
-// snapshot through what the queue may hold of the recoveries the gap's start reaches back past
-// (laneHeldAsked), as loseLane decides it. The other holder, a lane that missed a full snapshot
-// (missedFull), which the gap asks whatever its start (asksFullSnapshot): a quiet lane of it
-// is no holder of the published point until the loss opens the gap, so an unhandled loss
-// takes it to the zero time too.
-func (m *machine) lossNeedsFull(s *session, l *lane) bool {
-	t := m.byID[l.producer]
-	return t != nil && (l.missedFull || m.laneHeldAsked(t, s, l, m.lossStart(s, l)).fullSnapshot())
 }
 
 // dropStart is where what a loss of the session's queue drops itself starts: the lane's
@@ -2400,23 +2383,15 @@ func (m *machine) asksFullSnapshot(t *track) bool {
 	return false
 }
 
-// owesFullSnapshot says the resume point published to the client is the zero time. It is a
-// superset predicate, conservative by design (the owner's choice: a needless full snapshot
-// after a restart is acceptable, a timed point that can skip state is not): it holds whenever
-// any state exists from which the running machine could still come to ask a full snapshot.
-//
-//   - the producer asks one (asksFullSnapshot, which alone decides the request: a request made
-//     while the snapshot is in flight asks a timed start for the rest of the gap);
-//   - a gap's renumbering took the zero off gap.asked (renumberedFrom, put back or closed by
-//     settleDeferredZero);
-//   - a lane's lateAsked holds the zero, or it holds a late alive not judged yet next to a full
-//     snapshot's jump (heldFull), which judging would turn into lateAsked;
-//   - a lane missed a full snapshot (missedFull) and is not quiet (lane.quiet): the rule is
-//     inverted, so a state that can open a gap or a late spell for it is covered unless it is
-//     known harmless, not covered only when it is listed;
-//   - a full snapshot is in flight and a lane of the producer is late or holds a late alive not
-//     judged yet: the lane's lateAgain or lateOverRecovery would keep the zero of the request
-//     that awaits it, even when the gap that asked it has gone with its session.
+// owesFullSnapshot says the resume point published to the client is the zero time: the
+// producer asks a full snapshot again (asksFullSnapshot), or one is owed that the next request
+// does not ask for yet. A full snapshot in flight that a gap's renumbering took the zero from
+// (gap.renumberedFrom) is no snapshot complete for anyone until it completes: the zero is
+// still owed, and settleDeferredZero puts it back or closes it at the end of the recovery. A
+// late lane's lateAsked holding the zero is what the lane's gap would ask for if the late
+// spell became one, so the point stays the zero too: at worst one needless full snapshot after
+// a restart, never a loss. asksFullSnapshot itself stays as it is, as it decides the request:
+// a request made while the snapshot is in flight asks a timed start for the rest of the gap.
 func (m *machine) owesFullSnapshot(t *track) bool {
 	if m.asksFullSnapshot(t) {
 		return true
@@ -2424,13 +2399,9 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 	if t.gap != nil && t.gap.renumberedFrom != nil || t.rewind != nil && t.rewind.renumberedFrom != nil {
 		return true
 	}
-	inFlight := t.active != nil && t.active.after.IsZero()
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
-			if l.missedFull && !l.quiet() || l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() || l.heldFull() {
-				return true
-			}
-			if inFlight && (l.lateSet || len(l.held) > 0) {
+			if l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() {
 				return true
 			}
 		}
@@ -4927,39 +4898,6 @@ type lane struct {
 	// every delivery it took before it (session.settled) and the lane has taken something
 	// after it (lastAt): a quiet lane starts at the checkpoint of its last take.
 	jumps []jump
-}
-
-// quiet says the lane has none of the pending states that can later open a gap, a late
-// spell or a full snapshot request for it unprompted: no gap, not late (late), no late start
-// (lateSet), no late alive held and not judged yet (held), the producer not disabled for it
-// (disabledSet: the enable opens a gap), and not above the stale limit (above: the safety net's
-// reset opens a gap). A lane that missed a full snapshot (missedFull) keeps the timed resume
-// point only while it is quiet (owesFullSnapshot), the common startup case: a session that
-// merely opened during a full snapshot.
-//
-// A new lane field or transition that can open a gap or a late start MUST be added here;
-// TestLaneQuietCoversEveryLaneField fails on a field that is not classified, and
-// TestEveryGapOpeningPathLeavesAQuietLaneOrIsCovered pins the openers. The openers that need
-// the actor's queue (a loss of the session's queue, an alive that would make the lane late)
-// are covered at shutdown instead: lossNeedsFull, quietStartsWithAlive.
-func (l *lane) quiet() bool {
-	return l.gap == nil && !l.late && !l.lateSet && len(l.held) == 0 && !l.disabledSet && !l.above
-}
-
-// heldFull says the lane keeps a late alive not judged yet while a full snapshot's jump is
-// kept: judging the alive may put the zero into lateAsked, so the lane may come to ask a full
-// snapshot (owesFullSnapshot). Conservative: the jump need not come after the alive's take.
-// (The starts a held alive carries, jumpedBy, are later than the checkpoint, never the zero.)
-func (l *lane) heldFull() bool {
-	if len(l.held) == 0 {
-		return false
-	}
-	for _, j := range l.jumps {
-		if j.asked.fullSnapshot() {
-			return true
-		}
-	}
-	return false
 }
 
 // heldLate is a late alive not judged yet: when the session took it, on the monotonic
