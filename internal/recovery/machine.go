@@ -2368,8 +2368,9 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 // asksFullSnapshot says a gap of the producer, its own, the rewind's or a lane's, asks for a
 // recovery that was a full snapshot again (gap.asked): a timed start cannot give what the
 // full snapshot carried, state older than the start, so that session would miss it. The gap's
-// own start stays where it is: the resume point is the earliest outstanding timestamp, never
-// the zero time because of this.
+// own start stays where it is, but the resume point published to the client is the zero time
+// while this holds (publishResumePoints): the same predicate decides the request and the
+// restart, so a client that restarts from the point asks for the full snapshot too.
 func (m *machine) asksFullSnapshot(t *track) bool {
 	if t.gap != nil && t.gap.asked.fullSnapshot() || t.rewind != nil && t.rewind.asked.fullSnapshot() {
 		return true
@@ -3323,6 +3324,12 @@ func (m *machine) publishResumePoints() {
 			// the start a cold start asked from at the feed's start is published instead,
 			// or the point itself where that is earlier (coldStart)
 			point = earlierOf(point, t.coldStart)
+		}
+		if m.asksFullSnapshot(t) {
+			// a full snapshot is owed for the producer, the one the next request asks for
+			// (after): a timed point would restart without it, and a restart from the point
+			// would miss the state older than it. The zero time is the full snapshot.
+			point = time.Time{}
 		}
 		point = m.capped(t, point)
 		moved := t.published == nil || !point.Equal(*t.published)
@@ -4937,7 +4944,7 @@ func (l *lane) jumpedBy(taken time.Duration) priorJumps {
 			continue
 		}
 		for _, at := range j.asked {
-			if !j.clamped || !at.After(j.from) {
+			if !at.After(j.from) {
 				continue
 			}
 			r.asked = r.asked.with(at)

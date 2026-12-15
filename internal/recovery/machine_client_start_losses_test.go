@@ -58,9 +58,10 @@ func TestClientStart_ColdQueueLossThenADisabledPeriodLossThenAStart(t *testing.T
 				if order == "start after the enable" {
 					setStart()
 				}
+				// the first request out after the full snapshot in flight ends (or the first one
+				// out when none is in flight) is the one to look at: its index is the count now
 				before := len(f.snapshots(live))
 				if tr := f.m.byID[live]; tr.active != nil {
-					before--
 					if end == "refused" {
 						f.m.answered(tr.active.requestID, errors.New("503"))
 					} else {
@@ -69,7 +70,7 @@ func TestClientStart_ColdQueueLossThenADisabledPeriodLossThenAStart(t *testing.T
 						f.reopened(1)
 					}
 				}
-				n := askedAfterCount(t, f, live, before+1)
+				n := askedAfterCount(t, f, live, before)
 				noLaterThan(t, n, takenAt, order+"/"+end)
 				checkResume(t, f, live, order)
 				if got, ok := f.resume(live); ok && got.After(takenAt) && !got.IsZero() {

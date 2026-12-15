@@ -424,7 +424,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   what it could not ask for), and a gap stays open until a recovery that covers
   it completes. `Producer.TimestampForRecovery()` is that oldest point (or the
   oldest checkpoint when nothing is open): the time a client that restarts
-  resumes from. The SDK acks a message when it enters the subscription's buffer
+  resumes from. While a full snapshot is owed for the producer (asked and not
+  completed, or missed by a subscription that opened during it) it is the zero
+  time, a full snapshot: nothing older is safe to resume from until one completes. The SDK acks a message when it enters the subscription's buffer
   (`WithSubscriptionBuffer`, default 256), and the point counts it from then on,
   read or not. After a clean close in which the subscriptions were drained,
   resuming from the point misses nothing. When the process ends without draining,

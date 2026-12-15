@@ -252,8 +252,8 @@ func TestFullAgain_ReseedOverFirstFullEnds(t *testing.T) {
 			t.Errorf("%s: the request after is a start %s, want a full snapshot (session 1 got no snapshot)", end, fmtTime(n.after))
 		}
 		got, ok := f.resume(live)
-		if !ok || got.IsZero() {
-			t.Errorf("%s: resume %s %v", end, fmtTime(got), ok)
+		if !ok || !got.IsZero() {
+			t.Errorf("%s: resume %s %v, want the zero time while the full snapshot is owed", end, fmtTime(got), ok)
 		}
 	}
 }

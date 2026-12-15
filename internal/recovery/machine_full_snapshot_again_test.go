@@ -211,8 +211,8 @@ func TestFullSnapshotAgain_LostQueueWhileTheFullSnapshotIsInFlight(t *testing.T)
 	if !next.after.IsZero() {
 		t.Errorf("want a full snapshot, got a start %s", fmtTime(next.after))
 	}
-	if got, ok := f.resume(pre); !ok || got.IsZero() {
-		t.Errorf("the resume point while the full snapshot is outstanding is %s (ok %v), want a time", fmtTime(got), ok)
+	if got, ok := f.resume(pre); !ok || !got.IsZero() {
+		t.Errorf("the resume point while the full snapshot is outstanding is %s (ok %v), want the zero time", fmtTime(got), ok)
 	}
 }
 
@@ -708,7 +708,7 @@ func TestFullSnapshotAgain_DiscardedFullRetryKeepsTheGapsStart(t *testing.T) {
 		t.Errorf("the gap does not ask the full snapshot again: %v", lane.gap.asked)
 	}
 	point, ok := f.resume(pre)
-	if !ok || point.IsZero() || point.After(from) {
-		t.Errorf("resume point %s (%v), want no later than %s and not the zero time", fmtTime(point), ok, fmtTime(from))
+	if !ok || !point.IsZero() {
+		t.Errorf("resume point %s (%v), want the zero time while the full snapshot is owed (the gap starts %s)", fmtTime(point), ok, fmtTime(from))
 	}
 }

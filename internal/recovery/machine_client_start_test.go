@@ -30,13 +30,17 @@ var coldFullEnds = []coldFullEnd{
 	{"connection lost", true, func(f *feed, p snapshotRequest) { f.connectionDown(); f.m.connectionUp() }},
 	{"discarded", true, func(f *feed, p snapshotRequest) { f.m.recoveryDiscarded(sid(1), live, p.requestID) }},
 	{"given up", true, func(f *feed, p snapshotRequest) { f.clock.advance(time.Second); f.unsubscribed(live) }},
-	{"disabled and enabled", true, func(f *feed, p snapshotRequest) {
+	{"disabled and enabled", false, func(f *feed, p snapshotRequest) {
 		f.advance(time.Second)
 		f.cat.setDisabled(live, true)
 		f.advance(time.Second)
 		f.cat.setDisabled(live, false)
 		f.advance(time.Second)
+		// not accepted: the refusal ends it, and the recovery is not left to time out
 		f.refuse(p)
+		if a := f.m.byID[live].active; a != nil && a.requestID == p.requestID {
+			f.t.Errorf("the refusal did not end the recovery %d", p.requestID)
+		}
 	}},
 }
 
@@ -152,7 +156,6 @@ func TestClientStart_ADisabledPeriodLossOlderThanTheStartStaysTheRequestsStart(t
 	f.startFeed()
 	f.alive(live)
 	p := f.lastSnapshot(live)
-	f.accept(p)
 	f.advance(time.Second)
 	f.live(1, live, 0)
 	lostAt := f.now()
@@ -165,6 +168,9 @@ func TestClientStart_ADisabledPeriodLossOlderThanTheStartStaysTheRequestsStart(t
 	f.advance(time.Second)
 	f.m.rewind(live, f.now(), f.stamp())
 	f.refuse(p)
+	if a := f.m.byID[live].active; a != nil && a.requestID == p.requestID {
+		t.Fatalf("the refusal did not end the recovery %d", p.requestID)
+	}
 	n := askedAfter(t, f, live, p)
 	if !n.after.IsZero() && n.after.After(lostAt) {
 		t.Errorf("the request after starts %s, later than the disabled period's loss at %s", fmtTime(n.after), fmtTime(lostAt))
@@ -220,19 +226,25 @@ func TestClientStart_NetCountsAFullSnapshotTheProducerRequires(t *testing.T) {
 				}
 				f.m.session(sid(2)).lane(id).checkpoint = f.now().Add(-3 * time.Hour)
 			}
-			before := n.calls()
-			n.stale(2, 70*time.Minute, 5*time.Minute, func() bool { return f.lagging(2) || n.calls() > before })
+			// the window decision itself, asked directly: the gaps the cases set make the
+			// trigger return before it (hasGaps), and the requests the next ticks send are
+			// ordinary recoveries, so only this call tells whether the net counts the full
+			// snapshot the producer requires
+			enabled := func(int) bool { return true }
+			id, outside := f.m.producerOutsideWindow(f.m.session(sid(2)), enabled)
 			if where == "none" {
+				if !outside {
+					t.Fatalf("control: a session whose backlog is past the window with a timed rewind is not outside it")
+				}
+				before := n.calls()
+				n.stale(2, 70*time.Minute, 5*time.Minute, func() bool { return f.lagging(2) || n.calls() > before })
 				if !f.lagging(2) {
 					t.Fatalf("control: a session with a timed rewind should lag (calls %d -> %d)", before, n.calls())
 				}
 				return
 			}
-			if f.lagging(2) {
-				t.Fatalf("session 2 is marked lagging although a full snapshot is required")
-			}
-			if n.calls() <= before {
-				t.Errorf("the net did not reset session 2 (calls %d -> %d)", before, n.calls())
+			if outside {
+				t.Errorf("producer %d is counted outside the window although it requires a full snapshot", id)
 			}
 		})
 	}

@@ -51,7 +51,11 @@ type Producer interface {
 	// A producer disabled before the SDK has had an alive of it, also one disabled
 	// before the feed opened and never enabled since, has the zero time, a full
 	// snapshot, until that alive, whatever start was set: the SDK cannot place the
-	// disable on the producer's clock before the alive shows that clock.
+	// disable on the producer's clock before the alive shows that clock. The zero
+	// time also stands while a full snapshot of the producer is owed (one asked
+	// and not completed, or one a session that opened during it missed): a time
+	// would restart without it, and the zero time means that nothing older is
+	// safe to resume from, a full snapshot, until one completes.
 	//
 	// The SDK acks a message when it enters the subscription's buffer, and the
 	// point counts it from then on, whether or not the client has read it. After
