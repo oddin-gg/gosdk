@@ -476,6 +476,18 @@ func (m *Manager) OnMessageProcessingStarted(sessionID uuid.UUID, producerID int
 	}
 }
 
+// WithClock is the take stamp with the producer's clock offset the alive channel knows at
+// this moment (Stamp.offset), for the session to carry to the sample of the message it has
+// taken: the offset is read once, here, and not rebuilt when the delivery is settled, which may
+// be after the alive channel has forgotten it. It takes a short lock of the alive channel's
+// clocks and calls nobody. The stamp as it is when the manager is not open.
+func (m *Manager) WithClock(producerID int, taken Stamp) Stamp {
+	if a := m.actor(); a != nil {
+		return a.takeWithClock(producerID, taken)
+	}
+	return taken
+}
+
 // OnMessageProcessingEnded warns on >1s processing and moves the producer's
 // last-processed timestamp to the message's gen timestamp; a zero timestamp (a
 // message whose build or send failed) moves nothing, but the message is out of

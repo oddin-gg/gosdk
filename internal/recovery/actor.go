@@ -349,14 +349,6 @@ func (a *recoveryActor) postSample(f fact) {
 	if a.closing.Load() {
 		return
 	}
-	switch s := f.(type) {
-	case factProcessed:
-		s.taken = a.takeWithClock(s.producer, s.taken)
-		f = s
-	case factSessionAlive:
-		s.taken = a.takeWithClock(s.producer, s.taken)
-		f = s
-	}
 	select {
 	case a.samples <- f:
 		a.signal()
@@ -372,7 +364,9 @@ func (a *recoveryActor) postSample(f fact) {
 // takeWithClock is the take of a sample with the offset the alive channel knew when it was
 // taken (Stamp.offset), when there was one: the sample is judged late by the larger age of it
 // and the offset known when it is judged (machine.ageOf), so that an alive handled in between,
-// delayed, cannot make a late delivery look on time.
+// delayed, cannot make a late delivery look on time. The session calls it (Manager.WithClock)
+// at the take and carries the stamp to the sample, however long the delivery waits to be
+// settled: it is not rebuilt from the bounded history when the sample is posted.
 func (a *recoveryActor) takeWithClock(producerID int, taken Stamp) Stamp {
 	taken.offset, taken.known = a.far.offsetBefore(producerID, taken)
 	return taken

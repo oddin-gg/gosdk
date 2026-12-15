@@ -1521,3 +1521,17 @@ func TestManager_EndWithNoHandlerIsNoFailure(t *testing.T) {
 	r.open()
 	r.mgr.actor().finished(RequestEnd{ProducerID: liveID, RequestID: 1, Sessions: []uuid.UUID{uuid.New()}})
 }
+
+// The manager gives the take stamp the clock offset of the producer's alives, none before one.
+func TestManager_WithClockCarriesTheOffsetOfTheProducersAlives(t *testing.T) {
+	r := newRig(t)
+	r.open()
+	if r.mgr.WithClock(liveID, r.clock.Now()).known {
+		t.Error("an offset is known before the first alive")
+	}
+	r.alive(liveID)
+	r.clock.advance(time.Second)
+	if !r.mgr.WithClock(liveID, r.clock.Now()).known {
+		t.Error("the offset of the alive is not carried")
+	}
+}

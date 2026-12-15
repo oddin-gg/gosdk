@@ -3091,7 +3091,7 @@ func lateSampleScenario(t *testing.T, running, takenAsTheCloseComes, sessionClos
 		r.clock.advance(time.Second)
 	}
 	now := r.stamp()
-	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-lateBy), taken: now})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-lateBy), taken: r.a.takeWithClock(preID, now)})
 	r.clock.advance(10 * time.Millisecond)
 	complete(tr, r.stamp(), 1, 2)
 	r.a.drainEssential()

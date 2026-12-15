@@ -213,24 +213,70 @@ func TestFarClocks_OffsetBeforeKnowsTheAliveThatEndsARunOfFarBehindAlives(t *tes
 	}
 }
 
-// A sample is posted with the offset the alive channel knew at its take, whichever kind of
-// sample it is, and with none known before the first alive.
-func TestActor_SamplesCarryTheOffsetKnownAtTheirTake(t *testing.T) {
+// A take reads the offset the alive channel knows at that moment, none before the first alive;
+// the sample keeps it as it is posted, and a post does not read the history again.
+func TestActor_TakeCarriesTheOffsetKnownAtItAndThePostKeepsIt(t *testing.T) {
 	r := newActorRig(t)
 	r.startWith(types.AllMessageInterest, 1)
-	post := func() (Stamp, Stamp) {
-		now := r.stamp()
-		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall(), taken: now})
-		r.a.postSample(factSessionAlive{gen: 1, session: sid(1), producer: liveID, generatedAt: now.Wall(), taken: now, subscribed: true})
-		return (<-r.a.samples).(factProcessed).taken, (<-r.a.samples).(factSessionAlive).taken
-	}
-	if p, a := post(); p.known || a.known {
-		t.Errorf("an offset is known before the first alive: delivery %v alive %v", p.known, a.known)
+	if r.a.takeWithClock(liveID, r.stamp()).known {
+		t.Error("an offset is known before the first alive")
 	}
 	r.clock.advance(time.Second)
 	r.postAlive(liveID, true)
 	r.clock.advance(time.Second)
-	if p, a := post(); !p.known || !a.known {
-		t.Errorf("the offset of the alive is not carried: delivery %v alive %v", p.known, a.known)
+	taken := r.a.takeWithClock(liveID, r.stamp())
+	if !taken.known {
+		t.Fatal("the offset of the alive is not known at the take")
+	}
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+	if p := (<-r.a.samples).(factProcessed).taken; !p.known || p.offset != taken.offset {
+		t.Errorf("the post changed the stamp: known %v offset %v", p.known, p.offset)
+	}
+	plain := r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: plain.Wall(), taken: plain})
+	if p := (<-r.a.samples).(factProcessed).taken; p.known {
+		t.Error("the post rebuilt the offset from the history")
+	}
+}
+
+// A delivery taken late, whose admission to the client blocks for longer than the offset window
+// while alives keep coming, is still late when a delayed alive comes after: the offset of its
+// take went with it, and the alive channel having forgotten it changes nothing.
+func TestActor_LateDeliveryAdmittedAfterTheOffsetWindowIsStillLate(t *testing.T) {
+	r := newActorRig(t)
+	r.startWith(types.AllMessageInterest, 1)
+	r.postAlive(liveID, true)
+	r.clock.advance(time.Second)
+	// taken 95 s old by the producer's clock, as the alive channel knows it at this moment
+	now := r.stamp()
+	generated := now.Wall().Add(-95 * time.Second)
+	taken := r.a.takeWithClock(liveID, now)
+	if !taken.known {
+		t.Fatal("no offset at the take")
+	}
+	// admission blocks for longer than the window; alives keep coming, then one delayed by 10 s
+	for i := 0; i < int(offsetWindow/time.Second)+5; i++ {
+		r.clock.advance(time.Second)
+		r.postAlive(liveID, true)
+	}
+	if _, ok := r.a.far.offsetBefore(liveID, taken); ok {
+		t.Fatal("the history still holds the offset of the take: the test does not outlast the window")
+	}
+	r.clock.advance(time.Second)
+	delayed := r.stamp()
+	r.a.onAlive(liveID, delayed.Wall().Add(-10*time.Second), delayed, true, 0)
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: generated, taken: taken})
+	s := (<-r.a.samples).(factProcessed)
+	if !s.taken.known || s.taken.offset != taken.offset {
+		t.Fatalf("the offset known at the take is gone: known %v offset %v want %v", s.taken.known, s.taken.offset, taken.offset)
+	}
+	r.a.drainEssential()
+	tr := r.a.machine.byID[liveID]
+	if tr == nil {
+		t.Fatal("the producer is not tracked")
+	}
+	late := r.a.machine.ageOf(tr, s.generatedAt, s.taken)
+	if late < 90*time.Second {
+		t.Errorf("the delivery is judged %v old, want 95 s: a delayed alive hid it", late)
 	}
 }

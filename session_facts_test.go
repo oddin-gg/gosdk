@@ -488,3 +488,25 @@ func TestSession_CancelledSendHoldsNothing(t *testing.T) {
 		t.Fatalf("unsettled = %d after a cancelled send, want 0", n)
 	}
 }
+
+// clockedLog is a factLog whose WithClock marks the stamp it is given, as the recovery manager
+// adds the producer's clock offset to it.
+type clockedLog struct{ *factLog }
+
+func (clockedLog) WithClock(_ int, taken recovery.Stamp) recovery.Stamp {
+	return recovery.NewStamp(taken.Wall(), taken.Mono()+time.Hour)
+}
+
+// The producer's clock is read when the session takes the message, and the stamp that carries
+// it is the one the processed fact reports, however long the settlement waits.
+func TestSession_ProcessedFactCarriesTheStampTheTakeWasGivenTheClockIn(t *testing.T) {
+	l := &factLog{}
+	o := factSession(l, &stepClock{})
+	o.recoveryMessageProcessor = clockedLog{l}
+	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_699_999_000, 0), nil), types.AllMessageInterest, nil, false, nil, 0, 1)
+	(<-o.msgCh).settled()
+	got := l.of("processed")
+	if len(got) != 1 || got[0].taken.Mono() != time.Hour+time.Millisecond {
+		t.Fatalf("processed = %+v, want the stamp the take was given the clock in", got)
+	}
+}
