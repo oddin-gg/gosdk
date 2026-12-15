@@ -99,9 +99,9 @@ func main() {
 	}
 	log.Printf("recovery request id: %d", handle.RequestID())
 
-	// Reliable per-request completion: even if the lossy
-	// RecoveryEvents channel drops the event, handle.Done() unblocks
-	// when the corresponding SnapshotComplete arrives.
+	// Per-request completion: handle.Done() unblocks when the request ends,
+	// whatever becomes of its event on the RecoveryEvents channel (which holds
+	// at most 4096 completions of an unread channel and drops the oldest after).
 	go func() {
 		<-handle.Done()
 		res := handle.Result()

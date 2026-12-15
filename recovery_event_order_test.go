@@ -15,8 +15,8 @@ import (
 // completion, or a producer status, on Client.RecoveryEvents(). A consumer that buffers
 // live messages while a recovery runs flushes them when it sees the completion; these
 // tests state the invariant such a consumer needs: what it can observe on RecoveryEvents()
-// is not ahead of what it has been handed on Messages(). They describe the intended
-// behaviour and fail on the current code.
+// is not ahead of what it has been handed on Messages(). "Handed" is admitted into the
+// buffer of Messages(), not read from it. They pin the rule the code keeps.
 
 // completingProcessor stands for the recovery actor: when the session reports that it has
 // settled through a snapshot_complete (every message handed before it admitted to its buffer)
@@ -117,11 +117,11 @@ func waitEvent(t *testing.T, c *Client) RecoveryEvent {
 	}
 }
 
-// TestRecoveryOrder_CompletionObservedWhileReplayIsQueuedInMessages: the last replay message
+// TestRecoveryOrder_CompletionComesOnceTheReplayIsAdmittedToMessagesNotRead: the last replay message
 // of request 7 is admitted into Messages() (unread) when the completion of 7 is read from
 // RecoveryEvents(). Admitted is what the completion waits for, not read: the consumer that
 // needs the order inside its own loop asks for the markers (see the marker tests).
-func TestRecoveryOrder_CompletionObservedWhileReplayIsQueuedInMessages(t *testing.T) {
+func TestRecoveryOrder_CompletionComesOnceTheReplayIsAdmittedToMessagesNotRead(t *testing.T) {
 	o, l, c, sub := orderHarness(t, 8)
 	req := 7
 	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), &req),
@@ -140,12 +140,12 @@ func TestRecoveryOrder_CompletionObservedWhileReplayIsQueuedInMessages(t *testin
 	}
 }
 
-// TestRecoveryOrder_CompletionObservedBeforeReplayIsAdmitted: with the public buffer full the
+// TestRecoveryOrder_CompletionWaitsForTheReplayInThePumpsHandToBeAdmitted: with the public buffer full the
 // pump holds the last replay message of request 7 in its hand: not in Messages(), not acked,
 // not reported processed. The session loop has already moved on and taken the
 // snapshot_complete, and the completion is on RecoveryEvents(). The channel between the
 // session and the pump is a rendezvous, so "handed to the pump" is not "delivered".
-func TestRecoveryOrder_CompletionObservedBeforeReplayIsAdmitted(t *testing.T) {
+func TestRecoveryOrder_CompletionWaitsForTheReplayInThePumpsHandToBeAdmitted(t *testing.T) {
 	o, l, c, sub := orderHarness(t, 1)
 	t0 := time.Unix(1_700_000_000, 0)
 	o.processFeedMessage(t.Context(), oddsChangeFM(t0, nil), types.AllMessageInterest, nil, false, nil, 0, 1) // fills the buffer
