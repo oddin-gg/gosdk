@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -114,9 +115,15 @@ func TestRound23_AStaleOffsetAtTheHandlingKeepsTheLatenessTheTakeShowed(t *testi
 			generated := f.now().Add(-70 * time.Second)
 			taken := f.stamp()
 			taken.offset, taken.known = tr.offset, true
+			// the current offset, which expires, would show the delivery on time: only the
+			// offset known at the take shows it 70 s late
+			tr.offset.offset += 90 * time.Second
 			f.advance(25 * time.Second)
 			if m := f.m; m.offsetFresh(tr, m.mono()) {
 				t.Fatal("setup: the current offset is fresh")
+			}
+			if age := f.m.ageOf(tr, generated, f.stamp()); age > 10*time.Second {
+				t.Fatalf("setup: the current offset shows the delivery %s old, not on time", age)
 			}
 			if name == "live" {
 				f.m.processed(sid(1), f.gen(1), live, generated, generated, taken, 0)
@@ -160,37 +167,39 @@ func TestRound23_TheCloseStillCountsAStaleOffsetDeliveryLate(t *testing.T) {
 }
 
 // A gap of the producer, or the client's rewind, that a full snapshot in flight covers owes the
-// zero at the settled close, as a lane's gap does; before the close the running point stays timed.
+// zero at the settled close, as a lane's gap does (the close ends the recovery as a given-up one
+// ends, so the gap asks the full snapshot again); one the request does not cover does not.
 func TestRound23_AProducersGapOrRewindCoveredByAFullOwesItAtTheSettledClose(t *testing.T) {
 	for _, which := range []string{"gap", "rewind"} {
-		t.Run(which, func(t *testing.T) {
-			f := newFeedWith(t, defaultSettings(), 60)
-			f.open(1, all)
-			f.startFeed()
-			f.alive(live)
-			tr := f.m.byID[live]
-			if tr.active == nil || !tr.active.after.IsZero() {
-				t.Fatal("setup: no full snapshot in flight")
-			}
-			f.close(1)
-			g := &gap{from: f.now().Add(-time.Minute), seq: tr.active.covers}
-			if which == "gap" {
-				tr.gap, tr.rewind = g, nil
-			} else {
-				tr.gap, tr.rewind = nil, g
-			}
-			if f.m.owesFullSnapshot(tr) {
-				t.Error("the running machine owes the zero before the close settles")
-			}
-			f.m.settled = true
-			if !f.m.owesFullSnapshot(tr) {
-				t.Errorf("a %s the full snapshot covers owes no zero at the settled close", which)
-			}
-			g.seq = tr.active.covers + 1
-			if f.m.owesFullSnapshot(tr) {
-				t.Errorf("a %s the full snapshot does not cover owes the zero", which)
-			}
-		})
+		for _, covered := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s covered=%v", which, covered), func(t *testing.T) {
+				f := newFeedWith(t, defaultSettings(), 60)
+				f.open(1, all)
+				f.startFeed()
+				f.alive(live)
+				tr := f.m.byID[live]
+				if tr.active == nil || !tr.active.after.IsZero() {
+					t.Fatal("setup: no full snapshot in flight")
+				}
+				f.close(1)
+				g := &gap{from: f.now().Add(-time.Minute), seq: tr.active.covers}
+				if !covered {
+					g.seq++
+				}
+				if which == "gap" {
+					tr.gap, tr.rewind = g, nil
+				} else {
+					tr.gap, tr.rewind = nil, g
+				}
+				if f.m.owesFullSnapshot(tr) {
+					t.Error("the running machine owes the zero before the close settles")
+				}
+				f.m.settleAtClose()
+				if got := f.m.owesFullSnapshot(tr); got != covered {
+					t.Errorf("owes the zero at the settled close: %v, want %v", got, covered)
+				}
+			})
+		}
 	}
 }
 
@@ -229,13 +238,16 @@ func TestRound23_TheResumePointReadsWhatALateLaneAsksAgain(t *testing.T) {
 	f.open(1, all)
 	f.startFeed()
 	f.bothUp(1)
-	f.advance(time.Minute)
-	f.alive(live)
+	f.runWithAlives(time.Minute)
 	f.live(1, live, 0)
+	tr := f.m.byID[live]
+	if tr.gap != nil || laneOf(f, 1, live).gap != nil || tr.rewind != nil {
+		t.Fatal("setup: a gap is open")
+	}
 	l := laneOf(f, 1, live)
-	earlier := f.now().Add(-30 * time.Second)
-	l.lateSet, l.lateFrom, l.lateAsked = true, f.now().Add(-5*time.Second), starts{earlier}
-	if point, ok := f.m.resumePoint(f.m.byID[live]); !ok || point.After(earlier) {
-		t.Errorf("the point is %s (%v), after the start %s the late lane asks again", fmtTime(point), ok, fmtTime(earlier))
+	earlier := l.checkpoint.Add(-30 * time.Second)
+	l.lateSet, l.lateFrom, l.lateAsked = true, l.checkpoint.Add(-5*time.Second), starts{earlier}
+	if point, ok := f.m.resumePoint(tr); !ok || !point.Equal(earlier) {
+		t.Errorf("the point is %s (%v), not the start %s the late lane asks again", fmtTime(point), ok, fmtTime(earlier))
 	}
 }

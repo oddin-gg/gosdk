@@ -799,10 +799,17 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	f.lost(1) // the queue is lost at c
 	f.clock.advance(2 * time.Minute)
 	f.m.rewind(pre, c.Add(time.Minute), f.stamp()) // later than the checkpoint, not in the future
+	if g := laneOf(f, 1, pre).gap; g == nil || g.from.After(c) {
+		t.Fatalf("the lane's gap after the later start is %+v, want one no later than the checkpoint %s", g, fmtTime(c))
+	}
+	n := len(f.snapshots(pre))
 	f.reopened(1)
 	f.clock.advance(10 * time.Second)
 	f.alive(pre)
 	f.m.tick()
+	if len(f.snapshots(pre)) <= n {
+		t.Fatal("no recovery was asked for after the queue was reopened")
+	}
 	// the refused recovery asked from the hour back may have sent into the queue that is lost, so the
 	// recovery asks from no later than it did; never later than the checkpoint
 	if at := f.lastSnapshot(pre).after; at.After(c) {
@@ -820,10 +827,17 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	c2, _ := g.checkpoint(1, pre)
 	g.lost(1)
 	g.m.rewind(pre, c2.Add(-30*time.Minute), g.stamp())
+	if gp := laneOf(g, 1, pre).gap; gp == nil || gp.from.After(c2.Add(-30*time.Minute)) {
+		t.Fatalf("the lane's gap after the earlier start is %+v, want one no later than %s", gp, fmtTime(c2.Add(-30*time.Minute)))
+	}
+	n2 := len(g.snapshots(pre))
 	g.reopened(1)
 	g.clock.advance(10 * time.Second)
 	g.alive(pre)
 	g.m.tick()
+	if len(g.snapshots(pre)) <= n2 {
+		t.Fatal("an earlier start: no recovery was asked for after the queue was reopened")
+	}
 	if at := g.lastSnapshot(pre).after; at.After(c2.Add(-30 * time.Minute)) {
 		t.Errorf("an earlier start: got %s, want no later than %s", fmtTime(at), fmtTime(c2.Add(-30*time.Minute)))
 	}
