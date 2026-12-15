@@ -12,6 +12,15 @@ import (
 // snapshot is given up. The queued alive is handled by the caller.
 func secondFullAbandoned(t *testing.T, marker bool) (f *feed, aliveAt time.Time, taken Stamp) {
 	t.Helper()
+	f, aliveAt, taken, _ = secondFullAbandonedFrom(t, marker)
+	return f, aliveAt, taken
+}
+
+// secondFullAbandonedFrom is secondFullAbandoned, and the checkpoint session 2's lane of the live
+// producer had at its last take, which the clock has left behind by the time the second recovery
+// is requested.
+func secondFullAbandonedFrom(t *testing.T, marker bool) (f *feed, aliveAt time.Time, taken Stamp, checkpoint time.Time) {
+	t.Helper()
 	f = newFeedWith(t, defaultSettings(), 60)
 	f.open(1, all)
 	f.open(2, all)
@@ -21,9 +30,11 @@ func secondFullAbandoned(t *testing.T, marker bool) (f *feed, aliveAt time.Time,
 	f.alive(pre)
 	f.alive(live)
 	f.sessionAlive(2, live)
-	if f.m.session(sid(2)).lane(live).checkpoint.IsZero() {
+	checkpoint = f.m.session(sid(2)).lane(live).checkpoint
+	if checkpoint.IsZero() {
 		t.Fatal("setup: the lane of session 2 has no checkpoint")
 	}
+	f.advance(5 * time.Second)
 	f.lost(1)
 	f.reopened(1)
 	f.alive(pre)
@@ -31,6 +42,9 @@ func secondFullAbandoned(t *testing.T, marker bool) (f *feed, aliveAt time.Time,
 	l := f.lastSnapshot(live)
 	if !l.after.IsZero() || f.inFlight(live) == 0 {
 		t.Fatalf("setup: no second full snapshot in flight (%s)", fmtTime(l.after))
+	}
+	if !checkpoint.Before(f.now()) {
+		t.Fatalf("setup: the checkpoint %s is not before the second request's time %s", fmtTime(checkpoint), fmtTime(f.now()))
 	}
 	f.advance(time.Second)
 	aliveAt = f.now().Add(-25 * time.Second)
@@ -45,7 +59,7 @@ func secondFullAbandoned(t *testing.T, marker bool) (f *feed, aliveAt time.Time,
 	if f.inFlight(live) != 0 {
 		t.Fatal("setup: the full snapshot is still in flight, want it given up")
 	}
-	return f, aliveAt, taken
+	return f, aliveAt, taken, checkpoint
 }
 
 // i1: session 2 holds a late alive taken while the second full snapshot was in flight, the
@@ -220,8 +234,18 @@ func TestSettledClose_QueuedDeliveriesMoveTheCheckpointTheNetsWindowCheckReads(t
 	}
 	f, facts := setup()
 	f.m.beginClosing()
+	// the point of the producer with the old checkpoint, published before the deliveries are handled
+	f.m.publishResumePoints()
+	before, ok := f.out.lastPoint(live)
+	if !ok {
+		t.Fatal("setup: no point of the old producer is published before the deliveries")
+	}
+	checkpoint := laneOf(f, 2, live).checkpoint
 	for _, d := range facts {
 		f.m.sampleAtClose(d)
+	}
+	if !laneOf(f, 2, live).checkpoint.After(checkpoint) {
+		t.Fatalf("the checkpoint is %s, want it moved past %s by the deliveries", fmtTime(laneOf(f, 2, live).checkpoint), fmtTime(checkpoint))
 	}
 	f.m.quietLanesAtClose()
 	f.m.settleAtClose()
@@ -231,7 +255,11 @@ func TestSettledClose_QueuedDeliveriesMoveTheCheckpointTheNetsWindowCheckReads(t
 		t.Fatal("no point published")
 	}
 	wantZeroAndFullRestart(t, point)
-	// the published point never moves later while the feed closes
+	// the published point never moves later while the feed closes: it stays where it was, though
+	// the checkpoint behind it advanced
+	if after, _ := f.out.lastPoint(live); !after.Equal(before) {
+		t.Fatalf("the published point of the old producer is %s, want exactly %s", fmtTime(after), fmtTime(before))
+	}
 	for _, p := range []int{pre, live} {
 		points := f.out.pointsOf(p)
 		for i := 1; i < len(points); i++ {
@@ -288,7 +316,7 @@ func TestFullSnapshotAgain_DiscardAfterTheEndKeepsTheTimedBoundaryOfTheGapThatFo
 // start asked and does not move the checkpoint.
 func TestEnded_JumpOnlyForTheLanesThatSawTheMarker(t *testing.T) {
 	for _, marker := range []bool{true, false} {
-		f, _, _ := secondFullAbandoned(t, marker)
+		f, _, _, original := secondFullAbandonedFrom(t, marker)
 		ln := laneOf(f, 2, live)
 		if !marker {
 			if len(ln.jumps) != 0 {
@@ -296,8 +324,13 @@ func TestEnded_JumpOnlyForTheLanesThatSawTheMarker(t *testing.T) {
 			}
 			continue
 		}
-		if len(ln.jumps) != 1 || !ln.jumps[0].asked.fullSnapshot() || !ln.jumps[0].from.Equal(ln.checkpoint) {
-			t.Errorf("the lane that saw the marker keeps %+v, want one jump asking the zero from its unmoved checkpoint %s", ln.jumps, fmtTime(ln.checkpoint))
+		// the second recovery was asked after the lane's last take (the setup): a checkpoint
+		// advanced as a completion advances it would be the request's time, not the original
+		if !ln.checkpoint.Equal(original) {
+			t.Errorf("the checkpoint is %s after the abandonment, want the original %s", fmtTime(ln.checkpoint), fmtTime(original))
+		}
+		if len(ln.jumps) != 1 || !ln.jumps[0].asked.fullSnapshot() || !ln.jumps[0].from.Equal(original) {
+			t.Errorf("the lane that saw the marker keeps %+v, want one jump asking the zero from the original checkpoint %s", ln.jumps, fmtTime(original))
 		}
 	}
 }

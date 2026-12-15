@@ -419,10 +419,18 @@ func (m *machine) missedToggle(t *track, l *lane, registered enableReading, read
 // producer is up for it.
 func (m *machine) sessionClosed(id uuid.UUID) {
 	s := m.removeSession(id)
-	if s == nil || m.closing {
+	if s == nil {
 		return
 	}
 	mono := m.mono()
+	out := m.out
+	if m.closing {
+		// the state is the running machine's: a recovery that waited only for this session
+		// completes or ends on the closure, with the jumps and the ends that makes. What the
+		// outside would hear of it is not sent (quietOutbox)
+		m.out = quietOutbox{out}
+		defer func() { m.out = out }()
+	}
 	for _, l := range s.lanes {
 		t := m.byID[l.producer]
 		a := t.active
@@ -451,6 +459,10 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		}
 	}
 	m.releaseDeferred()
+	if m.closing {
+		// the event recoveries fail as the feed closes (close), the outcome the client hears
+		return
+	}
 	for _, e := range m.sortedEvents() {
 		if !e.awaited[id] {
 			continue
@@ -543,7 +555,8 @@ func (m *machine) close() {
 //
 // The resets that wait for the API are cancelled: an acceptance still queued is
 // handled as the recovery's, and drops nothing, since a reset then would take what
-// the shutdown is about to settle.
+// the shutdown is about to settle. The running machine would make it, so it counts as one the
+// closing refused (noteWouldReset).
 //
 // A lane that has turned quiet since the last look at the clock keeps where it was late
 // from, as the next look would have kept it (quietAtClose); the actor looks again after
@@ -554,6 +567,9 @@ func (m *machine) beginClosing() {
 	mono := m.mono()
 	for _, s := range m.sessions {
 		if s.pending != nil {
+			// a reset awaiting the API's acceptance is one the running machine makes when it
+			// comes: what each lane's gap asks is read now, before the cancel closes the gaps
+			m.noteWouldReset(s)
 			m.cancelReset(s, mono)
 		}
 		m.quietAtClose(s, mono)
@@ -1581,10 +1597,13 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 // reachedBy says the recovery reached the session: it has what the recovery sent, as of a
 // time later than every recovery of the producer that ended before it was asked for. A
 // message of one of those the session drops later says nothing against that, so the
-// session is no longer among those they did not reach.
+// session is no longer among those they did not reach. Only a recovery that asked from no later
+// than the earlier one stands for it: a timed one does not hold what an earlier full snapshot
+// carried (state older than its start), so the session stays among those the full snapshot did
+// not reach.
 func (m *machine) reachedBy(t *track, a *active, id uuid.UUID) {
 	for _, e := range t.ended {
-		if e.seq < a.seq {
+		if e.seq < a.seq && !a.after.After(e.retry.after) {
 			delete(e.undelivered, id)
 		}
 	}
@@ -3880,12 +3899,7 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 		// each lane's gap would ask is read now, as the reset reads it: a later delivery may
 		// settle the jump that holds a lane's full snapshot, which the reset would already have
 		// copied into the gap. The first such decision stands.
-		if !s.wouldReset {
-			s.wouldReset = true
-			for _, l := range s.lanes {
-				l.resetAsksZero = m.netGapAsksZero(s, m.byID[l.producer], l)
-			}
-		}
+		m.noteWouldReset(s)
 		return
 	}
 	for _, other := range asked {
@@ -3917,6 +3931,18 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 			return
 		}
 		p.asked[other.id] = other.active
+	}
+}
+
+// noteWouldReset records that the net would reset the session, and what each lane's gap would
+// ask: the first reading stands.
+func (m *machine) noteWouldReset(s *session) {
+	if s.wouldReset {
+		return
+	}
+	s.wouldReset = true
+	for _, l := range s.lanes {
+		l.resetAsksZero = m.netGapAsksZero(s, m.byID[l.producer], l)
 	}
 }
 

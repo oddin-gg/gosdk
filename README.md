@@ -795,10 +795,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   the handlers of the running client, in the order it would have handled them: a sample of a
   subscription a queued closure took is dropped, as it is when running, and the rest are read for
   a late one that does. A point that has already fallen out of the producer's recovery window
-  stays as it is: what lies before the window cannot be recovered by any request, and a restart
-  clamps the point from its own clock, which may put its first request up to the window's edge
-  margin (one minute, at most a quarter of the window) after the running client's. That is a
-  limit of a point past the window, not a loss of messages inside it.
+  stays as it is: what lies before the window cannot be recovered by any request. The setter
+  `SetProducerRecoveryFromTimestamp` does not accept such a point: it returns an error and sets
+  nothing, so the caller decides, the zero time for a full snapshot, or a point inside the window
+  and the loss of what lies before it. That is a limit of a point past the window, not a loss of
+  messages inside it.
   A genuine late start that the safety net's gap took in, when the net asks before a reset,
   keeps the producer down, is covered by the net's recovery if that completes, and is the
   subscription's late start again if the reset is not made and nothing covers it, asked for

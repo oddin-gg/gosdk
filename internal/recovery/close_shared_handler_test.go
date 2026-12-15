@@ -65,13 +65,103 @@ func TestSampleAtClose_QueuedReplayDeliveryRecordsTheTakeAndTheQuietLaneOwesTheZ
 	wantZeroAndFullRestart(t, point)
 }
 
-// runningHandles is the running loop's handling of a delivery.
+// runningHandles is the running loop's handling of a delivery: the actor's handle, with the mark
+// the actor gives it (markOf, the timestamp capped at the producer's clock).
 func runningHandles(f *feed, d fact) {
 	switch d := d.(type) {
 	case factProcessed:
-		f.m.processed(d.session, d.gen, d.producer, d.generatedAt, d.generatedAt, d.taken, d.requestID)
+		f.m.processed(d.session, d.gen, d.producer, d.generatedAt, f.m.markOf(d.producer, d.generatedAt, d.taken), d.taken, d.requestID)
 	case factSessionAlive:
-		f.m.sessionAlive(d.session, d.gen, d.producer, d.generatedAt, d.generatedAt, d.taken, d.subscribed, d.held)
+		f.m.sessionAlive(d.session, d.gen, d.producer, d.generatedAt, f.m.markOf(d.producer, d.generatedAt, d.taken), d.taken, d.subscribed, d.held)
+	}
+}
+
+// A delivery stamped ahead of the producer's clock moves the checkpoint no further than the
+// clock, in the close as in the running loop, so it never holds a checkpoint ahead of what the
+// producer sends, and the net's reset decision reads the same checkpoints.
+func TestSampleAtClose_FutureStampedDeliveryMovesTheCheckpointOnlyToTheProducersClock(t *testing.T) {
+	setup := func() *feed {
+		f := newFeedWith(t, defaultSettings(), 60)
+		f.open(1, all)
+		f.startFeed()
+		f.bothUp(1)
+		f.runWithAlives(30 * time.Second)
+		return f
+	}
+	cases := map[string]func(f *feed, at time.Time) fact{
+		"live": func(f *feed, at time.Time) fact {
+			return factProcessed{gen: f.gen(1), session: sid(1), producer: live, generatedAt: at, taken: f.stamp()}
+		},
+		"subscribed alive": func(f *feed, at time.Time) fact {
+			return factSessionAlive{gen: f.gen(1), session: sid(1), producer: live, generatedAt: at, taken: f.stamp(), subscribed: true}
+		},
+	}
+	for name, build := range cases {
+		t.Run(name, func(t *testing.T) {
+			run, closing := setup(), setup()
+			future := run.now().Add(time.Hour)
+			want := run.m.markOf(live, future, run.stamp())
+			if !want.Before(future) {
+				t.Fatalf("setup: the cap %s is not below the stamp %s", fmtTime(want), fmtTime(future))
+			}
+			runningHandles(run, build(run, future))
+			closing.m.beginClosing()
+			closing.m.sampleAtClose(build(closing, future))
+			got, ran := laneOf(closing, 1, live).checkpoint, laneOf(run, 1, live).checkpoint
+			if !got.Equal(want) || !ran.Equal(want) {
+				t.Fatalf("checkpoint: close %s, running %s, want the capped %s", fmtTime(got), fmtTime(ran), fmtTime(want))
+			}
+			// the net's decision reads the checkpoint: neither side starts or notes a reset
+			if run.m.session(sid(1)).pending != nil || closing.m.session(sid(1)).wouldReset {
+				t.Fatal("a fresh delivery set a reset going")
+			}
+		})
+	}
+}
+
+// A stale sample of one producer and a future-stamped delivery of the other: the net's reset
+// decision, with the checkpoints the handlers keep, is the same in the close and the running loop.
+func TestSampleAtClose_FutureStampedDeliveryDoesNotVetoTheNetsReset(t *testing.T) {
+	setup := func() (*feed, []fact) {
+		f := newFeedWith(t, defaultSettings(), 60)
+		f.open(1, all)
+		f.startFeed()
+		f.bothUp(1)
+		f.runWithAlives(30 * time.Second)
+		f.m.settings.staleLimit = 12 * time.Second
+		f.m.settings.staleWindow = time.Second
+		stale := func() fact {
+			return factProcessed{gen: f.gen(1), session: sid(1), producer: pre, generatedAt: f.now().Add(-15 * time.Second), taken: f.stamp()}
+		}
+		first := stale()
+		f.clock.advance(2 * time.Second)
+		second := stale()
+		future := factSessionAlive{gen: f.gen(1), session: sid(1), producer: live, generatedAt: f.now().Add(time.Hour), taken: f.stamp(), subscribed: true}
+		f.clock.advance(time.Second)
+		return f, []fact{first, second, future, stale(), stale()}
+	}
+	run, facts := setup()
+	for _, d := range facts {
+		runningHandles(run, d)
+	}
+	closing, facts := setup()
+	closing.m.beginClosing()
+	for _, d := range facts {
+		closing.m.sampleAtClose(d)
+	}
+	ran := run.m.session(sid(1)).pending != nil
+	if !ran {
+		t.Fatal("setup: the running net did not start a reset")
+	}
+	would := closing.m.session(sid(1)).wouldReset
+	if ran != would {
+		t.Fatalf("the running net resets %v, the close notes a reset %v", ran, would)
+	}
+	for _, p := range []int{pre, live} {
+		got, want := laneOf(closing, 1, p).checkpoint, laneOf(run, 1, p).checkpoint
+		if !got.Equal(want) {
+			t.Fatalf("checkpoint of %d: close %s, running %s", p, fmtTime(got), fmtTime(want))
+		}
 	}
 }
 
@@ -125,6 +215,12 @@ func TestSampleAtClose_LeavesTheLaneAsTheRunningHandlerDoes(t *testing.T) {
 		}},
 		{"alive stale", func(f *feed) fact {
 			return factSessionAlive{gen: f.gen(1), session: sid(1), producer: live, generatedAt: f.now().Add(-3 * time.Minute), taken: f.stamp(), subscribed: true}
+		}},
+		{"live future-stamped", func(f *feed) fact {
+			return factProcessed{gen: f.gen(1), session: sid(1), producer: live, generatedAt: f.now().Add(time.Hour), taken: f.stamp()}
+		}},
+		{"alive future-stamped", func(f *feed) fact {
+			return factSessionAlive{gen: f.gen(1), session: sid(1), producer: live, generatedAt: f.now().Add(time.Hour), taken: f.stamp(), subscribed: true}
 		}},
 		{"live of an old queue", func(f *feed) fact {
 			return factProcessed{gen: f.gen(1) - 1, session: sid(1), producer: live, generatedAt: f.now().Add(-25 * time.Second), taken: f.stamp()}

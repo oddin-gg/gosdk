@@ -2736,6 +2736,12 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // subscription may still be missing messages from. It does not cover the
 // messages still in a subscription's buffer when the process ends without
 // draining it.
+//
+// A point older than the producer's stateful recovery window (and any point in the
+// past for a producer whose window is zero) is rejected: the call returns an error
+// and sets nothing; a restart does not clamp it. The caller decides what to do: the
+// zero time asks a full snapshot, a point inside the window accepts the loss of what
+// lies before it. A point in the future is rejected too.
 func (c *Client) SetProducerRecoveryFromTimestamp(ctx context.Context, id int, t time.Time) error {
 	if err := c.producerManager.SetProducerRecoveryFromTimestamp(ctx, id, t); err != nil {
 		return fmt.Errorf("gosdk: set producer %d recovery-from %s: %w", id, t.Format(time.RFC3339), err)

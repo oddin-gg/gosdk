@@ -1559,8 +1559,11 @@ func TestMachine_SessionsClosingAtShutdownCompleteNoRecoveryAndBringNoProducerUp
 	f.close(2)
 	f.close(1)
 	expectDown(t, f, pre, true, "never recovered")
-	expect(t, f.m.counters.completed, 0, "completions")
+	// the state is the running machine's (the recovery completes on the closure of the session
+	// it waited for); nothing is told of it
+	expect(t, f.m.counters.completed, 1, "completions")
 	expect(t, len(f.out.statuses), told, "status changes")
+	expect(t, len(f.out.finishes), 0, "ends told to the sessions")
 }
 
 // RecoveryMachineTest: aProducerDownOnlyForASessionsGapStaysDownAsTheFeedCloses
