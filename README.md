@@ -790,8 +790,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   then. Every possible start, genuine or not, and such an alive not judged yet lower the
   resume point, and a lost queue, a reset or a closing client starts its recovery, or its
   resume point, before them; a lost queue also before what its deliveries not reported yet
-  could still prove; the samples still queued as the SDK closes, and one taken off the queue
-  just as it closes, are read for a late one that does, before the subscriptions' closures.
+  could still prove; as the SDK closes, the facts still queued (a subscription's closure among them) are
+  handled first, then the samples still queued and the one taken off the queue just as it closes, with
+  the handlers of the running client, in the order it would have handled them: a sample of a
+  subscription a queued closure took is dropped, as it is when running, and the rest are read for
+  a late one that does.
   A genuine late start that the safety net's gap took in, when the net asks before a reset,
   keeps the producer down, is covered by the net's recovery if that completes, and is the
   subscription's late start again if the reset is not made and nothing covers it, asked for

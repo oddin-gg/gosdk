@@ -1111,6 +1111,23 @@ func (m *machine) lateOverRecovery(t *track, a *active) {
 	}
 }
 
+// heldOverRecovery says the recovery a ended without completing (given up, failed, refused, timed
+// out) while lanes hold late alives that are not judged yet: each was taken while it ran, and
+// may have lost what the recovery sent into the lane's queue before the session's marker, which
+// no completion's jump records for it. The start the recovery asked from is kept for the late
+// start the alive turns into (judge), as lateOverRecovery keeps it for a late start already set. A
+// retry asks the same start again, but the close can come before it is asked, and the held alive
+// is judged by the settle then.
+func (m *machine) heldOverRecovery(t *track, a *active) {
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			for i := range l.held {
+				l.held[i].jumped.asked = l.held[i].jumped.asked.with(a.after)
+			}
+		}
+	}
+}
+
 // queueLost says the session's queue lost what it held: it misses everything
 // after its checkpoints, and a recovery that waited for its snapshot_complete
 // will not see it.
@@ -2484,11 +2501,12 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 }
 
 // netMayReset reports whether the safety net could still reset the session: an enabled lane
-// of it is above the stale limit (above). The reset (reset) opens a gap for every lane of the
+// of it is above the stale limit (above), or the net reached a reset while the feed was closing
+// that only the closing refused (wouldReset), which a later fresh sample does not undo. The reset (reset) opens a gap for every lane of the
 // session, a disabled producer's included (loseLane for each), whichever lane was stale, so
 // the session may be reset on an enabled lane's account and then every lane of it counts.
 func (m *machine) netMayReset(s *session) bool {
-	return slices.ContainsFunc(s.lanes, func(o *lane) bool { return o.above && m.catalog.enabled(o.producer) })
+	return s.wouldReset || slices.ContainsFunc(s.lanes, func(o *lane) bool { return o.above && m.catalog.enabled(o.producer) })
 }
 
 // netGapAsksZero says the gap the safety net's reset would open for the lane asks the zero
@@ -3018,6 +3036,7 @@ func (m *machine) ended(t *track, a *active, mono time.Duration, how string, los
 	t.active = nil
 	m.settleDeferredZero(t, a, true)
 	m.lateOverRecovery(t, a)
+	m.heldOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
 	m.out.finished(m.endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID}, a.awaited, a.takenOut))
@@ -3411,7 +3430,9 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 // actor calls it after every fact. Nothing before the start, when the client's
 // own start stands; a producer no session receives keeps what it had; once the
 // feed is closing, only a point that goes back (and a gap of the producer's
-// opened after its last session closed still takes it back). Each is capped at
+// opened after its last session closed still takes it back), except that a point the
+// producer's recovery window has left is replaced once by the start the machine asks from
+// (pointInWindow). Each is capped at
 // the producer's now, so a client that persists it never resumes from the
 // producer's future. A producer disabled before its first alive publishes a full
 // snapshot until that alive, whatever the client's start, or, with an initial snapshot
@@ -3448,13 +3469,63 @@ func (m *machine) publishResumePoints() {
 			point = time.Time{}
 		}
 		point = m.capped(t, point)
+		if m.closing {
+			point = m.pointInWindow(t, point)
+		}
 		moved := t.published == nil || !point.Equal(*t.published)
-		goesBack := !m.closing || t.published == nil || point.Before(*t.published)
+		// a point the window had left before the close is replaced by the one the machine asks from
+		// (pointInWindow), whichever way it goes: a restart clamps a start before the window with
+		// the margin again, and asks later than the running machine
+		goesBack := !m.closing || t.published == nil || point.Before(*t.published) || m.beforeWindow(t, *t.published)
 		if moved && goesBack {
 			t.published = &point
 			m.out.resumePoint(t.id, point)
 		}
 	}
+}
+
+// windowLow is the earliest start the producer's recovery window allows now, read as a request's
+// start is (after), and whether the producer has a window.
+func (m *machine) windowLow(t *track) (time.Time, bool) {
+	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
+	if window <= 0 {
+		return time.Time{}, false
+	}
+	return t.earliestNow(m.clock.Now()).Add(-window), true
+}
+
+// beforeWindow says the point lies before the start of the producer's recovery window now.
+func (m *machine) beforeWindow(t *track, point time.Time) bool {
+	low, ok := m.windowLow(t)
+	return ok && !point.IsZero() && point.Before(low)
+}
+
+// pointInWindow is the start the machine, left running, would ask the recovery of the point's gap
+// from: a point before the producer's recovery window is clamped as a request clamps it (after: the
+// window's start and a margin, or an earlier start the gaps or the late lanes keep that is still in
+// the window). A client that restarts from the point clamps a start before the window with the
+// margin again, from its own clock, and would ask later than that. A point inside the window, and
+// the zero time, are as they are. The late lanes' starts (lateAsked) count as the gaps' asked
+// starts do, the late start being the gap the lane's recovery will go into once it is on time.
+func (m *machine) pointInWindow(t *track, point time.Time) time.Time {
+	if !m.beforeWindow(t, point) {
+		return point
+	}
+	clamped, _ := m.after(t, point)
+	low, _ := m.windowLow(t)
+	if a := t.active; a != nil && !a.after.Before(low) {
+		// the recovery in flight asked from where the window was then: it covers from there, and
+		// the close ends it unfinished (a full snapshot, the zero time, is before the window)
+		clamped = earlierOf(clamped, a.after)
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.lateSet {
+			if at, ok := l.lateAsked.earliestFrom(low); ok {
+				clamped = earlierOf(clamped, at)
+			}
+		}
+	}
+	return clamped
 }
 
 // seed is the client's recovery start, or the zero time for a full snapshot, as a
@@ -3813,7 +3884,7 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 		}
 		return
 	}
-	if mono < s.nextResetAt || m.closing || m.closed || s.underway != 0 {
+	if mono < s.nextResetAt || m.closed || s.underway != 0 {
 		return
 	}
 	var asked []*track
@@ -3841,6 +3912,13 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 				" the safety net does not reset it, as a recovery could not repeat what the reset would drop; it lags",
 				s.id, age, t.id, id, m.byID[id].producer.StatefulRecoveryWindowInMinutes())
 		}
+		return
+	}
+	if m.closing {
+		// every condition the reset needs holds, and only the closing refuses it: a reset
+		// drops what the shutdown is about to settle. The running machine would have made it,
+		// and a later fresh sample does not take that back (owesFullSnapshot, netMayReset)
+		s.wouldReset = true
 		return
 	}
 	for _, other := range asked {
@@ -4860,6 +4938,10 @@ type session struct {
 	nextResetAt time.Duration
 	// lagging says the session is too far behind and the net's resets are spent.
 	lagging bool
+	// wouldReset says that, while the feed was closing, the safety net met every condition of a
+	// reset (trigger) and only the closing refused it. The running machine would have reset the
+	// session then, and the later samples the close handles do not take that back.
+	wouldReset bool
 	// replayed is the time the session spent on replayed messages: what excuses a late
 	// delivery for the part of its wait it explains.
 	replayed replayTime

@@ -1591,7 +1591,16 @@ func (w *world) shutdown() {
 				continue
 			}
 			point, ok := w.f.out.lastPoint(o.producer)
-			if ok && point.After(o.gen) {
+			// a start before the producer's recovery window is asked from the window's start and a
+			// margin (pointInWindow, as a request clamps it): a loss between the two is skipped by
+			// the running machine as well, and the point is no later than that
+			limit := o.gen
+			if tr := w.f.m.byID[o.producer]; tr != nil {
+				if low, found := w.f.m.windowLow(tr); found {
+					limit = laterOf(limit, low.Add(edgeMargin(tr)))
+				}
+			}
+			if ok && point.After(limit) {
 				w.fail("2 resume point", "shutdown: the resume point of %d, %s, is past L%d lost by session %d (generated %s)",
 					o.producer, fmtTime(point), o.seq, s.n, fmtTime(o.gen))
 			}

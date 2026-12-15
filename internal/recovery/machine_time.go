@@ -348,6 +348,9 @@ func (m *machine) sampleAtClose(f fact) {
 		m.processed(f.session, f.gen, f.producer, f.generatedAt, time.Time{}, f.taken, f.requestID)
 	case factSessionAlive:
 		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, time.Time{}, f.taken, f.subscribed, f.held)
+	case factForeignMarker:
+		// ends the time of a replayed message before it, as the running loop's handler does
+		m.foreignMarker(f.session, f.taken)
 	}
 }
 
