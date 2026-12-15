@@ -282,8 +282,8 @@ Replay subscriptions consume the entire replay exchange (all routing
 keys); event selection is done via the replay queue API, NOT via
 `WithSpecificEvents`. Combining the two has no narrowing effect — the
 session ignores specific-event routing on the replay path
-([client.go's `routingKeys`](client.go) maps replay to
-`AllMessageInterest`).
+([client.go's `planSubscribe`](client.go) maps replay to
+`AllMessageInterest` before the routing keys are derived and the session is opened).
 
 ```go
 // 1) Queue the events to replay via the replay-queue API.

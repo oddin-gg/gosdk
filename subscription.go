@@ -62,6 +62,11 @@ func WithSpecificEvents(events ...types.URN) SubscribeOption {
 // WithReplay marks the subscription as replay-mode (uses the replay
 // exchange and the dummy recovery manager). Equivalent to
 // SessionBuilder.BuildReplay() in the legacy API.
+//
+// A replay subscription takes every message of the replay exchange: it ignores
+// WithMessageInterest and WithSpecificEvents (an unknown message interest is still
+// rejected). Choose the events to replay through the replay queue API
+// (Client.Replay().AddEvent) instead.
 func WithReplay() SubscribeOption { return func(c *subscribeConfig) { c.replay = true } }
 
 // Subscription is the v1.0.0 replacement for OddsFeedSession + the
@@ -128,6 +133,9 @@ type Subscription struct {
 	// slowWarnBusy says a slow-consumer warning of this subscription is still in the user's
 	// logger (see Client.warnBusy).
 	slowWarnBusy atomic.Bool
+	// watchTerminal arms the pump's watcher of the session's terminal error: set with the
+	// recovery markers on, set before the pump starts and never changed.
+	watchTerminal bool
 }
 
 // maxPendingMarkers is how many recovery markers may wait for admission to Messages() of one
@@ -136,7 +144,9 @@ type Subscription struct {
 // session awaited adds one, and a consumer that does not read lets them pile up. Past it the
 // subscription ends with ErrRecoveryMarkersOverflow and releases them, so a stalled consumer
 // cannot make the process's memory grow with the recoveries asked for. A consumer that reads,
-// however slowly, never has near that many waiting.
+// however slowly, never has near that many waiting. The end is abrupt: the ordinary
+// delivery the pump holds, waiting for room in Messages(), is lost with the queue when
+// the subscription ends, not only the markers.
 const maxPendingMarkers = 1024
 
 // reserveMarker counts one more marker owed to the subscription; it reports false when the

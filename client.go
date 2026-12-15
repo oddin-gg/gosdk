@@ -1762,6 +1762,27 @@ func resolveSubscribeOptions(opts ...SubscribeOption) subscribeConfig {
 	return subCfg
 }
 
+// planSubscribe resolves the options of a Subscribe call into the config, the routing keys
+// to bind and the message interest the session is opened with. A replay subscription takes
+// every message of the replay exchange (event selection is done through the replay queue
+// API): its interest is normalised to every message here, once, so the bindings, the
+// session's filter, the scope checks and the raw-message hooks all see the same interest.
+// A caller-supplied interest is validated first, so an unknown one is still rejected.
+func (c *Client) planSubscribe(opts ...SubscribeOption) (subscribeConfig, []string, types.MessageInterest, error) {
+	subCfg := resolveSubscribeOptions(opts...)
+	if subCfg.replay {
+		if !subCfg.messageInterest.IsKnown() {
+			return subCfg, nil, "", fmt.Errorf("gosdk: WithMessageInterest: unknown message interest %q — use one of the types.*MessageInterest constants", string(subCfg.messageInterest))
+		}
+		subCfg.messageInterest = types.AllMessageInterest
+	}
+	routingKeys, err := c.routingKeys(subCfg)
+	if err != nil {
+		return subCfg, nil, "", err
+	}
+	return subCfg, routingKeys, subCfg.messageInterest, nil
+}
+
 // Subscribe creates a new subscription and returns the *Subscription.
 // First call lazy-connects if Connect was not called.
 //
@@ -1770,13 +1791,11 @@ func resolveSubscribeOptions(opts ...SubscribeOption) subscribeConfig {
 // once Subscribe returns, the subscription lives until the caller calls
 // Subscription.Close, the Client closes, or a terminal error occurs.
 func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subscription, error) {
-	subCfg := resolveSubscribeOptions(opts...)
-
 	// Validate routing keys BEFORE opening the AMQP pipeline. An
 	// invalid subscription config (e.g. SpecifiedMatchesOnly without
 	// WithSpecificEvents) used to trigger a lazy-connect first and
 	// only fail afterward — wasted dial + rollback.
-	routingKeys, err := c.routingKeys(subCfg)
+	subCfg, routingKeys, mi, err := c.planSubscribe(opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1831,7 +1850,6 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 
 	sub := c.newSubscription(session)
 
-	mi := subCfg.messageInterest
 	bindSessionToEvents(session, subCfg)
 	if err := c.openAndAdmit(ctx, session, sub, routingKeys, &mi); err != nil {
 		return nil, err
@@ -1875,6 +1893,7 @@ func (c *Client) newSubscription(session sdkOddsFeedSession) *Subscription {
 		markerWake:      make(chan struct{}, 1),
 		shutdownTimeout: c.cfg.shutdownTimeout,
 		client:          c,
+		watchTerminal:   c.cfg.recoveryMarkers,
 	}
 }
 
@@ -1970,7 +1989,10 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 	}
 	// a terminal error of the session reaches the subscription whatever the pump is blocked
 	// on: a full Messages() must not hide it (abortWithErr never blocks)
-	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok {
+	// Only with recovery markers on: they are what a pump can be blocked on while the stream is
+	// open. Without them the pump sees the terminal error when the stream closes, and the
+	// abort of a watcher would drop the delivery the pump holds for a consumer that is late.
+	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok && sub.watchTerminal {
 		go func() {
 			select {
 			case <-t.terminal():
@@ -2535,17 +2557,11 @@ func (c *Client) routingKeys(cfg subscribeConfig) ([]string, error) {
 	// bindings, so an arbitrary value either silently matches nothing
 	// (typo) or broadens the binding via wildcards ("#" produces a
 	// "#.#" binding). Unknown values would also default-accept every
-	// producer scope in IsProducerInScope. Rejected even for replay
-	// (where interests are ignored) — a bogus value there is equally a
-	// programming error, just a latent one.
+	// producer scope in IsProducerInScope. A replay subscription arrives here
+	// with its interest already normalised to every message (planSubscribe).
 	if !cfg.messageInterest.IsKnown() {
 		return nil, fmt.Errorf("gosdk: WithMessageInterest: unknown message interest %q — use one of the types.*MessageInterest constants", string(cfg.messageInterest))
 	}
-	if cfg.replay {
-		// Replay sessions consume everything from the replay exchange.
-		return []string{string(types.AllMessageInterest)}, nil
-	}
-
 	keysSet := make(map[string]struct{})
 	var basicKeys []string
 	if cfg.messageInterest == types.SpecifiedMatchesOnlyMessageInterest {
@@ -2575,7 +2591,9 @@ func (c *Client) routingKeys(cfg subscribeConfig) ([]string, error) {
 
 	nodeID := c.cfg.SdkNodeID()
 	var snapshotKey string
-	if nodeID != nil {
+	// the feed writes the node digits of a routing key only for a positive node id and a
+	// dash for any other, so node 0 binds the snapshot key like no node id
+	if nodeID != nil && *nodeID > 0 {
 		snapshotKey = fmt.Sprintf("%s%d", snapshotKeyTemplate, *nodeID)
 	} else {
 		snapshotKey = fmt.Sprintf("%s%s", snapshotKeyTemplate, "-")

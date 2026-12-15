@@ -76,24 +76,44 @@ func finalMarkerHarness(t *testing.T, buffer int, timeout time.Duration) (*oddsF
 // (o.gone.consumerExited, o.gone.loopExited).
 func finalMarkerHarnessWith(t *testing.T, buffer int, timeout time.Duration, withGone bool) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
 	t.Helper()
+	return finalMarkerHarnessMarkers(t, buffer, timeout, withGone, true)
+}
+
+// finalMarkerHarnessMarkers is finalMarkerHarnessWith with the recovery markers on or off.
+func finalMarkerHarnessMarkers(t *testing.T, buffer int, timeout time.Duration, withGone, markers bool) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
+	t.Helper()
+	return finalMarkerHarnessConfig(t, buffer, timeout, withGone, Config{recoveryMarkers: markers})
+}
+
+// finalMarkerHarnessConfig is the harness with the Config the client is given.
+func finalMarkerHarnessConfig(t *testing.T, buffer int, timeout time.Duration, withGone bool, cfg Config) (*oddsFeedSessionImpl, *delayedActor, *Client, *Subscription) {
+	t.Helper()
 	l := &factLog{}
 	o := factSession(l, &stepClock{})
 	if withGone {
 		o.gone = &sessionGone{post: o.postGone}
 	}
 	o.msgCh = make(chan sessionEnvelope)
-	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger(), cfg: Config{recoveryMarkers: true}}
+	c := &Client{subs: map[uuid.UUID]*Subscription{}, logger: discardLogger(), cfg: cfg}
 	a := &delayedActor{factLog: l, c: c, release: make(chan struct{})}
 	o.recoveryMessageProcessor = a
 	sub := &Subscription{
 		id: uuid.New(), messages: make(chan types.SessionMessage, buffer), closed: make(chan struct{}),
 		underlying: &pumpFakeSession{respCh: o.msgCh, of: o}, client: c, pumpDone: make(chan struct{}),
 		pumpStop: make(chan struct{}), markerWake: make(chan struct{}, 1), shutdownTimeout: timeout,
+		watchTerminal: cfg.recoveryMarkers,
 	}
 	c.subs[sub.id] = sub
 	c.opening = map[uuid.UUID]*Subscription{harnessSession: sub}
 	c.wg.Add(1)
 	go c.pumpSubscription(sub)
+	// the pump ends with the test: one blocked on a full Messages() would run on, up to the
+	// shutdown budget, into the next test that sets slowConsumerWarnInterval
+	t.Cleanup(func() {
+		if !sub.stopPump() {
+			t.Error("the pump did not stop at the end of the test")
+		}
+	})
 	return o, a, c, sub
 }
 
@@ -524,5 +544,46 @@ func TestMarkerSend_WarnsAboutASlowConsumerLikeAnEnvelope(t *testing.T) {
 	m := <-sub.messages
 	if m.RecoveryMarker == nil || m.RecoveryMarker.RequestID != 5 {
 		t.Fatalf("message = %+v, want the marker of request 5", m)
+	}
+}
+
+// With the markers off a terminal error of the session does not abort the subscription while
+// the stream is open: the pump holds a delivery for a consumer that is late, and it still
+// sends it (as StrategyThrow always did) before it sees the error at the close of the stream.
+func TestTerminalError_WithMarkersOffDoesNotDropTheDeliveryThePumpHolds(t *testing.T) {
+	o, _, _, sub := finalMarkerHarnessMarkers(t, 1, 50*time.Millisecond, false, false)
+	sub.messages <- types.SessionMessage{} // full: the next delivery waits in the pump's hand
+	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), nil), types.AllMessageInterest, nil, false, nil, 0, 1)
+	boom := errors.New("terminal")
+	o.setErr(boom)
+	select {
+	case <-sub.Done():
+		t.Fatal("the subscription was aborted at the terminal error while the pump held a delivery")
+	case <-time.After(300 * time.Millisecond): // six times the shutdown budget
+	}
+	<-sub.Messages() // the late consumer reads: the held delivery is admitted
+	m := readMessage(t, sub)
+	if !replayOf(m) {
+		t.Fatalf("held delivery = %+v, want the message the pump held", m)
+	}
+	close(o.msgCh)
+	select {
+	case <-sub.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done() did not close at the end of the stream")
+	}
+	if !errors.Is(sub.Err(), boom) {
+		t.Fatalf("Err() = %v, want the terminal error", sub.Err())
+	}
+}
+
+// The watcher of the terminal error follows the option: a subscription of a client with the
+// markers on has it, one without does not.
+func TestNewSubscription_ArmsTheTerminalWatcherOnlyWithMarkersOn(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		c := &Client{cfg: Config{recoveryMarkers: on}}
+		if got := c.newSubscription(&pumpFakeSession{}).watchTerminal; got != on {
+			t.Fatalf("watchTerminal = %v with the markers %v", got, on)
+		}
 	}
 }
