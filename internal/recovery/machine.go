@@ -198,6 +198,9 @@ type machine struct {
 	// published only when it goes back, so sessions closing one by one at
 	// shutdown cannot carry it past what one of them had left.
 	closing bool
+	// settled says the close has handled and judged everything it was given (settleAtClose):
+	// the resume point is decided over the settled state.
+	settled bool
 	// closed says the feed has closed: nothing is asked for after it.
 	closed bool
 	// startedAt is when the feed opened, on the monotonic clock.
@@ -557,6 +560,36 @@ func (m *machine) beginClosing() {
 	}
 }
 
+// reconcileEnabling reads each producer's enable epoch as a tick does (seeEnabling), at the
+// close: a disable or an enable since the last reading gives the lanes the disabled period's
+// start and gap before the queued facts are handled. A toggle after this is out of scope of the
+// resume point's guarantee.
+func (m *machine) reconcileEnabling() {
+	for _, t := range m.tracks {
+		m.seeEnabling(t)
+	}
+}
+
+// settleAtClose is the last step of the close, after every fact the actor was given is handled:
+// each late alive a lane still holds is judged as the take that settles it would judge it, with
+// the age and the take time it was stored with (settle), so its late start and the starts it
+// keeps (lateAsked) are in the state; and the resume point is from now on decided over this
+// settled state (owesFullSnapshot).
+func (m *machine) settleAtClose() {
+	for _, s := range m.sessions {
+		for _, l := range s.lanes {
+			held := l.held
+			l.held = nil
+			if t := m.byID[l.producer]; t != nil {
+				for _, h := range held {
+					m.judge(s, l, t, h.age, h.at, h.jumped)
+				}
+			}
+		}
+	}
+	m.settled = true
+}
+
 // quietAtClose keeps where each lane of the session that has turned quiet since the last
 // look at the clock was late from, as that look would (checkDelay): the close comes before
 // the next, and the published point goes back to it.
@@ -612,7 +645,9 @@ func (m *machine) quietStartsWithAlive(producerID int, received time.Duration, e
 // gap starts from the alive's own mark; and where a lost or replaced queue would open
 // its lanes' gaps (lossStart), which a completion that moved a checkpoint past a delivery
 // not reported yet puts before both. Nothing else left can take a point back: a session
-// opened among them starts from the point there is. The rule gives the point the facts would, or an earlier one: it is never
+// opened among them starts from the point there is. A producer that has had a full snapshot
+// asked since the feed started, or whose seed is the zero time with the first recovery not completed, takes the zero time
+// instead: no reasoning about what the facts left would do to its lanes. The rule gives the point the facts would, or an earlier one: it is never
 // later than handling them would have made it, and where it cannot tell it goes
 // earlier, as every point only goes back once the feed is closing. A producer with no
 // point published, because the feed never started or no session received it, keeps the
@@ -628,6 +663,12 @@ func (m *machine) unhandledAtClose(backTo map[int]time.Time) {
 		}
 		if at, ok := backTo[t.id]; ok {
 			floor = earlierOf(floor, at)
+		}
+		if t.fullAsked || !t.everRecovered && m.clientStart(t).IsZero() {
+			// a full snapshot was asked since the feed started, or the point is not backed by a
+			// completed recovery (a zero seed, the first recovery pending): what the facts left would do to the
+			// lanes is not reasoned about, the point is the zero time
+			floor = time.Time{}
 		}
 		if floor.Equal(*t.published) {
 			continue
@@ -1959,6 +2000,9 @@ func (m *machine) request(t *track, mono time.Duration) {
 	a.causes = append(a.causes, t.cause)
 	t.active = a
 	t.asked = true
+	if after.IsZero() {
+		t.fullAsked = true
+	}
 	m.counters.requested++
 	if t.failures > 0 {
 		m.counters.reissued++
@@ -2392,6 +2436,19 @@ func (m *machine) asksFullSnapshot(t *track) bool {
 // spell became one, so the point stays the zero too: at worst one needless full snapshot after
 // a restart, never a loss. asksFullSnapshot itself stays as it is, as it decides the request:
 // a request made while the snapshot is in flight asks a timed start for the rest of the gap.
+//
+// Once the close has settled (settleAtClose: every fact handled, every held late alive
+// judged) the point also keeps the zero where the machine, left running, could still come to
+// ask a full snapshot over the state it is in, which no request asks for yet:
+//   - a lane that missed a full snapshot (missedFull) and is late (late, lateSet: a late start
+//     becomes a gap when the lane is on time again), is held for the producer's disabled period
+//     (disabledSet: the enable opens a gap) or is above the stale limit (above: the net's reset
+//     opens one): every gap of such a lane asks a full snapshot. A lane that is none of these,
+//     the session that merely opened while the first full snapshot was in flight, keeps the
+//     timed point;
+//   - a full snapshot is in flight and a lane of the producer is late: the lane's late start
+//     keeps the zero of the request that awaits it (lateAgain, lateOverRecovery) even when the
+//     gap that asked it went with its session.
 func (m *machine) owesFullSnapshot(t *track) bool {
 	if m.asksFullSnapshot(t) {
 		return true
@@ -2399,10 +2456,17 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 	if t.gap != nil && t.gap.renumberedFrom != nil || t.rewind != nil && t.rewind.renumberedFrom != nil {
 		return true
 	}
+	inFlight := m.settled && t.active != nil && t.active.after.IsZero()
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
 			if l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() {
 				return true
+			}
+			if m.settled {
+				late := l.late || l.lateSet
+				if l.missedFull && (late || l.disabledSet || l.above) || inFlight && late {
+					return true
+				}
 			}
 		}
 	}
@@ -4463,6 +4527,9 @@ type track struct {
 	cause         statusCause
 	delayed       bool
 	everRecovered bool
+	// fullAsked says a full snapshot has been asked for since the feed started: what the
+	// close's fallback (unhandledAtClose) cannot reason about is then zero.
+	fullAsked bool
 	// reportedUp says it has been reported up since the feed opened.
 	reportedUp bool
 

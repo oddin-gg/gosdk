@@ -1420,6 +1420,19 @@ func (c *Client) Connect(ctx context.Context) error {
 //     duplicates an external side effect. If you assert zero lingering
 //     SDK goroutines immediately after Close (e.g. a leak check), allow
 //     for this bounded post-teardown unwind.
+//   - The resume point of every producer (Producer.TimestampForRecovery) is
+//     settled before Close publishes it, on the recovery actor, within the
+//     shutdown budget: the enabled state of the producers is read, every fact
+//     the actor was already given (a lost queue, an alive, a report of dropped
+//     messages, a completion) is handled as the running client handles it, and
+//     the late alives still held are judged. After Close returns nil the point
+//     is safe to persist: a restart from it asks no recovery that starts later
+//     than the running client would have asked, and it is the zero time (a full
+//     snapshot) where the running client could still come to ask one for a
+//     subscription open at Close. Not covered: SetProducerEnabled calls and
+//     connection events (including the lost queues Close's own broker teardown
+//     causes) after Close began, a process that is killed, and a Close that
+//     returns an error; do not persist the point then.
 //   - If the shutdown budget (WithShutdownTimeout) expires with work still
 //     pending — a wedged subscription, actor, or a custom HTTP transport
 //     ignoring cancellation — shutdown still publishes Done, but Close

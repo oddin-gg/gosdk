@@ -426,7 +426,20 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   oldest checkpoint when nothing is open): the time a client that restarts
   resumes from. While a full snapshot is owed for the producer (asked and not
   completed, or missed by a subscription that opened during it) it is the zero
-  time, a full snapshot: nothing older is safe to resume from until one completes. The SDK acks a message when it enters the subscription's buffer
+  time, a full snapshot: nothing older is safe to resume from until one completes.
+  After `Close` returns nil the point is safe to persist: `Close` reads the enabled
+  state of the producers, handles every fact the recovery actor was already given
+  (within `WithShutdownTimeout`, the deadline moving on with each fact handled), judges
+  the late alives still held, and only then publishes the point, so a restart from it
+  asks no recovery that starts later than the running client would have, and gets a full
+  snapshot (the zero time) where the running client could still come to ask one for a
+  subscription open at `Close`. A needless zero costs one extra full snapshot. With
+  facts left when the budget runs out the point is the zero time for a producer that had
+  a full snapshot asked since the client started or whose first recovery is still to
+  complete. Not covered: `SetProducerEnabled` calls and connection events after `Close`
+  began (the lost queues `Close`'s own broker teardown causes among them), a process
+  that is killed, and a `Close` that returns an error, whose point must not be persisted.
+  The SDK acks a message when it enters the subscription's buffer
   (`WithSubscriptionBuffer`, default 256), and the point counts it from then on,
   read or not. After a clean close in which the subscriptions were drained,
   resuming from the point misses nothing. When the process ends without draining,

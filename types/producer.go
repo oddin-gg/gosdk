@@ -57,6 +57,24 @@ type Producer interface {
 	// would restart without it, and the zero time means that nothing older is
 	// safe to resume from, a full snapshot, until one completes.
 	//
+	// After Client.Close returns nil the point is safe for a restart: a client
+	// started from it asks no recovery that starts later than the running client
+	// would have asked after handling every fact posted before Close began, and
+	// where the running client could still come to ask a full snapshot for a
+	// subscription that was open at Close, the point is the zero time. A zero
+	// that was not needed costs one extra full snapshot after the restart. Close
+	// settles the point before it publishes it: it reads the enabled state of the
+	// producers, handles the events it was already given, and judges what is
+	// still waiting; with facts left when the shutdown budget runs out, the point
+	// is the zero time for a producer that has had a full snapshot asked since
+	// the client started or whose first recovery is still to complete. Not
+	// covered: a producer enabled or disabled after Close began, and what the
+	// connection reports once Close has started closing it (the loss of a queue
+	// caused by Close itself); a process that is killed; and a Close that
+	// returns an error, whose point must not be persisted. A Close during the
+	// first full snapshot, or with a subscription idle for longer than
+	// WithMaxInactivity that missed a full snapshot, gives the zero time.
+	//
 	// The SDK acks a message when it enters the subscription's buffer, and the
 	// point counts it from then on, whether or not the client has read it. After
 	// a clean close in which the subscriptions were drained, resuming from the

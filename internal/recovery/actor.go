@@ -128,7 +128,10 @@ type recoveryActor struct {
 	// spends on the facts queued when it closes ends there, or at finishWait.
 	closeBy    atomic.Pointer[time.Time]
 	finishWait time.Duration
-	tickEvery  time.Duration
+	// now is the clock the drain at the close counts its deadline by (time.Now; tests
+	// set another).
+	now       func() time.Time
+	tickEvery time.Duration
 	// detached tracks the REST requests' goroutines. Adds happen on the actor's
 	// goroutine only, so the join after it exits never races an Add.
 	detached sync.WaitGroup
@@ -195,8 +198,8 @@ const (
 	// a snapshot_complete that is late. The ids of the requests in flight are
 	// kept for as long as they are, and are not counted.
 	issuedKept = 10_000
-	// finishWait is how long the actor spends at most on the essential facts
-	// queued when it closes.
+	// finishWait is how long the actor waits for the next essential fact queued when it
+	// closes to be handled: the deadline of the drain moves on with each fact handled.
 	finishWait = 2 * time.Second
 )
 
@@ -285,6 +288,7 @@ func newRecoveryActor(
 		shutdown:        make(chan struct{}),
 		done:            make(chan struct{}),
 		finishWait:      finishWait,
+		now:             time.Now,
 		tickEvery:       tickPeriod,
 		snapshotCancels: make(map[int]context.CancelFunc),
 		eventCancels:    make(map[int]context.CancelFunc),
@@ -1043,6 +1047,9 @@ func (a *recoveryActor) finish() {
 	a.closing.Store(true)
 
 	a.machine.beginClosing()
+	// the enable epochs first: a SetProducerEnabled since the last tick is read as the tick
+	// reads it, so that the facts below are handled with the disabled period it opened
+	a.guard(a.machine.reconcileEnabling)
 	// the samples first: a session's closure among the essential facts below takes its
 	// lane, and with it the checkpoint a late sample of it would take the point back to
 	a.readSamplesAtClose()
@@ -1096,16 +1103,24 @@ func (a *recoveryActor) lossStartsOf(session uuid.UUID, earliest func(int, time.
 	}
 }
 
-// finishEssential handles the queued essential facts until the deadline, each followed by a
-// look at the lanes that have turned quiet, whose points are published before the next fact
-// can close their session; it returns the ones it did not get to.
+// finishEssential handles the queued essential facts, each followed by a look at the lanes
+// that have turned quiet, whose points are published before the next fact can close their
+// session; it returns the ones it did not get to. The deadline is progress-based: finishWait
+// from the start and from each fact handled, never past the close's deadline (closeBy), so a
+// long queue that keeps being handled is drained whole inside the shared shutdown budget, and
+// one that stops being handled is left to the fallback (machine.unhandledAtClose).
 func (a *recoveryActor) finishEssential(pending []fact) []fact {
-	deadline := time.Now().Add(a.finishWait)
-	if by := a.closeBy.Load(); by != nil && by.Before(deadline) {
-		deadline = *by
+	by := a.closeBy.Load()
+	deadline := func() time.Time {
+		d := a.now().Add(a.finishWait)
+		if by != nil && by.Before(d) {
+			return *by
+		}
+		return d
 	}
+	until := deadline()
 	for i, f := range pending {
-		if !time.Now().Before(deadline) {
+		if !a.now().Before(until) {
 			return pending[i:]
 		}
 		if c, ok := f.(factClosed); ok {
@@ -1118,6 +1133,7 @@ func (a *recoveryActor) finishEssential(pending []fact) []fact {
 			a.machine.quietLanesAtClose()
 			a.machine.publishResumePoints()
 		})
+		until = deadline()
 	}
 	return nil
 }
@@ -1136,6 +1152,9 @@ func (a *recoveryActor) closeMachine() {
 	a.essentialMu.Lock()
 	clear(a.openAlives)
 	a.essentialMu.Unlock()
+	// everything the actor was given is handled or judged: the last point is the one the
+	// machine would ask from over the settled state (machine.settleAtClose)
+	a.guard(a.machine.settleAtClose)
 	a.guard(a.machine.publishResumePoints)
 	a.guard(a.machine.close)
 	for _, cancel := range a.snapshotCancels {

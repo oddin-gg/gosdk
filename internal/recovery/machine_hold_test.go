@@ -288,6 +288,7 @@ func TestMachineClose_UnhandledFactsTakeThePointBackToTheLastSubscribedAlive(t *
 	point, _ := f.resume(pre)
 	expectTime(t, point, f.now(), "the point follows the session")
 
+	f.m.byID[pre].fullAsked = false // the rule is the one for a producer with no full snapshot asked
 	f.m.beginClosing()
 	f.m.unhandledAtClose(nil)
 	got, _ := f.out.lastPoint(pre)
@@ -330,6 +331,7 @@ func TestMachineClose_StartTheClientSetAndLeftUnhandledTakesThePointBackToIt(t *
 	point, _ := f.resume(pre)
 	published := len(f.out.pointsOf(pre))
 
+	f.m.byID[pre].fullAsked = false // the rule is the one for a producer with no full snapshot asked
 	f.m.beginClosing()
 	f.m.unhandledAtClose(map[int]time.Time{pre: point.Add(time.Hour)})
 	expect(t, len(f.out.pointsOf(pre)), published, "points published for a start later than the point")
@@ -359,6 +361,7 @@ func TestMachineClose_PointAlreadyBehindTheLastSubscribedAliveIsKept(t *testing.
 	expectTime(t, point, processed, "behind the alive")
 	published := len(f.out.pointsOf(pre))
 
+	f.m.byID[pre].fullAsked = false // the rule is the one for a producer with no full snapshot asked
 	f.m.beginClosing()
 	f.m.unhandledAtClose(nil)
 	expect(t, len(f.out.pointsOf(pre)), published, "points published")

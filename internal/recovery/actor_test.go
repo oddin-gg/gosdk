@@ -99,6 +99,12 @@ func (r *actorRig) drainAll() {
 
 // closeBeforeRunning has the close in place before the actor's loop starts, so
 // the facts queued are those the close finds.
+// withoutFullAsked clears what the close's fallback reads of the live producer: the producer
+// had a full snapshot asked at its start (the zero time of a cold start), which the fallback
+// answers with the zero time (TestActorClose_FallbackIsTheZeroTime...). The rule the test is of,
+// where the facts left would take a timed point, is the one for a producer that had none.
+func withoutFullAsked(r *actorRig) { r.a.machine.byID[liveID].fullAsked = false }
+
 func (r *actorRig) closeBeforeRunning() {
 	r.t.Helper()
 	r.a.signalStop()
@@ -1663,6 +1669,7 @@ func TestActor_StartTheClientSetAndLeftUnhandledAtTheCloseTakesThePointBackToIt(
 		to = r.stamp().Wall().Add(-10 * time.Minute)
 		r.a.finishWait = finishWait
 		r.a.postEssential(factRewind{producer: liveID, to: to, at: r.stamp()})
+		withoutFullAsked(r)
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), to
 	}
@@ -1769,6 +1776,7 @@ func TestActor_ReplacedResetLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGa
 		r.a.machine.session(sid(1)).underway = number
 		r.a.finishWait = finishWait
 		r.a.postEssential(factResetDone{session: sid(1), number: number, replaced: replaced, ended: 1, gen: 2})
+		withoutFullAsked(r)
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), want
 	}
@@ -2232,6 +2240,7 @@ func TestActor_EarliestOfTheStartsAndAlivesLeftUnhandledTakesThePointBack(t *tes
 		base = r.stamp().Wall()
 		r.a.finishWait = 0
 		left(r, base)
+		withoutFullAsked(r)
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), base
 	}
