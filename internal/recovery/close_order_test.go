@@ -3,6 +3,8 @@ package recovery
 import (
 	"testing"
 	"time"
+
+	"github.com/oddin-gg/gosdk/types"
 )
 
 // The close reaches the state the running machine would reach by handling the same facts in the same
@@ -92,6 +94,9 @@ func TestSettledClose_AnotherProducersStaleLaneOfTheSameSessionOwesTheZero(t *te
 	})
 	t.Run("a lane of another session above does not count", func(t *testing.T) {
 		f, _ := missedFullQuiet(t)
+		// session 1 has taken a message after the completions: no jump it keeps asks the zero
+		f.live(1, pre, 0)
+		f.live(1, live, 0)
 		f.m.session(sid(1)).lane(live).above = true
 		if point := closeSettled(t, f, 1, 2); point.IsZero() {
 			t.Fatal("the point is the zero time, want a timed point")
@@ -119,7 +124,10 @@ func TestUnhandledAtClose_TimedColdStartKeepsItsStartAtTheFallback(t *testing.T)
 	f.startFeed()
 	f.alive(pre)
 	tr := f.m.byID[pre]
-	tr.fullAsked = false
+	// the real first request: timed (the interval back from the start), so it sets no full-asked flag
+	if r := f.lastSnapshot(pre); r.after.IsZero() || tr.fullAsked {
+		t.Fatalf("setup: the first request is not timed (after %s, fullAsked %v)", fmtTime(r.after), tr.fullAsked)
+	}
 	if tr.everRecovered || !f.m.clientStart(tr).IsZero() || tr.coldStart.IsZero() {
 		t.Fatalf("setup: everRecovered %v clientStart %s coldStart %s", tr.everRecovered, fmtTime(f.m.clientStart(tr)), fmtTime(tr.coldStart))
 	}
@@ -212,4 +220,96 @@ func TestSettledClose_NetMayResetNeedsTheLanesProducerEnabled(t *testing.T) {
 	if f.m.netMayReset(s, f.m.byID[pre]) {
 		t.Fatal("the net could reset the session for a producer that is disabled")
 	}
+}
+
+// i2: a session closure queued at the close removes the producer's only gap, which the running loop
+// handles before the samples: the stale samples of the session that missed a full snapshot then
+// mark its lane above the stale limit (no gap pauses the net any more), and the point is the zero.
+func TestActorClose_QueuedClosureRemovingTheOnlyGapLeavesTheSurvivingSessionsSamplesTheZero(t *testing.T) {
+	r := missedFullActor(t)
+	m := r.a.machine
+	m.settings.staleLimit = 12 * time.Second
+	m.settings.staleWindow = time.Second
+	// session 1 takes a message after its completion (no jump keeps the zero), then loses its queue:
+	// the producer's only gap is timed, and session 1's closure is queued
+	at := r.stamp()
+	r.a.handle(factProcessed{gen: 2, session: sid(1), producer: liveID, generatedAt: at.Wall(), taken: at})
+	r.a.handle(factChannelLost{session: sid(1), gen: 2})
+	tr := m.byID[liveID]
+	if g := m.session(sid(1)).lane(liveID).gap; tr.active != nil || g == nil || g.asked.fullSnapshot() || r.timestampForRecovery(liveID).IsZero() {
+		t.Fatalf("setup: active %v gap %+v point %v", tr.active != nil, g, r.timestampForRecovery(liveID))
+	}
+	first := r.stamp()
+	r.clock.advance(2 * time.Second)
+	second := r.stamp()
+	r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: first.Wall().Add(-15 * time.Second), taken: first})
+	r.a.postSample(factProcessed{gen: 1, session: sid(2), producer: liveID, generatedAt: second.Wall().Add(-15 * time.Second), taken: second})
+	point, unhandled := closeWith(r, 2*time.Second, factClosed{session: sid(1)})
+	if unhandled != 0 || !point.IsZero() {
+		t.Fatalf("unhandled %d point %v, want none unhandled and the zero time", unhandled, point)
+	}
+}
+
+// i7: a session opened by a queued opening has its lane when its samples are handled, as in the
+// running loop: a late delivery of it, with a full snapshot still to be asked for the lane that
+// opened while one was in flight, keeps the zero.
+func TestActorClose_SamplesOfASessionOpenedByAQueuedOpeningAreHandled(t *testing.T) {
+	r := missedFullActor(t)
+	m := r.a.machine
+	m.settings.staleLimit = 12 * time.Second
+	m.settings.staleWindow = time.Second
+	// the session that missed the snapshot goes; a new one opens at the close, a full snapshot
+	// being asked for it by nothing yet
+	r.a.handle(factClosed{session: sid(2)})
+	if r.timestampForRecovery(liveID).IsZero() {
+		t.Fatal("setup: the point is the zero time already")
+	}
+	r.clock.advance(30 * time.Second)
+	opened := r.stamp()
+	r.a.postEssential(factOpened{session: sid(3), interest: types.AllMessageInterest, at: opened})
+	r.a.postEssential(factChannelReopened{session: sid(3), gen: 1})
+	r.a.postSample(factProcessed{gen: 1, session: sid(3), producer: liveID, generatedAt: opened.Wall().Add(-time.Hour), taken: opened})
+	point, unhandled := closeWith(r, 2*time.Second)
+	if unhandled != 0 {
+		t.Fatalf("unhandled %d", unhandled)
+	}
+	l := m.session(sid(3)).lane(liveID)
+	if l == nil || !l.lateSet {
+		t.Fatalf("the sample of the opened session was not handled: lane %+v (point %v)", l, point)
+	}
+}
+
+// i1: a lane holds a full snapshot through the jump of a completion it has not taken anything
+// after (heldAsked), and the net could reset its session because a lane of another producer is above
+// the stale limit: the reset opens the lane's gap with that zero, as the net builds it (laneHeldAsked),
+// so the point is the zero though the lane never missed a full snapshot.
+func TestSettledClose_LaneHoldingAFullSnapshotThroughAJumpOwesTheZeroWhenTheNetMayReset(t *testing.T) {
+	setUp := func(t *testing.T) *feed {
+		f, _ := missedFullQuiet(t)
+		one := f.m.session(sid(1))
+		if one.lane(pre).missedFull || !f.m.laneHeldAsked(f.m.byID[pre], one, one.lane(pre), one.lane(pre).start()).fullSnapshot() {
+			t.Fatal("setup: session 1's lane of the producer does not hold a full snapshot through a jump")
+		}
+		return f
+	}
+	t.Run("the net may reset the session", func(t *testing.T) {
+		f := setUp(t)
+		f.m.session(sid(1)).lane(live).above = true
+		wantZeroAndFullRestart(t, closeSettled(t, f, 1, 2))
+	})
+	t.Run("the net may not", func(t *testing.T) {
+		f := setUp(t)
+		if point := closeSettled(t, f, 1, 2); point.IsZero() {
+			t.Fatal("the point is the zero time, want a timed point")
+		}
+	})
+	t.Run("the lane took a message after the jump", func(t *testing.T) {
+		f := setUp(t)
+		f.live(1, pre, 0)
+		f.live(1, live, 0)
+		f.m.session(sid(1)).lane(live).above = true
+		if point := closeSettled(t, f, 1, 2); point.IsZero() {
+			t.Fatal("the point is the zero time, want a timed point")
+		}
+	})
 }

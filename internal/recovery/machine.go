@@ -201,10 +201,6 @@ type machine struct {
 	// settled says the close has handled and judged everything it was given (settleAtClose):
 	// the resume point is decided over the settled state.
 	settled bool
-	// offsetMoves counts the alives handled, each of which sets the offset a sample's age is
-	// judged by (track.offset): the actor reads again at the close the samples judged against an
-	// offset a fact handled since has moved.
-	offsetMoves uint64
 	// closed says the feed has closed: nothing is asked for after it.
 	closed bool
 	// startedAt is when the feed opened, on the monotonic clock.
@@ -1220,7 +1216,6 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 	t.lastAliveAt = received.mono
 	t.offset = measureOffset(generatedAt, received)
 	t.recentOffsets = recentOffsets(t.recentOffsets, t.offset, received.mono)
-	m.offsetMoves++
 	// the mark is a point: no later than the producer's now as the SDK has evidence
 	// for it, which this alive alone does not move forward
 	point := t.pointNow(received)
@@ -2455,11 +2450,12 @@ func (m *machine) asksFullSnapshot(t *track) bool {
 // ask a full snapshot over the state it is in, which no request asks for yet:
 //   - a lane that missed a full snapshot (missedFull) and is late (late, lateSet: a late start
 //     becomes a gap when the lane is on time again), is held for the producer's disabled period
-//     (disabledSet: the enable opens a gap) or its session could be reset by the safety net
-//     (netMayReset: a lane of the session is above the stale limit, and the reset opens a gap for
-//     every enabled lane of the session, the producer's included): every gap of such a lane asks a full snapshot. A lane that is none of these,
+//     (disabledSet: the enable opens a gap): every gap of such a lane asks a full snapshot. A lane that is none of these,
 //     the session that merely opened while the first full snapshot was in flight, keeps the
 //     timed point;
+//   - the safety net could reset the session (netMayReset) and the gap its reset would open for
+//     the producer's lane asks the zero (netGapAsksZero): the lane missed a full snapshot, or
+//     holds one through a completion's jump or a recovery that ended undelivered;
 //   - a full snapshot is in flight and a lane of the producer is late: the lane's late start
 //     keeps the zero of the request that awaits it (lateAgain, lateOverRecovery) even when the
 //     gap that asked it went with its session.
@@ -2478,7 +2474,7 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 			}
 			if m.settled {
 				late := l.late || l.lateSet
-				if l.missedFull && (late || l.disabledSet || m.netMayReset(s, t)) || inFlight && late {
+				if l.missedFull && (late || l.disabledSet) || inFlight && late || m.netMayReset(s, t) && m.netGapAsksZero(s, t, l) {
 					return true
 				}
 			}
@@ -2496,6 +2492,13 @@ func (m *machine) netMayReset(s *session, t *track) bool {
 		return false
 	}
 	return slices.ContainsFunc(s.lanes, func(o *lane) bool { return o.above && m.catalog.enabled(o.producer) })
+}
+
+// netGapAsksZero says the gap the safety net's reset would open for the lane asks the zero
+// time, as trigger builds it: from the lane's start, with the starts the lane holds
+// (laneHeldAsked), and a lane that missed a full snapshot.
+func (m *machine) netGapAsksZero(s *session, t *track, l *lane) bool {
+	return l.missedFull || m.laneHeldAsked(t, s, l, l.start()).fullSnapshot()
 }
 
 // earliestInWindow is the earliest time at or after low among the starts of the producer's

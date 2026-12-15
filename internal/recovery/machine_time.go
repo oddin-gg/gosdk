@@ -314,28 +314,13 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 // sampleAtClose is a sample the actor still held as it closed, not handled: a late live
 // delivery or alive of a session's current queue among them is a start of its lane, judged
 // as though nothing replayed were in its wait, so that the resume point published does not
-// pass what the queue may have dropped before it. The checkpoint the lane had when it was
-// taken accounts for a completion handled ahead of it. It reports whether the sample could
-// not be judged yet, the producer's clock offset being stale: a fresh alive of the producer
-// queued behind it makes the offset fresh once handled, and the actor judges the sample at
-// its session's closure or at the end (sampleBeforeClosure). It reports as judged a sample that
-// was read against a fresh offset: the actor reads it again when a fact handled since moved the
-// producer's offsets (a queued alive that would have refreshed the clock ahead of it, as the
-// running actor handles the essential facts before the samples), and the stale window it
-// shows is kept as the running machine keeps it (sampleStaleAtClose).
-func (m *machine) sampleAtClose(f fact) (stale, judged bool) {
-	return m.readSample(f, false)
-}
-
-// sampleBeforeClosure reads a sample that met a stale offset once more, as its session's
-// closure is about to take the lane: no fresh alive can judge it any more, so it takes the
-// lane's start back as a late one would, erring earlier (the point may be taken back for a
-// sample that was on time, never kept past a late one).
-func (m *machine) sampleBeforeClosure(f fact) {
-	m.readSample(f, true)
-}
-
-func (m *machine) readSample(f fact, final bool) (stale, judged bool) {
+// pass what the queue may have dropped before it. The actor reads it after the essential
+// facts, as the running loop would handle it: against the clock offsets those facts set, the
+// lanes they opened and the checkpoints they moved, and a session they closed has no lane
+// for it. An offset that is not fresh shows nothing of the sample's age, so it counts as
+// late (the running machine does not know the age then either), erring earlier: the point may
+// be taken back for a sample that was on time, never kept past a late one.
+func (m *machine) sampleAtClose(f fact) {
 	var (
 		id          uuid.UUID
 		gen         uint64
@@ -346,22 +331,19 @@ func (m *machine) readSample(f fact, final bool) (stale, judged bool) {
 	switch f := f.(type) {
 	case factProcessed:
 		if f.requestID != 0 {
-			return false, false
+			return
 		}
 		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
 	case factSessionAlive:
 		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
 	default:
-		return false, false
+		return
 	}
 	s, t, l := m.laneOf(id, producerID)
 	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) {
-		return false, false
+		return
 	}
 	fresh := m.offsetFresh(t, m.mono())
-	if !fresh && !final {
-		return true, false
-	}
 	if !fresh || t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
 		jumped := l.jumpedBy(taken.mono)
 		m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
@@ -370,7 +352,6 @@ func (m *machine) readSample(f fact, final bool) (stale, judged bool) {
 	if fresh {
 		m.sampleStaleAtClose(s, l, t, generatedAt, taken)
 	}
-	return false, true
 }
 
 // sampleStaleAtClose is the stale part of sample for a sample read at the close: a sample
