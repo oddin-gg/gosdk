@@ -1034,14 +1034,16 @@ func (a *recoveryActor) publishResumePoints(f fact) {
 // open its lanes' gaps. The requests nobody has answered yet are refused, the machine is
 // closed, and nothing posted after is taken.
 //
-// The order is the running loop's: the essential facts first, the samples after them. A session's
-// closure among the facts takes its lane, and the samples of it are dropped, as the running machine
-// drops the sample of a session it closed; a session opened among them has its lane by the time its
-// samples are handled. The points the close's beginning gives (a quiet lane's earlier checkpoint,
-// the enable epochs) are published before the first fact, which can remove the lane. The samples are
-// read once the facts are, against the final state (readSamplesAtClose, in closeMachine), each
-// recording its take as the running handler does, then the lanes that have turned quiet are looked
-// at a last time, the held late alives are settled and the points published.
+// The order is the running loop's: the essential facts first, the samples after them, but for the
+// samples of a session that a closure among the facts removes: they are read before the facts
+// (readClosingSamples), as the lane they take the point back from is gone with the closure, and
+// a restart from a point past what the broker dropped of its backlog would skip it; a session
+// opened among the facts has its lane by the time its samples are handled. The points the close's
+// beginning gives (a quiet lane's earlier checkpoint, the enable epochs) are published before the
+// first fact, which can remove the lane. The other samples are read once the facts are, against the
+// final state (readSamplesAtClose, in closeMachine), each recording its take as the running handler
+// does, then the lanes that have turned quiet are looked at a last time, the held late alives are
+// settled and the points published.
 //
 // Every way out of the close passes the looks: with all the facts handled, the last look
 // follows the last fact; with facts left, the ones handled were each followed by one, and an
@@ -1062,7 +1064,12 @@ func (a *recoveryActor) finish() {
 	// the points the quiet lanes beginClosing found and the enable epochs gave, before the first
 	// fact: a closure among them removes its session, and the earlier checkpoint with it
 	a.guard(a.machine.publishResumePoints)
-	// the order of the running loop: the essential facts first, then the samples (closeMachine)
+	// the samples of a session that a closure among the facts removes first: its lane, and the
+	// checkpoint a late sample of it would take the point back to, are gone once the closure is
+	// handled, and a restart that skips what the broker dropped from its backlog is the cost
+	a.readClosingSamples(pending)
+	// the order of the running loop for the others: the essential facts first, then the samples
+	// (closeMachine)
 	if left := a.finishEssential(pending); len(left) > 0 {
 		a.counters.unhandledAtClose.Add(1)
 		backTo := make(map[int]time.Time)
@@ -1189,6 +1196,47 @@ func (a *recoveryActor) readSamplesAtClose() {
 	// running loop's next look would find it
 	a.guard(a.machine.quietLanesAtClose)
 	a.guard(a.machine.publishResumePoints)
+}
+
+// readClosingSamples reads the samples of the sessions that a closure among the pending
+// essential facts removes, before the facts are handled; the samples of the others are kept for
+// closeMachine, in the order they were taken.
+func (a *recoveryActor) readClosingSamples(pending []fact) {
+	closing := make(map[uuid.UUID]bool)
+	for _, f := range pending {
+		if c, ok := f.(factClosed); ok {
+			closing[c.session] = true
+		}
+	}
+	var kept []fact
+	read := func(f fact) {
+		if id, ok := sampleSession(f); ok && closing[id] {
+			a.guard(func() { a.machine.sampleAtClose(f) })
+			return
+		}
+		kept = append(kept, f)
+	}
+	for _, f := range a.takenAtClose {
+		read(f)
+	}
+	for len(a.samples) > 0 {
+		read(<-a.samples)
+	}
+	a.takenAtClose = kept
+	a.guard(a.machine.publishResumePoints)
+}
+
+// sampleSession is the session a sample belongs to.
+func sampleSession(f fact) (uuid.UUID, bool) {
+	switch f := f.(type) {
+	case factProcessed:
+		return f.session, true
+	case factSessionAlive:
+		return f.session, true
+	case factForeignMarker:
+		return f.session, true
+	}
+	return uuid.UUID{}, false
 }
 
 // guard runs fn, counting a panic as a failed fact instead of ending the actor.

@@ -2894,10 +2894,11 @@ func TestActor_LateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(t *te
 }
 
 // One queued while the session's closure waits among the essential facts the close handles is
-// dropped with the session's lane, as the running loop, which handles the closure first, drops it
-// (TestSettledClose_QueuedClosureRemovingTheOnlyGapLeavesTheSurvivingSessionsSamplesTheZero
-// has the sample judged against the state the closure leaves).
-func TestActor_LateSampleQueuedBehindItsSessionsClosureAtTheCloseIsDropped(t *testing.T) {
+// read before the closure removes the session's lane (readClosingSamples): the running loop, which
+// handles the closure first, drops it, but a restart from a point past what the broker dropped
+// of the session's backlog would skip it (TestActorClose_QueuedClosureRemovingTheOnlyGapLeavesTheSurvivingSessionsSamplesTheZero
+// has the samples of the sessions that stay judged against the state the closure leaves).
+func TestActor_LateSampleQueuedBehindItsSessionsClosureAtTheCloseTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, false)
 }
 
@@ -2909,24 +2910,24 @@ func TestActor_LateSampleQueuedAheadOfAFreshAliveAtTheCloseTakesTheResumePointBa
 	lateSampleAtTheClose(t, false, false, true)
 }
 
-// The same when the session's closure is queued ahead of the fresh alive: the facts are
-// handled first, as the running loop does, and the closure takes the lane the sample is dropped with.
-func TestActor_LateSampleWhoseSessionClosesAheadOfTheFreshAliveIsJudgedAsTheRunningLoopWould(t *testing.T) {
+// The same when the session's closure is queued ahead of the fresh alive: the sample is read
+// before the closure takes the lane.
+func TestActor_LateSampleWhoseSessionClosesAheadOfTheFreshAliveTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, true)
 }
 
-// The closure behind the fresh alive: the lane goes with the closure, and the sample with it.
-func TestActor_LateSampleWhoseSessionClosesBehindTheFreshAliveIsJudgedAsTheRunningLoopWould(t *testing.T) {
+// The closure behind the fresh alive: the sample is read before the facts, the closure's among them.
+func TestActor_LateSampleWhoseSessionClosesBehindTheFreshAliveTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, true, "alive", "close")
 }
 
 // Another fact handled first, an alive of another producer that leaves the offset stale.
-func TestActor_LateSampleQueuedBehindAnotherFactAheadOfTheFreshAliveIsJudgedAsTheRunningLoopWould(t *testing.T) {
+func TestActor_LateSampleQueuedBehindAnotherFactAheadOfTheFreshAliveTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, true, "other", "alive", "close")
 }
 
 // The closure of another session ahead of the fresh alive: the sample's own session closes behind it.
-func TestActor_LateSampleQueuedBehindAnotherSessionsClosureIsJudgedAsTheRunningLoopWould(t *testing.T) {
+func TestActor_LateSampleQueuedBehindAnotherSessionsClosureTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, true, "closeOther", "alive", "close")
 }
 
@@ -3153,9 +3154,15 @@ func lateSampleScenario(t *testing.T, running, takenAsTheCloseComes, sessionClos
 		if closed >= 0 && session != nil {
 			t.Errorf("session 1 is still there after its closure %v", order)
 		}
-		if closed >= 0 && (lost < 0 || closed < lost) && !got.After(finished) {
-			// the sample would have taken the point back to the checkpoint before its take
+		if closed >= 0 && (lost < 0 || closed < lost) && running && !got.After(finished) {
+			// the running loop drops the sample of a session it closed: the sample would have
+			// taken the point back to the checkpoint before its take
 			t.Errorf("resume point %s, not past session 1's checkpoint %s: the sample of the closed session was not dropped", fmtTime(got), fmtTime(finished))
+		}
+		if closed >= 0 && !running && got.After(finished) {
+			// the close reads the samples of a session its closure removes first: the point the
+			// restart takes does not pass the backlog the broker may have dropped
+			t.Errorf("resume point %s, past session 1's checkpoint %s: the late sample of the closed session was lost to its closure", fmtTime(got), fmtTime(finished))
 		}
 		if lost >= 0 && (closed < 0 || lost < closed) && !slices.Contains(order, "aliveDelayed") && got.After(finished) {
 			// the loss precedes the closure, or nothing closes: the point is no later than what

@@ -1042,7 +1042,7 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 		asked = m.laneHeldAsked(t, s, l, start)
 	}
 	l.gap = m.openGap(l.gap, start, false, cause)
-	l.gap.asked = l.gap.asked.withAll(asked)
+	l.gap.addAsked(asked)
 	l.lose(start)
 	if l.evGen > gen {
 		return
@@ -2922,7 +2922,7 @@ func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
 	// clamped to the window again a moment later, the gap's start would ask from past where
 	// the recovery it repeats asked: what lies between would never be asked for
-	l.gap.asked = l.gap.asked.with(r.after)
+	l.gap.addAsked(starts{r.after})
 }
 
 // witnessed reports whether a session still open saw the recovery's
@@ -3862,7 +3862,7 @@ func (m *machine) enabledAgain(t *track) {
 				// and the one in flight at the enable, asked after the late start was set: it
 				// is in neither lateAsked nor the gap's asked once the late start is cleared
 				// (loseLane takes it through heldAsked)
-				l.gap.asked = l.gap.asked.with(a.after)
+				l.gap.addAsked(starts{a.after})
 			}
 			l.lateSet, l.lateFrom, l.genuine, l.lateAsked = false, time.Time{}, false, nil
 		}
@@ -4969,7 +4969,11 @@ func recentOffsets(list []measuredOffset, offset clockOffset, at time.Duration) 
 	if slices.Contains(list, m) {
 		return list
 	}
-	list = append(list, m)
+	// by receipt: an alive recorded late (two goroutines stamp and record, in either order) is
+	// placed where it was received, so that a read by the latest receipt and the bound that drops
+	// the oldest see the order of the receipts
+	i, _ := slices.BinarySearchFunc(list, m.at, func(o measuredOffset, at time.Duration) int { return cmp.Compare(o.at, at) })
+	list = slices.Insert(list, i, m)
 	if len(list) > maxRecentOffsets {
 		list = slices.Delete(list, 0, len(list)-maxRecentOffsets)
 	}
@@ -5320,6 +5324,18 @@ type gap struct {
 	reseededBy *active
 }
 
+// addAsked has the gap ask again for more, on its own account: a loss of a queue, a lateness, a
+// reset, a recovery a session dropped. A start of the recovery in flight that a client start
+// replaced (reseededBy) that is among them is needed whatever the completion does with the
+// reseed, so the marker goes: only a start that nothing but the reseed asked for is taken off
+// when the recovery completes (settleDeferredZero).
+func (g *gap) addAsked(more starts) {
+	g.asked = g.asked.withAll(more)
+	if r := g.reseededBy; r != nil && slices.Contains(more, r.after) {
+		g.reseededBy = nil
+	}
+}
+
 // start is where a recovery of the gap starts before the window clamps it: its own start, or
 // earlier the earliest timed start it asks for again (gap.asked: a recovery given up, one a
 // session dropped, one its queue evicted undelivered). The zero time of a full snapshot is not
@@ -5334,7 +5350,7 @@ func (g *gap) start() time.Time {
 // starts are where recoveries asked from (active.after), each on its own, ascending: a
 // recovery that asks for their messages again asks from no later than the earliest still
 // inside the window, and one that has left the window hides none of the later ones. At
-// most maxStarts: past them the earliest goes, as it leaves the window first. A value is
+// most maxStarts: past them a middle one goes (compacted), the earliest stays as the lower boundary. A value is
 // never changed in place, so gaps and lanes may share one.
 type starts []time.Time
 
@@ -5355,15 +5371,28 @@ func (ss starts) with(at time.Time) starts {
 	all = append(all, at)
 	all = append(all, ss[i:]...)
 	if len(all) > maxStarts {
-		// past the limit the earliest timed start goes, as it leaves the window first; the
-		// zero time stays
-		drop := 0
-		if all.fullSnapshot() {
-			drop = 1
-		}
-		all = slices.Delete(all, drop, drop+1)
+		all = all.compacted()
 	}
 	return all
+}
+
+// compacted is the starts with one less: the one in the middle whose removal skips the least,
+// never the zero time, the earliest timed start (the lower boundary: what a recovery that asks
+// again reaches back to, whatever the later ones do) or the latest. Should the earliest leave
+// the window, the next one stands in for it, and what lies between it and the one dropped is
+// what a recovery then skips, so the one dropped is the one closest to the start after it.
+func (ss starts) compacted() starts {
+	lo := 0
+	if ss.fullSnapshot() {
+		lo = 1
+	}
+	drop := lo + 1
+	for i := lo + 2; i < len(ss)-1; i++ {
+		if ss[i+1].Sub(ss[i]) < ss[drop+1].Sub(ss[drop]) {
+			drop = i
+		}
+	}
+	return slices.Delete(slices.Clone(ss), drop, drop+1)
 }
 
 // withoutFullSnapshot is the starts but a full snapshot's.

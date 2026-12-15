@@ -3,6 +3,8 @@ package recovery
 import (
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // A start the client sets later than the first recovery's, while that recovery is in flight, is
@@ -21,6 +23,9 @@ func TestRound24_ALaterSeedAfterACompletedTimedFirstRecoveryAsksFromTheSeed(t *t
 			first := f.lastSnapshot(pre)
 			later := f.now().Add(-10 * time.Minute)
 			f.m.rewind(pre, later, f.stamp())
+			if p, ok := f.resume(pre); !ok || !p.Equal(seed) {
+				t.Errorf("the point while the first request is in flight is %s (%v), want the original seed %s", fmtTime(p), ok, fmtTime(seed))
+			}
 			n := len(f.snapshots(pre))
 			if ends == "completes" {
 				f.accept(first)
@@ -35,14 +40,19 @@ func TestRound24_ALaterSeedAfterACompletedTimedFirstRecoveryAsksFromTheSeed(t *t
 				t.Fatalf("no follow-up request was issued (%d requests)", len(f.snapshots(pre)))
 			}
 			second := f.lastSnapshot(pre)
-			p, _ := f.resume(pre)
+			p, ok := f.resume(pre)
 			if ends == "completes" {
 				expectTime(t, second.after, later, "the follow-up's start")
-				if p.Before(later) {
-					t.Errorf("the resume point %s is before the client's start %s", fmtTime(p), fmtTime(later))
+				if !ok || !p.Equal(later) {
+					t.Errorf("the resume point is %s (%v), want the client's start %s", fmtTime(p), ok, fmtTime(later))
 				}
-			} else if second.after.After(seed) {
-				t.Errorf("the retry of a refused recovery starts %s, after the first's start %s", fmtTime(second.after), fmtTime(seed))
+			} else {
+				if second.after.After(seed) {
+					t.Errorf("the retry of a refused recovery starts %s, after the first's start %s", fmtTime(second.after), fmtTime(seed))
+				}
+				if !ok || !p.Equal(seed) {
+					t.Errorf("the resume point after the refusal is %s (%v), want the original seed %s", fmtTime(p), ok, fmtTime(seed))
+				}
 			}
 		})
 	}
@@ -177,29 +187,47 @@ func TestRound24_TheResetTheNetWouldHaveMadeKeepsTheTimedStartsTheLaneHolds(t *t
 		f.clock.advance(time.Second)
 		return []fact{first, second}
 	}
-	setup := func(t *testing.T) (*feed, time.Time) {
+	// where the earlier timed start comes from: the late lane's own record of it, or only a
+	// recovery that ended without reaching the lane (an undelivered record, or what its eviction
+	// left owed), with no late start or gap that lowers the point by itself
+	setup := func(t *testing.T, source string) (*feed, time.Time) {
 		f := laneHoldingATimedJump(t)
 		l := laneOf(f, 2, live)
 		earlier := l.checkpoint.Add(-30 * time.Second)
-		l.lateSet, l.lateFrom, l.lateAsked = true, l.checkpoint, starts{earlier}
+		l.lateSet, l.lateFrom = true, l.checkpoint
+		switch source {
+		case "lateAsked":
+			l.lateAsked = starts{earlier}
+		case "owed":
+			l.owed = starts{earlier}
+		case "undelivered":
+			f.m.remember(f.m.byID[live], ended{requestID: 900, seq: 900, retry: retryRange{after: earlier},
+				undelivered: map[uuid.UUID]bool{sid(2): true}})
+		}
 		if m := f.m; !earlier.Before(m.lossStart(f.m.session(sid(2)), l)) {
 			t.Fatalf("setup: %s is not before the loss start %s", fmtTime(earlier), fmtTime(m.lossStart(f.m.session(sid(2)), l)))
 		}
 		return f, earlier
 	}
-	control, earlier := setup(t)
-	for _, d := range sequence(control) {
-		runningHandles(control, d)
+	for _, source := range []string{"lateAsked", "owed", "undelivered"} {
+		control, earlier := setup(t, source)
+		for _, d := range sequence(control) {
+			runningHandles(control, d)
+		}
+		s := control.m.session(sid(2))
+		if s.pending == nil {
+			t.Fatalf("%s: setup: the running net did not start a reset", source)
+		}
+		if g := laneOf(control, 2, live).gap; g == nil || g.start().After(earlier) {
+			t.Fatalf("%s: setup: the running reset's gap of the live lane is %+v, want a start no later than %s", source, g, fmtTime(earlier))
+		}
 	}
-	s := control.m.session(sid(2))
-	if s.pending == nil {
-		t.Fatal("setup: the running net did not start a reset")
-	}
-	if g := laneOf(control, 2, live).gap; g == nil || g.start().After(earlier) {
-		t.Fatalf("setup: the running reset's gap of the live lane is %+v, want a start no later than %s", g, fmtTime(earlier))
-	}
-	for _, pending := range []bool{true, false} {
-		f, earlier := setup(t)
+	for _, c := range []struct {
+		source  string
+		pending bool
+	}{{"lateAsked", true}, {"lateAsked", false}, {"owed", true}, {"owed", false}, {"undelivered", true}, {"undelivered", false}} {
+		pending := c.pending
+		f, earlier := setup(t, c.source)
 		facts := sequence(f)
 		if pending {
 			for _, d := range facts {
@@ -215,11 +243,15 @@ func TestRound24_TheResetTheNetWouldHaveMadeKeepsTheTimedStartsTheLaneHolds(t *t
 		if !f.m.session(sid(2)).wouldReset {
 			t.Fatal("setup: the close did not note the reset the net would have made")
 		}
+		if l := laneOf(f, 2, live); !l.resetNoted || l.resetFrom.After(earlier) {
+			t.Errorf("%s, pending at the close %v: the reset the net would have made opens the gap from %s, after the timed start %s",
+				c.source, pending, fmtTime(l.resetFrom), fmtTime(earlier))
+		}
 		f.m.quietLanesAtClose()
 		f.m.settleAtClose()
 		f.m.publishResumePoints()
 		if point, ok := f.out.lastPoint(live); !ok || point.After(earlier) {
-			t.Errorf("pending at the close %v: the point is %s (%v), after the timed start %s", pending, fmtTime(point), ok, fmtTime(earlier))
+			t.Errorf("%s, pending at the close %v: the point is %s (%v), after the timed start %s", c.source, pending, fmtTime(point), ok, fmtTime(earlier))
 		}
 	}
 }

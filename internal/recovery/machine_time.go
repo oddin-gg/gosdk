@@ -540,7 +540,7 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 		// and the one in flight, asked after the late start was set or last moved: it is in
 		// neither lateAsked nor the gap's asked once the late start is cleared, and the end of
 		// the recovery (lateOverRecovery) finds no late start to keep it in
-		l.gap.asked = l.gap.asked.with(a.after)
+		l.gap.addAsked(starts{a.after})
 	}
 	// where the lateness may have dropped messages from, as for a lost queue: a seed the
 	// client sets later does not move it

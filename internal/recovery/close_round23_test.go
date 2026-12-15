@@ -137,6 +137,46 @@ func TestRound23_AStaleOffsetAtTheHandlingKeepsTheLatenessTheTakeShowed(t *testi
 	}
 }
 
+// The opposite skew: a delivery taken on time, by an offset known at the take, is no late-start
+// evidence when its handling finds the current offset expired and showing it old: the take-time
+// offset alone judges it, as it makes a late one late (lateAge). No lateness, gap, reset or
+// request follows.
+func TestRound25_AnExpiredOffsetThatShowsAnOnTimeTakeOldMakesNoEvidence(t *testing.T) {
+	for _, name := range []string{"live", "held alive"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFeedWith(t, defaultSettings(), 60)
+			f.open(1, all)
+			f.startFeed()
+			f.bothUp(1)
+			f.runWithAlives(30 * time.Second)
+			tr := f.m.byID[live]
+			generated := f.now()
+			taken := f.stamp()
+			taken.offset, taken.known = tr.offset, true
+			// the current offset, which expires, would show the delivery far older than
+			// maxInactivity; the offset known at the take shows it on time
+			tr.offset.offset -= 90 * time.Second
+			f.advance(25 * time.Second)
+			if m := f.m; m.offsetFresh(tr, m.mono()) {
+				t.Fatal("setup: the current offset is fresh")
+			}
+			if age := f.m.ageOf(tr, generated, taken); age <= f.m.settings.maxInactivity {
+				t.Fatalf("setup: the current offset shows the delivery %s old, not late", age)
+			}
+			requests := len(f.snapshots(live))
+			if name == "live" {
+				f.m.processed(sid(1), f.gen(1), live, generated, generated, taken, 0)
+			} else {
+				f.m.sessionAlive(sid(1), f.gen(1), live, generated, generated, taken, true, true)
+			}
+			l := laneOf(f, 1, live)
+			if l.lateSet || l.gap != nil || len(f.snapshots(live)) != requests || f.m.session(sid(1)).pending != nil {
+				t.Errorf("the on-time take left evidence: lane %+v, %d new requests", l, len(f.snapshots(live))-requests)
+			}
+		})
+	}
+}
+
 // The close still counts a delivery late whose age no fresh offset shows, as before: a take-time
 // offset that says on time does not make it on time while the current one is expired (the close
 // errs toward the earlier point, lateUnknownAtClose), for a live delivery and for a held alive.

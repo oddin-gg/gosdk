@@ -379,7 +379,8 @@ func TestFullSnapshotAgain_RenumberedGapAsksFullOnlyIfTheRecoveryIsGivenUp(t *te
 	}
 }
 
-// The asked starts keep the full snapshot when they are full, and drop the earliest timed one.
+// The asked starts keep the full snapshot when they are full, and the earliest and the latest
+// timed ones: a middle one goes (TestRound25_TheBoundedStartsKeepTheEarliestAndTheLatest).
 func TestFullSnapshotAgain_StartsKeepTheZeroPastTheLimit(t *testing.T) {
 	var ss starts
 	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -390,8 +391,11 @@ func TestFullSnapshotAgain_StartsKeepTheZeroPastTheLimit(t *testing.T) {
 	if len(ss) != maxStarts || !ss.fullSnapshot() {
 		t.Fatalf("starts %v: want %d with the zero", ss, maxStarts)
 	}
-	if want := base.Add(time.Duration(2*maxStarts-maxStarts+1) * time.Minute); !ss[1].Equal(want) {
-		t.Errorf("earliest timed start %s, want %s", fmtTime(ss[1]), fmtTime(want))
+	if !ss[1].Equal(base) {
+		t.Errorf("earliest timed start %s, want %s", fmtTime(ss[1]), fmtTime(base))
+	}
+	if want := base.Add(time.Duration(2*maxStarts-1) * time.Minute); !ss[len(ss)-1].Equal(want) {
+		t.Errorf("latest start %s, want %s", fmtTime(ss[len(ss)-1]), fmtTime(want))
 	}
 	var timed starts
 	for i := range 2 * maxStarts {
