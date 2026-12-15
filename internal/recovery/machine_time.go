@@ -343,6 +343,10 @@ func (m *machine) sampleAtClose(f fact) {
 	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) {
 		return
 	}
+	// the take, as processed and sessionAlive record it before judging (the sample is of the
+	// session's current queue, checked above): the lane took the message, so the look at the quiet
+	// lanes after the samples finds the silence from this take
+	l.lastAt, l.taken = max(l.lastAt, taken.mono), true
 	fresh := m.offsetFresh(t, m.mono())
 	if !fresh || t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
 		jumped := l.jumpedBy(taken.mono)

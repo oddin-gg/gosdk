@@ -3126,7 +3126,29 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 	if slices.Contains(order, "close") || slices.Contains(order, "lost") || slices.Contains(order, "aliveDelayed") {
 		// the running loop handles the facts first: the sample of a session a closure took, or of a
 		// queue a loss replaced, is dropped, and one an alive of a delayed clock refreshed the
-		// offset for is judged by that offset, on time. The point is what handling them gives
+		// offset for is judged by that offset, on time: the sample's late start is nowhere
+		got := r.timestampForRecovery(preID)
+		session := m.session(sid(1))
+		var one *lane
+		if session != nil {
+			one = session.lane(preID)
+		}
+		closed, lost := slices.Index(order, "close"), slices.Index(order, "lost")
+		if closed >= 0 && session != nil {
+			t.Errorf("session 1 is still there after its closure %v", order)
+		}
+		if closed >= 0 && (lost < 0 || closed < lost) && !got.After(finished) {
+			// the sample would have taken the point back to the checkpoint before its take
+			t.Errorf("resume point %s, not past session 1's checkpoint %s: the sample of the closed session was not dropped", fmtTime(got), fmtTime(finished))
+		}
+		if lost >= 0 && one != nil && one.lateSet {
+			t.Errorf("the lane keeps a late start %s of a sample of the queue the loss replaced", fmtTime(one.lateFrom))
+		}
+		if slices.Contains(order, "aliveDelayed") {
+			if one == nil || one.lateSet || one.late || !got.After(finished) {
+				t.Errorf("lane %+v point %s, want a lane that is not late and a point past %s: the delayed offset judges the sample on time", one, fmtTime(got), fmtTime(finished))
+			}
+		}
 		return
 	}
 	if got := r.timestampForRecovery(preID); got.After(finished) {

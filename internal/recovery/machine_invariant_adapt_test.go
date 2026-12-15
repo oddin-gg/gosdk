@@ -26,11 +26,15 @@ type closingFact struct {
 	fn      func()
 }
 
-// closeWithSamplesQueued is what the actor does as it closes, once the machine knows: the
-// essential facts handled at the close (closing, the sessions' closures) first, each followed
-// by a look at the lanes that have turned quiet, with the resume points published after each,
-// then the samples it holds, as the running loop orders them, and the points published.
+// closeWithSamplesQueued is what the actor does as it closes (recoveryActor.finish), after the
+// machine knows (beginClosing): the enable epochs read, the points published before the first fact,
+// the essential facts handled at the close (closing, the sessions' closures queued) first, each
+// followed by a look at the quiet lanes and the points published, then the samples it holds, as the
+// running loop orders them, a last look at the quiet lanes, the held late alives settled, and the
+// points published. A session with no closure queued survives to its samples.
 func closeWithSamplesQueued(m *machine, facts []fact, closing []closingFact) {
+	m.reconcileEnabling()
+	m.publishResumePoints()
 	for _, c := range closing {
 		c.fn()
 		m.quietLanesAtClose()
@@ -39,6 +43,9 @@ func closeWithSamplesQueued(m *machine, facts []fact, closing []closingFact) {
 	for _, f := range facts {
 		m.sampleAtClose(f)
 	}
+	m.quietLanesAtClose()
+	m.publishResumePoints()
+	m.settleAtClose()
 	m.publishResumePoints()
 }
 

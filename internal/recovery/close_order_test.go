@@ -107,7 +107,7 @@ func TestSettledClose_AnotherProducersStaleLaneOfTheSameSessionOwesTheZero(t *te
 		f.m.session(sid(2)).lane(live).above = true
 		f.cat.disabled[live] = true
 		f.m.beginClosing()
-		if f.m.netMayReset(f.m.session(sid(2)), f.m.byID[pre]) {
+		if f.m.netMayReset(f.m.session(sid(2))) {
 			t.Fatal("the net could reset the session for a lane that is disabled")
 		}
 	})
@@ -178,18 +178,22 @@ func TestSampleAtClose_MarksAboveOnlyWhereTheRunningMachineWould(t *testing.T) {
 		name  string
 		setUp func(f *feed, s *session, l *lane, tr *track, taken Stamp)
 		above bool
+		// newer posts the sample of the generation after the session's: the one a reset under
+		// way accepts (machine.current), not the generation it is replacing
+		newer bool
 	}{
-		{"control", func(*feed, *session, *lane, *track, Stamp) {}, true},
-		{"recovery in flight", func(_ *feed, _ *session, _ *lane, tr *track, _ Stamp) { tr.active = &active{} }, false},
+		{"control", func(*feed, *session, *lane, *track, Stamp) {}, true, false},
+		{"recovery in flight", func(_ *feed, _ *session, _ *lane, tr *track, _ Stamp) { tr.active = &active{} }, false, false},
 		{"gap open", func(f *feed, _ *session, _ *lane, tr *track, _ Stamp) {
 			tr.gap = &gap{from: f.now().Add(-time.Minute), seq: 1 << 40}
-		}, false},
-		{"reset pending", func(_ *feed, s *session, _ *lane, _ *track, _ Stamp) { s.pending = &pendingReset{} }, false},
-		{"reset under way", func(_ *feed, s *session, _ *lane, _ *track, _ Stamp) { s.underway = 1 }, false},
-		{"taken before the pause", func(_ *feed, _ *session, _ *lane, tr *track, taken Stamp) { tr.pausedUntil = taken.mono }, false},
+		}, false, false},
+		{"reset pending", func(_ *feed, s *session, _ *lane, _ *track, _ Stamp) { s.pending = &pendingReset{} }, false, false},
+		{"reset under way", func(_ *feed, s *session, _ *lane, _ *track, _ Stamp) { s.underway = 1 }, false, true},
+		{"newer generation, no reset (control)", func(*feed, *session, *lane, *track, Stamp) {}, true, true},
+		{"taken before the pause", func(_ *feed, _ *session, _ *lane, tr *track, taken Stamp) { tr.pausedUntil = taken.mono }, false, false},
 		{"a later sample was read", func(_ *feed, _ *session, l *lane, _ *track, taken Stamp) {
 			l.sampled, l.sampledAt = true, taken.mono+time.Second
-		}, false},
+		}, false, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -200,7 +204,14 @@ func TestSampleAtClose_MarksAboveOnlyWhereTheRunningMachineWould(t *testing.T) {
 			l.above = false
 			taken := f.stamp()
 			c.setUp(f, s, l, tr, taken)
-			f.m.sampleAtClose(factProcessed{gen: f.gen(2), session: sid(2), producer: pre, generatedAt: taken.Wall().Add(-15 * time.Second), taken: taken})
+			gen := f.gen(2)
+			if c.newer {
+				gen = s.gen + 1
+			}
+			if !f.m.current(s, gen) {
+				t.Fatalf("setup: generation %d is not current for the session (gen %d, underway %d)", gen, s.gen, s.underway)
+			}
+			f.m.sampleAtClose(factProcessed{gen: gen, session: sid(2), producer: pre, generatedAt: taken.Wall().Add(-15 * time.Second), taken: taken})
 			if l.above != c.above {
 				t.Fatalf("above = %v, want %v", l.above, c.above)
 			}
@@ -208,17 +219,30 @@ func TestSampleAtClose_MarksAboveOnlyWhereTheRunningMachineWould(t *testing.T) {
 	}
 }
 
-// The net resets the session for a producer's lane only while that producer is enabled.
-func TestSettledClose_NetMayResetNeedsTheLanesProducerEnabled(t *testing.T) {
-	f, _ := missedFullQuiet(t)
-	s := f.m.session(sid(2))
-	s.lane(live).above = true
-	if !f.m.netMayReset(s, f.m.byID[pre]) {
-		t.Fatal("control: the net could not reset the session")
+// The net resets the whole session on an enabled lane's account, and the reset opens a gap for
+// every lane of it, a disabled producer's included (reset: loseLane for each). A lane of a
+// disabled producer that missed a full snapshot owes the zero then; a stale lane of a disabled
+// producer is no reason for the net to reset.
+func TestSettledClose_NetMayResetFromAnEnabledLaneCountsADisabledProducersLane(t *testing.T) {
+	owes := func(t *testing.T, disabled map[int]bool, above int) bool {
+		f, _ := missedFullQuiet(t)
+		s := f.m.session(sid(2))
+		s.lane(above).above = true
+		for id := range disabled {
+			f.cat.disabled[id] = true
+		}
+		f.m.beginClosing()
+		f.m.settleAtClose()
+		return f.m.owesFullSnapshot(f.m.byID[pre])
 	}
-	f.cat.disabled[pre] = true
-	if f.m.netMayReset(s, f.m.byID[pre]) {
-		t.Fatal("the net could reset the session for a producer that is disabled")
+	if !owes(t, nil, live) {
+		t.Fatal("control: the point is timed with another producer's lane above")
+	}
+	if !owes(t, map[int]bool{pre: true}, live) {
+		t.Fatal("the lane of a disabled producer that missed a full snapshot does not owe the zero though an enabled lane may bring the reset")
+	}
+	if owes(t, map[int]bool{pre: true, live: true}, live) {
+		t.Fatal("a stale lane of a disabled producer made the net's reset possible")
 	}
 }
 

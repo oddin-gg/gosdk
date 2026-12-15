@@ -2453,8 +2453,8 @@ func (m *machine) asksFullSnapshot(t *track) bool {
 //     (disabledSet: the enable opens a gap): every gap of such a lane asks a full snapshot. A lane that is none of these,
 //     the session that merely opened while the first full snapshot was in flight, keeps the
 //     timed point;
-//   - the safety net could reset the session (netMayReset) and the gap its reset would open for
-//     the producer's lane asks the zero (netGapAsksZero): the lane missed a full snapshot, or
+//   - the safety net could reset the session (netMayReset: an enabled lane of it is above) and the
+//     gap its reset would open for the producer's lane, disabled producer or not, asks the zero (netGapAsksZero): the lane missed a full snapshot, or
 //     holds one through a completion's jump or a recovery that ended undelivered;
 //   - a full snapshot is in flight and a lane of the producer is late: the lane's late start
 //     keeps the zero of the request that awaits it (lateAgain, lateOverRecovery) even when the
@@ -2474,7 +2474,7 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 			}
 			if m.settled {
 				late := l.late || l.lateSet
-				if l.missedFull && (late || l.disabledSet) || inFlight && late || m.netMayReset(s, t) && m.netGapAsksZero(s, t, l) {
+				if l.missedFull && (late || l.disabledSet) || inFlight && late || m.netMayReset(s) && m.netGapAsksZero(s, t, l) {
 					return true
 				}
 			}
@@ -2483,14 +2483,11 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 	return false
 }
 
-// netMayReset reports whether the safety net could still reset the session for the producer's
-// lane: the producer is enabled and an enabled lane of the session is above the stale limit
-// (above). trigger resets the whole session, which opens a gap for each of its enabled lanes
-// whichever lane was stale, so a stale lane of another producer counts as the lane's own.
-func (m *machine) netMayReset(s *session, t *track) bool {
-	if !m.catalog.enabled(t.id) {
-		return false
-	}
+// netMayReset reports whether the safety net could still reset the session: an enabled lane
+// of it is above the stale limit (above). The reset (reset) opens a gap for every lane of the
+// session, a disabled producer's included (loseLane for each), whichever lane was stale, so
+// the session may be reset on an enabled lane's account and then every lane of it counts.
+func (m *machine) netMayReset(s *session) bool {
 	return slices.ContainsFunc(s.lanes, func(o *lane) bool { return o.above && m.catalog.enabled(o.producer) })
 }
 

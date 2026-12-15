@@ -1026,9 +1026,11 @@ func (a *recoveryActor) publishResumePoints(f fact) {
 // The order is the running loop's: the essential facts first, the samples after them. A session's
 // closure among the facts takes its lane, and the samples of it are dropped, as the running machine
 // drops the sample of a session it closed; a session opened among them has its lane by the time its
-// samples are handled. The samples are read once the facts are, against the final state
-// (readSamplesAtClose, in closeMachine), then the held late alives are settled and the points
-// published once.
+// samples are handled. The points the close's beginning gives (a quiet lane's earlier checkpoint,
+// the enable epochs) are published before the first fact, which can remove the lane. The samples are
+// read once the facts are, against the final state (readSamplesAtClose, in closeMachine), each
+// recording its take as the running handler does, then the lanes that have turned quiet are looked
+// at a last time, the held late alives are settled and the points published.
 //
 // Every way out of the close passes the looks: with all the facts handled, the last look
 // follows the last fact; with facts left, the ones handled were each followed by one, and an
@@ -1046,6 +1048,9 @@ func (a *recoveryActor) finish() {
 	// the enable epochs first: a SetProducerEnabled since the last tick is read as the tick
 	// reads it, so that the facts below are handled with the disabled period it opened
 	a.guard(a.machine.reconcileEnabling)
+	// the points the quiet lanes beginClosing found and the enable epochs gave, before the first
+	// fact: a closure among them removes its session, and the earlier checkpoint with it
+	a.guard(a.machine.publishResumePoints)
 	// the order of the running loop: the essential facts first, then the samples (closeMachine)
 	if left := a.finishEssential(pending); len(left) > 0 {
 		a.counters.unhandledAtClose.Add(1)
@@ -1158,7 +1163,8 @@ func (a *recoveryActor) closeMachine() {
 // readSamplesAtClose reads the samples the actor holds as it closes, the one it took off
 // the queue as the close was signalled and those still queued, once the essential facts are
 // handled: a late delivery takes a resume point back (machine.sampleAtClose), and a sample
-// of a session the facts closed is dropped. It publishes the points.
+// of a session the facts closed is dropped. Each records the take it reports, so that the last
+// look at the quiet lanes after them finds the silence from it. It publishes the points.
 func (a *recoveryActor) readSamplesAtClose() {
 	for _, f := range a.takenAtClose {
 		a.guard(func() { a.machine.sampleAtClose(f) })
@@ -1168,6 +1174,9 @@ func (a *recoveryActor) readSamplesAtClose() {
 		f := <-a.samples
 		a.guard(func() { a.machine.sampleAtClose(f) })
 	}
+	// the samples recorded their takes: a lane that took nothing since is quiet now, as the
+	// running loop's next look would find it
+	a.guard(a.machine.quietLanesAtClose)
 	a.guard(a.machine.publishResumePoints)
 }
 
