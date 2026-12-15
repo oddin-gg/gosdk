@@ -131,6 +131,29 @@ type brokerChannel interface {
 	Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error)
 }
 
+// subscriptionQueueExpiry is the x-expires argument of the subscription
+// queue, in milliseconds (the broker takes it as an integer): the broker
+// deletes a queue that stayed unused (no consumer, no basic.get, no
+// redeclare) for that long. A live subscription's queue has a consumer and
+// never expires. The queue of a setup that failed or was cancelled after the
+// declare never gets one: it is exclusive, so only the connection close
+// would remove it, and it keeps collecting messages of the keys already
+// bound. The expiry removes it without any client action.
+//
+// Binding is not use: the expiry runs from the declare until the consume
+// starts, and an event-specific subscription binds one routing key per event,
+// one broker round trip each. 10 minutes leaves a wide margin for thousands
+// of binds even at a slow round trip, and a setup that needs longer fails
+// at the consume and is retried.
+//
+// The trade-off: the queue of an abandoned setup lives up to that long on
+// the broker, collecting the messages of the keys already bound. How many
+// such queues exist at once is not bounded by the expiry: it follows the
+// rate of failed setups (the reopen retry pauses channelReopenRetry between
+// attempts); each one is gone within the expiry. A broker policy with a
+// shorter expires applies the lower value.
+const subscriptionQueueExpiry = int32(600_000)
+
 // openResult is one Open attempt's outcome record — see openAttempt.
 type openResult struct {
 	done   chan struct{}
@@ -431,9 +454,13 @@ func (c *Client) CreateChannel(ctx context.Context, routingKeys []string, exchan
 				return
 			}
 		}
-		queue, err := channel.QueueDeclare("", false, true, true, false, nil)
+		queue, err := channel.QueueDeclare("", false, true, true, false, amqp.Table{"x-expires": subscriptionQueueExpiry})
 		if err != nil {
 			fail("declare queue", err)
+			return
+		}
+		if queue.Name == "" {
+			fail("declare queue", errors.New("the broker returned an empty queue name"))
 			return
 		}
 		for _, routingKey := range routingKeys {

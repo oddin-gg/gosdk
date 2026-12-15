@@ -377,7 +377,11 @@ buffer (`WithSubscriptionBuffer`, default 256). Broker prefetch
 can hold unacked in process — not queue depth: a consumer that stops
 reading leaves its exclusive queue accumulating on the broker for as long
 as the subscription stays open, so close a subscription you cannot drain
-rather than stalling it. The boundary also means that if the process
+rather than stalling it. The queue of a subscription whose setup failed or
+was cancelled after the declare is removed by the broker once it stayed
+unused for 10 minutes (`x-expires`; a broker policy with a shorter
+`expires` applies the lower value); a live subscription's queue has a
+consumer and never expires. The boundary also means that if the process
 dies, whatever sits **unread in that buffer is gone**: it was acked and
 the queue is exclusive and auto-delete, so nothing is redelivered. Size
 the buffer for how much you can afford to lose on a crash, and read
