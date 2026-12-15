@@ -262,9 +262,22 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 // before the delivery's take and settle (lane.jumpedBy).
 func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp, jumped priorJumps) {
 	if !m.offsetFresh(t, m.mono()) {
+		m.lateUnknownAtClose(s, l, t, taken, jumped)
 		return
 	}
 	m.judge(s, l, t, t.producerNow(taken).Sub(generatedAt), taken.mono, jumped)
+}
+
+// lateUnknownAtClose says a delivery the close handles, whose age no fresh clock offset
+// shows, is late: the running machine does not know its age either and does nothing, and
+// the close errs earlier, the point taken back for a delivery that was on time, never kept
+// past a late one. It is the one place the close judges where the running loop does not.
+func (m *machine) lateUnknownAtClose(s *session, l *lane, t *track, taken Stamp, jumped priorJumps) {
+	if !m.closing {
+		return
+	}
+	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
+	l.lateAsked = l.lateAsked.withAll(jumped.asked)
 }
 
 // holdLate keeps a late alive held behind a message not reported yet, to be judged once the
@@ -272,6 +285,7 @@ func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Ti
 // once, with the replay time known then: possibly less than there was.
 func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp, jumped priorJumps) {
 	if !m.offsetFresh(t, m.mono()) {
+		m.lateUnknownAtClose(s, l, t, taken, jumped)
 		return
 	}
 	age := t.producerNow(taken).Sub(generatedAt)
@@ -311,72 +325,29 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 	l.lateAsked = l.lateAsked.withAll(jumped.asked)
 }
 
-// sampleAtClose is a sample the actor still held as it closed, not handled: a late live
-// delivery or alive of a session's current queue among them is a start of its lane, judged
-// as though nothing replayed were in its wait, so that the resume point published does not
-// pass what the queue may have dropped before it. The actor reads it after the essential
-// facts, as the running loop would handle it: against the clock offsets those facts set, the
-// lanes they opened and the checkpoints they moved, and a session they closed has no lane
-// for it. An offset that is not fresh shows nothing of the sample's age, so it counts as
-// late (the running machine does not know the age then either), erring earlier: the point may
-// be taken back for a sample that was on time, never kept past a late one.
+// sampleAtClose handles a sample the actor still held as it closed, as the running loop
+// would have: it is the running handler (processed, sessionAlive) itself, called after the
+// essential facts, against the clock offsets those facts set, the lanes they opened and the
+// checkpoints they moved; a session they closed has no lane for it. A late live delivery or
+// alive of a session's current queue is a start of its lane, so that the resume point
+// published does not pass what the queue may have dropped before it. The machine is closing
+// (m.closing); what differs from the running loop is only this:
+//   - the checkpoint is not moved: the handler gets the zero time as the mark (laterOf keeps
+//     the lane's checkpoint), since the point only goes back at the close and a sample the
+//     machine was not told of in time must not carry it forward;
+//   - the safety net starts no reset: trigger refuses once the machine is closing, and the lane
+//     stays marked above the stale limit as the running sample marks it, which is what
+//     owesFullSnapshot reads for "the net could still have come to reset the session";
+//   - a delivery whose age no fresh clock offset shows counts as late (lateUnknownAtClose).
+//
+// None of them changes what the point should be: the first would only move it forward, the
+// second is the reset itself, which the predicate covers, and the third errs earlier.
 func (m *machine) sampleAtClose(f fact) {
-	var (
-		id          uuid.UUID
-		gen         uint64
-		producerID  int
-		generatedAt time.Time
-		taken       Stamp
-	)
 	switch f := f.(type) {
 	case factProcessed:
-		if f.requestID != 0 {
-			return
-		}
-		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
+		m.processed(f.session, f.gen, f.producer, f.generatedAt, time.Time{}, f.taken, f.requestID)
 	case factSessionAlive:
-		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
-	default:
-		return
-	}
-	s, t, l := m.laneOf(id, producerID)
-	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) {
-		return
-	}
-	// the take, as processed and sessionAlive record it before judging (the sample is of the
-	// session's current queue, checked above): the lane took the message, so the look at the quiet
-	// lanes after the samples finds the silence from this take
-	l.lastAt, l.taken = max(l.lastAt, taken.mono), true
-	fresh := m.offsetFresh(t, m.mono())
-	if !fresh || t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
-		jumped := l.jumpedBy(taken.mono)
-		m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
-		l.lateAsked = l.lateAsked.withAll(jumped.asked)
-	}
-	if fresh {
-		m.sampleStaleAtClose(s, l, t, generatedAt, taken)
-	}
-}
-
-// sampleStaleAtClose is the stale part of sample for a sample read at the close: a sample
-// older than the stale limit marks its lane above it, under the conditions the running
-// machine marks it under (no recovery of the producer in flight, no gap, no reset under way,
-// taken after the last pause), so that the settled resume point sees that the safety net
-// could still come to reset the session (owesFullSnapshot). It starts no reset (trigger
-// does nothing once the feed closes) and never clears the flag: a later on-time sample would,
-// and the point errs toward the zero.
-func (m *machine) sampleStaleAtClose(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp) {
-	if m.settings.staleLimit <= 0 || l.sampled && taken.mono < l.sampledAt {
-		return
-	}
-	if t.active != nil || m.hasGaps(t) || s.pending != nil || s.underway != 0 || taken.mono <= t.pausedUntil {
-		return
-	}
-	if max(t.producerNow(taken).Sub(generatedAt), 0) <= m.settings.staleLimit {
-		return
-	}
-	if !l.above || l.aboveSince <= t.pausedUntil {
-		l.above, l.aboveSince = true, taken.mono
+		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, time.Time{}, f.taken, f.subscribed, f.held)
 	}
 }
 

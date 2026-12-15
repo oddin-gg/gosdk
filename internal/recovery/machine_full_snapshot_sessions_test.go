@@ -399,18 +399,31 @@ func TestFullSnapshotAgainSessions_RetryCapKeepsFull(t *testing.T) {
 	if retries == 0 {
 		t.Fatalf("no retry was made before the cap")
 	}
-	f.runWithAlives(10 * time.Minute)
-	for i := 0; i < 5; i++ {
-		f.runWithAlives(5 * time.Minute)
-		r := f.lastSnapshot(pre)
-		if r.requestID != last.requestID {
-			if !r.after.IsZero() {
-				t.Fatalf("after cap, asks timed %s", fmtTime(r.after))
+	// every request made while the clock advances is inspected, not only the last one
+	advance := func(d time.Duration) {
+		before := len(f.snapshots(pre))
+		f.runWithAlives(d)
+		for _, r := range f.snapshots(pre)[before:] {
+			if r.requestID == last.requestID {
+				continue
+			}
+			if f.m.byID[pre].failures > recoveryReissues {
+				afterCap++
+				if !r.after.IsZero() {
+					t.Fatalf("after cap, asks timed %s", fmtTime(r.after))
+				}
 			}
 			f.refuse(r)
 			last = r
-			afterCap++
 		}
+	}
+	advance(10 * time.Minute)
+	if f.m.byID[pre].failures <= recoveryReissues {
+		t.Fatalf("failures %d: the cap (%d) was not crossed before the checked retries", f.m.byID[pre].failures, recoveryReissues)
+	}
+	afterCap = 0
+	for i := 0; i < 5; i++ {
+		advance(5 * time.Minute)
 	}
 	if afterCap == 0 {
 		t.Fatalf("no retry was made after the cap (%d before it)", retries)

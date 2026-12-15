@@ -3141,6 +3141,11 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 			// the sample would have taken the point back to the checkpoint before its take
 			t.Errorf("resume point %s, not past session 1's checkpoint %s: the sample of the closed session was not dropped", fmtTime(got), fmtTime(finished))
 		}
+		if lost >= 0 && (closed < 0 || lost < closed) && !slices.Contains(order, "aliveDelayed") && got.After(finished) {
+			// the loss precedes the closure, or nothing closes: the point is no later than what
+			// session 1 had finished before the loss
+			t.Errorf("resume point %s, past session 1's finished %s after the loss of its queue", fmtTime(got), fmtTime(finished))
+		}
 		if lost >= 0 && one != nil && one.lateSet {
 			t.Errorf("the lane keeps a late start %s of a sample of the queue the loss replaced", fmtTime(one.lateFrom))
 		}

@@ -2071,6 +2071,7 @@ func TestMachineTime_SampleAtTheCloseIsLateWhateverAStaleOffsetSays(t *testing.T
 	at := f.now()
 	sample := factProcessed{gen: f.gen(1), session: sid(1), producer: pre, generatedAt: at, taken: f.stamp()}
 	expect(t, f.m.session(sid(1)).lane(pre).lateSet, false, "late set before the sample is read")
+	f.m.beginClosing()
 	f.m.sampleAtClose(sample)
 	expect(t, f.m.session(sid(1)).lane(pre).lateSet, true, "late set by the sample read at the close")
 }

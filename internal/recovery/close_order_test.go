@@ -8,14 +8,14 @@ import (
 )
 
 // The close reaches the state the running machine would reach by handling the same facts in the same
-// order with the same handlers: the essential facts first, the samples after them (rereads after each
-// fact that moved an offset), the stale window of the samples kept, the safety net's reach over the
+// order with the same handlers: the essential facts first, the samples after them (the same handlers, the machine
+// closing), the stale window of the samples kept, the safety net's reach over the
 // whole session. These tests are the places where the close path had deviated from the running path.
 
 // A sample judged on time against a fresh offset, with an on-time alive queued that would have
 // corrected the offset first: the running actor handles the alive before the sample and finds it late,
 // which keeps the full snapshot a lane that missed one may still ask.
-func TestActorClose_SampleJudgedOnTimeIsReadAgainAfterAQueuedAliveMovedTheOffset(t *testing.T) {
+func TestActorClose_QueuedAliveIsHandledBeforeTheSampleIsJudged(t *testing.T) {
 	r := missedFullActor(t)
 	r.clock.advance(time.Second)
 	// the alive handled last was delayed by 5 s: the producer's clock reads 5 s behind, fresh
