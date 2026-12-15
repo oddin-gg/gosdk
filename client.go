@@ -1876,6 +1876,7 @@ func (c *Client) newSubscription(session sdkOddsFeedSession) *Subscription {
 		markerWake:      make(chan struct{}, 1),
 		shutdownTimeout: c.cfg.shutdownTimeout,
 		client:          c,
+		watchTerminal:   c.cfg.recoveryMarkers,
 	}
 }
 
@@ -1971,7 +1972,10 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 	}
 	// a terminal error of the session reaches the subscription whatever the pump is blocked
 	// on: a full Messages() must not hide it (abortWithErr never blocks)
-	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok {
+	// Only with recovery markers on: they are what a pump can be blocked on while the stream is
+	// open. Without them the pump sees the terminal error when the stream closes, and the
+	// abort of a watcher would drop the delivery the pump holds for a consumer that is late.
+	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok && sub.watchTerminal {
 		go func() {
 			select {
 			case <-t.terminal():
@@ -2570,7 +2574,9 @@ func (c *Client) routingKeys(cfg subscribeConfig) ([]string, error) {
 
 	nodeID := c.cfg.SdkNodeID()
 	var snapshotKey string
-	if nodeID != nil {
+	// the feed writes the node digits of a routing key only for a positive node id and a
+	// dash for any other, so node 0 binds the snapshot key like no node id
+	if nodeID != nil && *nodeID > 0 {
 		snapshotKey = fmt.Sprintf("%s%d", snapshotKeyTemplate, *nodeID)
 	} else {
 		snapshotKey = fmt.Sprintf("%s%s", snapshotKeyTemplate, "-")

@@ -549,3 +549,60 @@ func TestSettled_DelayStabilizationDoesNotBringUpWhileARecoveryAwaitsASettlement
 	}
 	expect(t, f.lastStatus(pre).cause, causeRecoveryCompleted, "cause of the completion")
 }
+
+// A snapshot recovery that every awaited session took but one has not settled through is
+// bound by the maximum recovery time while the producer is disabled, as an event recovery
+// is: it ends failed, with its end told, and the producer is not left with it for ever.
+func TestSettled_AnUnsettledSnapshotRecoveryEndsAtTheMaximumTimeWhileTheProducerIsDisabled(t *testing.T) {
+	f := withSettings(t, func(s *recoverySettings) { s.maxRecoveryTime = 10 * time.Minute })
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	id := r.requestID
+	f.accept(r)
+	f.snapshotCompleteReceived(1, pre, id) // taken, not settled through
+	f.cat.setDisabled(pre, true)
+	f.runWithAlives(10*time.Minute - 2*time.Second)
+	if es := finishesOf(f, id); len(es) != 0 {
+		t.Fatalf("ended before the maximum time: %+v", es)
+	}
+	f.runWithAlives(4 * time.Second)
+	if es := finishesOf(f, id); len(es) != 1 || es[0].Completed {
+		t.Fatalf("ends = %+v past the maximum recovery time with the producer disabled, want one failed", es)
+	}
+}
+
+// Three sessions await an event recovery: one settles through it and closes (it delivered), one
+// closes unsettled, and the last takes it out as not delivered because the producer was
+// disabled while it arrived. What the first delivered stands: the recovery completes, it does
+// not fail for the drop.
+func TestSettled_ADropOfTheLastAwaitedSessionAfterAnotherDeliveredAndClosedCompletes(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.open(3, all)
+	f.startFeed()
+	f.alive(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	for _, s := range []int{1, 2, 3} {
+		f.snapshotComplete(s, pre, r.requestID)
+	}
+	id := f.recoverEvent(pre)
+	f.acceptEvent(id)
+	for _, s := range []int{2, 3} { // session 1 never gets it: its replay is dropped
+		f.snapshotCompleteReceived(s, pre, id)
+	}
+	f.markerSettled(2, pre, id)
+	f.close(2) // delivered
+	f.close(3) // closed unsettled
+	if es := finishesOf(f, id); len(es) != 0 {
+		t.Fatalf("ended while session 1 was still awaited: %+v", es)
+	}
+	f.cat.disabled[pre] = true
+	f.m.recoveryDiscarded(sid(1), pre, id)
+	if es := finishesOf(f, id); len(es) != 1 || !es[0].Completed || !es[0].Event {
+		t.Fatalf("ends = %+v, want one completed event recovery through session 2", es)
+	}
+}

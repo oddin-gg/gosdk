@@ -208,3 +208,26 @@ func TestRecoveryMarker_LateReplayOfAFailedRecoveryArrivesAfterItsMarkerAndIsNot
 		t.Fatalf("message 4 = %+v, want the completed marker of request %d after its replay", got[4], followUp)
 	}
 }
+
+// With the default Config (markers off) Messages() carries the replay of a recovery and
+// nothing else: no marker, and no envelope for its snapshot_complete.
+func TestRecoveryMarker_ADefaultConfigCarriesOnlyTheReplayOnMessages(t *testing.T) {
+	// the Config a caller gets without WithRecoveryMarkers, not one with the field set by hand
+	o, _, c, sub := finalMarkerHarnessConfig(t, 8, time.Second, false, NewConfig("token", types.IntegrationEnvironment))
+	if c.cfg.recoveryMarkers {
+		t.Fatal("test setup: the markers are on")
+	}
+	req := 9
+	o.processFeedMessage(t.Context(), oddsChangeFM(time.Unix(1_700_000_000, 0), &req), types.AllMessageInterest, nil, false, nil, 0, 1)
+	takeSnapshotComplete(t, o, req)
+	c.onRequestEnd(endOf(req, false, true, harnessSession))
+	close(o.msgCh) // the stream ends: what is in Messages() is all there will be
+	<-sub.pumpDone
+	var got []types.SessionMessage
+	for m := range sub.Messages() {
+		got = append(got, m)
+	}
+	if len(got) != 1 || !replayOf(got[0]) || got[0].RecoveryMarker != nil {
+		t.Fatalf("Messages() carried %+v, want the one replay message", got)
+	}
+}
