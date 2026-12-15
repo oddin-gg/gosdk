@@ -131,8 +131,8 @@ func TestEventReceivers_FilterOfASessionOfAnotherInterestDoesNotNarrowIt(t *test
 	f.expectAwaited(id, 1)
 }
 
-// The match is the routing key's: prefix, type and id of the event.
-func TestEventReceivers_EventIsMatchedByPrefixTypeAndId(t *testing.T) {
+// The match is on the type and the number of the event, as the API resolves it.
+func TestEventReceivers_EventIsMatchedByTypeAndId(t *testing.T) {
 	f := newFeed(t)
 	f.openBound(1, specified, map[types.URN]struct{}{
 		{Prefix: "od", Type: "match", ID: 7}: {},
@@ -141,7 +141,6 @@ func TestEventReceivers_EventIsMatchedByPrefixTypeAndId(t *testing.T) {
 	for _, other := range []types.URN{
 		{Prefix: "od", Type: "match", ID: 8},
 		{Prefix: "od", Type: "stage", ID: 7},
-		{Prefix: "xx", Type: "match", ID: 7},
 	} {
 		if _, err := f.m.recoverEvent(live, other, false); !errors.Is(err, ErrNoEventReceiver) {
 			t.Fatalf("%s: err = %v, want ErrNoEventReceiver", other.ToString(), err)
@@ -149,6 +148,86 @@ func TestEventReceivers_EventIsMatchedByPrefixTypeAndId(t *testing.T) {
 	}
 	if _, err := f.m.recoverEvent(live, types.URN{Prefix: "od", Type: "match", ID: 7}, false); err != nil {
 		t.Fatalf("the bound event refused: %v", err)
+	}
+}
+
+// The recovery API resolves the event by type and number: it ignores the prefix and reads a
+// competitor id as a tournament id, and publishes the replay under the canonical "od:" key. The
+// match follows that, so a session bound to a tournament receives the recovery asked for as
+// a competitor or under another prefix, and the other way round.
+func TestEventReceivers_EventIsMatchedAsTheApiResolvesIt(t *testing.T) {
+	tournament := types.URN{Prefix: "od", Type: "tournament", ID: 7}
+	for _, ask := range []types.URN{
+		{Prefix: "od", Type: "competitor", ID: 7},
+		{Prefix: "xx", Type: "tournament", ID: 7},
+		{Prefix: "xx", Type: "competitor", ID: 7},
+	} {
+		f := newFeed(t)
+		f.openBound(1, specified, map[types.URN]struct{}{tournament: {}})
+		f.startFeed()
+		id, err := f.m.recoverEvent(live, ask, false)
+		if err != nil {
+			t.Fatalf("%s refused: %v", ask.ToString(), err)
+		}
+		f.expectAwaited(id, 1)
+	}
+	// bound under the other spelling, the one asked for in the canonical
+	f := newFeed(t)
+	f.openBound(1, specified, map[types.URN]struct{}{{Prefix: "xx", Type: "competitor", ID: 7}: {}})
+	f.startFeed()
+	id, err := f.m.recoverEvent(live, tournament, false)
+	if err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+	f.expectAwaited(id, 1)
+	// a different number or another type is still another event
+	for _, other := range []types.URN{
+		{Prefix: "od", Type: "competitor", ID: 8},
+		{Prefix: "od", Type: "match", ID: 7},
+		{Prefix: "od", Type: "player", ID: 7},
+	} {
+		if _, err := f.m.recoverEvent(live, other, false); !errors.Is(err, ErrNoEventReceiver) {
+			t.Fatalf("%s: err = %v, want ErrNoEventReceiver", other.ToString(), err)
+		}
+	}
+}
+
+// With an all-interest session beside, a competitor id asked for as the tournament the other
+// session is bound to is awaited by both: the filtered queue holds the replay.
+func TestEventReceivers_CompetitorAskedForIsAwaitedByTheSessionBoundToTheTournament(t *testing.T) {
+	f := newFeed(t)
+	f.openBound(1, specified, map[types.URN]struct{}{{Prefix: "od", Type: "tournament", ID: 7}: {}})
+	f.openBound(2, types.AllMessageInterest, nil)
+	f.startFeed()
+	id, err := f.m.recoverEvent(live, types.URN{Prefix: "od", Type: "competitor", ID: 7}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.expectAwaited(id, 1, 2)
+	f.snapshotComplete(2, live, id)
+	f.expectNotEnded(id)
+	f.snapshotComplete(1, live, id)
+	f.expectEnded(id, completed)
+}
+
+// No receiver is refused before the cap on pending recoveries is looked at: at the cap, an
+// event nobody receives is still ErrNoEventReceiver, and one a session receives is not.
+func TestEventReceivers_NoReceiverIsRefusedBeforeThePendingCap(t *testing.T) {
+	f := newFeed(t)
+	for n := 1; n <= maxPendingEventRecoveries; n++ {
+		f.openFor(100+n, n)
+	}
+	f.startFeed()
+	for n := 1; n <= maxPendingEventRecoveries; n++ {
+		f.event(live, n)
+	}
+	expect(t, f.m.pendingEvents(live), maxPendingEventRecoveries, "pending")
+	if _, err := f.askEvent(live, maxPendingEventRecoveries+1, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("err = %v, want ErrNoEventReceiver at the cap", err)
+	}
+	f.openFor(500, maxPendingEventRecoveries+2)
+	if _, err := f.askEvent(live, maxPendingEventRecoveries+2, false); !errors.Is(err, ErrTooManyPendingEventRecoveries) {
+		t.Fatalf("err = %v, want ErrTooManyPendingEventRecoveries for an event a session receives", err)
 	}
 }
 
@@ -281,6 +360,7 @@ func TestEventReceivers_RefusalByTheApiEndsItOnceAndCountsIt(t *testing.T) {
 	if end.err == nil || !strings.Contains(end.err.Error(), "the API did not accept it") {
 		t.Fatalf("reason: %v", end.err)
 	}
+	expect(t, f.m.counters.eventRefused, 1, "refused")
 	f.snapshotComplete(2, live, id)
 	expect(t, len(f.out.outcomes), 1, "outcomes")
 	f.expectNoEventState()

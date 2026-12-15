@@ -625,19 +625,29 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   of it is heard for `WithSnapshotCompleteDeadline` after the API accepted it. A
   subscription that cannot receive the event never completes, fails, defers or delays
   it, and what it takes of it counts for nothing. A subscription bound to one priority
-  only (high or low) still counts as a receiver of every event of its producers:
-  priority is a property of each message, not of an event, one event's replay can
-  carry messages of both priorities, and it is not known beforehand which it will
-  have. So an event recovery that completes means its replay was sent for what the
-  subscriptions subscribe to, not that it held messages of a given subscription's
-  priority; only the specified-events interest is narrowed per event, since its events
-  are known up front. When no subscription can receive the
+  only (high or low) still counts as a receiver of every event of its producers, though
+  an odds event recovery replays high-priority messages only (the open markets, as
+  `odds_change`) and a stateful one low-priority only (settlements and cancels): a
+  subscription bound to the other priority takes the `snapshot_complete`, which has no
+  priority, but none of the replay. So a low-priority-only subscription alone can complete
+  an odds event recovery with nothing delivered, and the lost queue of the one that gets
+  no message fails a recovery the other received whole (the mirror case for a stateful
+  one). Counting such a subscription only for the matching kind is not done; the
+  specified-events interest is narrowed per event, since its events are known up front.
+  The event is matched as the recovery API resolves it: by type and number, whatever the
+  prefix of the URN, a `competitor` as a `tournament`. The replay is published under the
+  canonical `od:` key of the resolved event, which a subscription bound under another
+  spelling of it does not receive, though its `snapshot_complete` arrives; give the event
+  as the subscription was given it. When no subscription can receive the
   event the call is refused with `ErrNoEventReceiver`, before any request is sent: no
   handle, nothing tracked, no pending slot taken (the refusal is counted with the other
   refused requests and logged, the first and then one in a thousand). One whose last
-  receiving subscription closes while it is in flight fails, for "no session that
-  receives the event is left", at that close; one that a receiving subscription had
-  taken and settled through before stays completed. A subscription opened after the
+  receiving subscription closes while it is in flight, or while it still waits for a
+  channel (nothing is sent then), fails at that close. The reason is the drop (its
+  messages were dropped because the producer was disabled) if a subscription dropped it
+  and no closed one had taken its `snapshot_complete` and settled through it, else that no
+  receiver is left; one that a receiving subscription had taken and settled through
+  before stays completed. A subscription opened after the
   request went out is not added to it. A producer going down for any other reason (a
   processing delay, an alive interval, an unsubscribed alive) does not end it. One asked for while a subscription
   is waiting for its queue to be bound waits for it. At most 128 per producer are

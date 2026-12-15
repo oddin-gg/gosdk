@@ -82,8 +82,12 @@ var (
 	// sent, nothing is tracked and no pending slot is taken. Match with
 	// errors.Is; it is retryable once a subscription that receives the
 	// event is open. A subscription of any other interest counts as a
-	// receiver, a high- or low-priority-only one included: priority is a
-	// property of each message, not of an event.
+	// receiver, a high- or low-priority-only one included, though an odds
+	// event recovery replays high-priority messages only and a stateful
+	// one low-priority only: a subscription bound to the other priority
+	// takes the snapshot_complete, which has no priority, but none of the
+	// replay. The event is matched as the recovery API resolves it: by
+	// type and number, whatever the prefix, a competitor as a tournament.
 	ErrNoEventReceiver = recovery.ErrNoEventReceiver
 
 	// ErrItemNotFound is the "definitive absence" sentinel on catalog /

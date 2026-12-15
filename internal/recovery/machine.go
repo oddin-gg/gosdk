@@ -317,7 +317,7 @@ func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, even
 		m.log.Warnf("Session %s opened twice; the second is ignored", id)
 		return
 	}
-	s := &session{id: id, interest: interest, events: events, lost: !bound, openedAt: openedAt, registered: registered}
+	s := &session{id: id, interest: interest, events: events, eventKeys: eventKeysOf(events), lost: !bound, openedAt: openedAt, registered: registered}
 	m.sessions = append(m.sessions, s)
 	if !hasLane(interest) {
 		// a client's alive-only session receives no producer's messages: no
@@ -1596,7 +1596,7 @@ func (m *machine) discardedOpen(e *eventActive) bool {
 	return false
 }
 
-// eventNoneAwaited ends an accepted event recovery that no session is awaited for: as
+// eventNoneAwaited ends an event recovery, accepted or not, that no session is awaited for: as
 // failed for the drop when sessions took it out of it (open or closed since) and none that had it closed; as
 // failed, not completed, when no session that closed had an accepted receipt and settled
 // through it (delivered; eventNotAwaited); else as completed.
@@ -4152,21 +4152,61 @@ func (m *machine) awaited(t *track) map[uuid.UUID]bool {
 	return awaited
 }
 
+// eventKey is the identity of an event as the recovery API resolves it: its type and number.
+// The API ignores the URN's prefix, and reads a competitor id as a tournament id (it publishes
+// the replay under the canonical "od:" key of the event it resolved), so the spellings of one
+// event have one key.
+type eventKey struct {
+	typ string
+	id  int
+}
+
+// keyOfEvent is the eventKey of an event URN: the prefix is dropped and "competitor" is read as
+// "tournament", the two the API treats as one.
+func keyOfEvent(u types.URN) eventKey {
+	typ := u.Type
+	if typ == competitorEventType {
+		typ = string(types.TournamentEventType)
+	}
+	return eventKey{typ: typ, id: u.ID}
+}
+
+// competitorEventType is the URN type the recovery API resolves as a tournament.
+const competitorEventType = "competitor"
+
+// eventKeysOf is the set of eventKeys of the events a session is bound to.
+func eventKeysOf(events map[types.URN]struct{}) map[eventKey]struct{} {
+	if events == nil {
+		return nil
+	}
+	keys := make(map[eventKey]struct{}, len(events))
+	for u := range events {
+		keys[keyOfEvent(u)] = struct{}{}
+	}
+	return keys
+}
+
 // receivesEvent reports whether the session can receive the messages of the event: a
 // session bound to specific events (the specified-events interest) only those of its events;
 // a session of any other interest receives its producers whole, whatever events it carries.
-// That holds for a session bound to one priority only (hi.* or lo.* keys) too: priority is a
-// property of each message, not of an event, one event's replay can carry messages of both, and
-// it is not known beforehand which a replay will have. So such a session counts as a receiver
-// of every event of its producers, and the recovery completing means its replay was sent for
-// what the session subscribes to, not that it held messages of the session's priority. The
-// specified-events interest differs because its set of events is known up front. It goes by the routing keys bound: prefix, type and id of the event, whichever node the
-// messages are for.
+// That holds for a session bound to one priority only (hi.* or lo.* keys) too. Such a session
+// counts as a receiver of every event of its producers, which is not exact: an odds event
+// recovery replays the open markets as odds_change, high priority, and a stateful one
+// settlements and cancels, low priority, so a session bound to the other priority receives
+// none of its messages. It still takes the snapshot_complete, which has no priority, so a
+// low-priority-only session alone can complete an odds event recovery with nothing delivered,
+// and a lost queue of the one that gets no message fails a recovery the other received whole.
+// Counting a priority-only session as a receiver for the matching kind only is not done here.
+// The specified-events interest differs because its set of events is known up front. The match
+// is on the event as the recovery API resolves it (eventKey): type and number, whatever prefix
+// the URN is written with, a competitor as a tournament. The replay is published under the
+// canonical key of that event, which a subscription bound under another spelling of it does
+// not receive, though its snapshot_complete arrives.
 func (s *session) receivesEvent(event types.URN) bool {
 	if s.interest != types.SpecifiedMatchesOnlyMessageInterest {
 		return true
 	}
-	_, ok := s.events[event]
+	_, ok := s.eventKeys[keyOfEvent(event)]
 	return ok
 }
 
@@ -4688,6 +4728,8 @@ type session struct {
 	// events are the events a session of the specified-events interest is bound to: the only
 	// events whose messages it receives. Of no concern to a session of any other interest.
 	events map[types.URN]struct{}
+	// eventKeys are the same events by eventKey, what receivesEvent matches against.
+	eventKeys map[eventKey]struct{}
 	// openedAt is the reading of the clock the session took as it registered, before its queue
 	// was bound, and registered the reading of each producer's enabled state it took then: what
 	// a lane it gets later, when the machine learns its producer (addTrack), is judged by

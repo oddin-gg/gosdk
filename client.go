@@ -2807,17 +2807,22 @@ type RecoveryHandle = recovery.Handle
 // event: those that receive the producer and are not bound to other
 // events (WithSpecificEvents). With none it is refused with
 // ErrNoEventReceiver, before any request is sent. One whose last
-// receiving subscription closes while it is in flight ends Failed.
+// receiving subscription closes while it is in flight, or while it
+// still waits for a channel, ends Failed at that close: for the drop if a
+// subscription dropped it, else because no receiver is left. The event is
+// matched as the recovery API resolves it: by type and number, whatever
+// the prefix, a competitor as a tournament.
 //
 // A subscription counts as a receiver of every event of the producers it
 // receives, whatever its interest, a priority-only one (high or low priority
-// messages only) included: priority belongs to each message, not to an
-// event, one event's replay can carry messages of both priorities, and it
-// is not known beforehand which it will have. So a Completed recovery means
-// the replay was sent for what the subscriptions subscribe to, not that
-// it held messages of a given subscription's priority. Only a subscription
-// bound to specific events (WithSpecificEvents) is narrowed per event,
-// because its events are known up front.
+// messages only) included. That is not exact: an odds event recovery
+// replays the open markets as high-priority messages only, a stateful one
+// settlements and cancels as low-priority only, so a subscription bound to
+// the other priority takes the snapshot_complete (it has no priority) but
+// none of the replay, and a Completed recovery does not mean a given
+// subscription held messages of it. Only a subscription bound to specific
+// events (WithSpecificEvents) is narrowed per event, because its events are
+// known up front.
 func (c *Client) RecoverEventOdds(ctx context.Context, producerID int, eventID types.URN) (*RecoveryHandle, error) {
 	rmgr, err := c.readyRecoveryManager()
 	if err != nil {

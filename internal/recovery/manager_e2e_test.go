@@ -1013,6 +1013,16 @@ func TestManager_EventRecoveryIsAwaitedOnlyByTheSubscriptionBoundToItsEvent(t *t
 	if h.RequestID() == 0 {
 		t.Fatal("no request id")
 	}
+	eventually(t, "the request", func() bool { return r.hits.eventRecover.Load() == 1 })
+	r.snapshotComplete(s1, liveID, h.RequestID())
+	select {
+	case <-h.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the marker of the subscription bound to the event did not complete its recovery")
+	}
+	if res := h.Result(); res.Status != types.RecoveryStatusCompleted {
+		t.Fatalf("result = %v, %v, want completed", res.Status, res.Err)
+	}
 }
 
 // Only a completed event recovery is told on the stream.
