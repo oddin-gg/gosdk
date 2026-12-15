@@ -52,16 +52,22 @@ type Producer interface {
 	// before the feed opened and never enabled since, has the zero time, a full
 	// snapshot, until that alive, whatever start was set: the SDK cannot place the
 	// disable on the producer's clock before the alive shows that clock. The zero
-	// time also stands while a full snapshot of the producer is owed (one asked
-	// and not completed, or one a session that opened during it missed): a time
-	// would restart without it, and the zero time means that nothing older is
-	// safe to resume from, a full snapshot, until one completes.
+	// time also stands while a gap that needs a full snapshot is outstanding
+	// (one asked and not completed, or one a subscription that opened during it
+	// missed and that has a gap of its own to recover): a time would restart
+	// without it, and the zero time means that nothing older is safe to resume
+	// from, a full snapshot, until one completes. A quiet subscription that
+	// merely opened during a full snapshot, with no gap and not late, keeps a
+	// timed point.
 	//
 	// After Client.Close returns nil the point is safe for a restart: a client
 	// started from it asks no recovery that starts later than the running client
 	// would have asked after handling every fact posted before Close began, and
 	// where the running client could still come to ask a full snapshot for a
-	// subscription that was open at Close, the point is the zero time. A zero
+	// subscription that was open at Close, the point is the zero time: a
+	// subscription that missed a full snapshot and is late or whose producer is
+	// disabled, a subscription the safety net could still reset whose gap would ask
+	// one, and a full snapshot in flight with a late subscription. A zero
 	// that was not needed costs one extra full snapshot after the restart. Close
 	// settles the point before it publishes it: it reads the enabled state of the
 	// producers, handles the events it was already given, and judges what is

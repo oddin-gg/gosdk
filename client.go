@@ -2741,7 +2741,8 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // past for a producer whose window is zero) is rejected: the call returns an error
 // and sets nothing; a restart does not clamp it. The caller decides what to do: the
 // zero time asks a full snapshot, a point inside the window accepts the loss of what
-// lies before it. A point in the future is rejected too.
+// lies before it. A point more than one minute ahead of the clock is rejected;
+// a smaller skew is tolerated.
 func (c *Client) SetProducerRecoveryFromTimestamp(ctx context.Context, id int, t time.Time) error {
 	if err := c.producerManager.SetProducerRecoveryFromTimestamp(ctx, id, t); err != nil {
 		return fmt.Errorf("gosdk: set producer %d recovery-from %s: %w", id, t.Format(time.RFC3339), err)

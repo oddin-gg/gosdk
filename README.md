@@ -424,16 +424,20 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   what it could not ask for), and a gap stays open until a recovery that covers
   it completes. `Producer.TimestampForRecovery()` is that oldest point (or the
   oldest checkpoint when nothing is open): the time a client that restarts
-  resumes from. While a full snapshot is owed for the producer (asked and not
-  completed, or missed by a subscription that opened during it) it is the zero
-  time, a full snapshot: nothing older is safe to resume from until one completes.
+  resumes from. While a gap that needs a full snapshot is outstanding for the producer
+  (asked and not completed, or missed by a subscription that opened during it and
+  has a gap of its own) it is the zero time, a full snapshot: nothing older is safe
+  to resume from until one completes. A quiet subscription that merely opened during
+  a full snapshot, with no gap and not late, keeps a timed point.
   After `Close` returns nil the point is safe to persist: `Close` reads the enabled
   state of the producers, handles every fact the recovery actor was already given
   (within `WithShutdownTimeout`, the deadline moving on with each fact handled), judges
   the late alives still held, and only then publishes the point, so a restart from it
   asks no recovery that starts later than the running client would have, and gets a full
   snapshot (the zero time) where the running client could still come to ask one for a
-  subscription open at `Close`. A needless zero costs one extra full snapshot. With
+  subscription open at `Close`: a subscription that missed a full snapshot and is late or
+  whose producer is disabled, one the safety net could still reset whose gap would ask
+  one, or a full snapshot in flight with a late subscription. A needless zero costs one extra full snapshot. With
   facts left when the budget runs out the point is the zero time for a producer that had
   a full snapshot asked since the client started or whose first recovery is still to
   complete. Not covered: `SetProducerEnabled` calls and connection events after `Close`

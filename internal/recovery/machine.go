@@ -413,10 +413,11 @@ func (m *machine) missedToggle(t *track, l *lane, registered enableReading, read
 }
 
 // sessionClosed removes a session: it leaves the checkpoints and the
-// completions at once, so a recovery that waited only for it completes. Once
-// the feed is closing, which is when the sessions close, it leaves the
-// checkpoints only: a recovery it was waiting for has not completed, and no
-// producer is up for it.
+// completions at once, so a recovery that waited only for it completes. While the
+// feed is closing, which is when the sessions close, it updates the recovery state as
+// the running machine does (a recovery that waited only for it completes or ends, a
+// producer with nothing missing is rearmed and brought up), with the request, status and
+// end notifications suppressed (quietOutbox). The event recoveries are left to close().
 func (m *machine) sessionClosed(id uuid.UUID) {
 	s := m.removeSession(id)
 	if s == nil {
@@ -1090,6 +1091,7 @@ func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) start
 			asked = asked.with(e.retry.after)
 		}
 	}
+	asked = asked.withAll(l.owed)
 	for _, j := range l.jumps {
 		for _, at := range j.asked {
 			if at.IsZero() || at.After(from) {
@@ -1605,6 +1607,11 @@ func (m *machine) reachedBy(t *track, a *active, id uuid.UUID) {
 	for _, e := range t.ended {
 		if e.seq < a.seq && !a.after.After(e.retry.after) {
 			delete(e.undelivered, id)
+		}
+	}
+	if s := m.session(id); s != nil {
+		if l := s.lane(t.id); l != nil {
+			l.owed = slices.DeleteFunc(slices.Clone(l.owed), func(at time.Time) bool { return !a.after.After(at) })
 		}
 	}
 }
@@ -2802,7 +2809,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		// what it sent may still be on its way to a session that dropped it, ahead of the
 		// snapshot_complete of the recovery that replaces it, whatever completed it: it is
 		// remembered as one that ended without reaching that session
-		t.remember(m.endedOf(t, a))
+		m.remember(t, m.endedOf(t, a))
 	}
 	if t.gap != nil && t.gap.seq <= a.covers {
 		t.gap = nil
@@ -3070,7 +3077,7 @@ func (m *machine) ended(t *track, a *active, mono time.Duration, how string, los
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
 	m.out.finished(m.endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID}, a.awaited, a.takenOut))
-	t.remember(m.endedOf(t, a))
+	m.remember(t, m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
 }
 
@@ -3450,6 +3457,9 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 			}
 			if l.disabledSet {
 				consider(l.disabledFrom)
+			}
+			if s.wouldReset {
+				consider(l.resetFrom)
 			}
 		}
 	}
@@ -3943,6 +3953,9 @@ func (m *machine) noteWouldReset(s *session) {
 	s.wouldReset = true
 	for _, l := range s.lanes {
 		l.resetAsksZero = m.netGapAsksZero(s, m.byID[l.producer], l)
+		// where the reset's loseLane would open the lane's gap: it can reach back past the
+		// checkpoint through a completion's jump the lane has not settled
+		l.resetFrom = m.lossStart(s, l)
 	}
 }
 
@@ -4262,9 +4275,15 @@ func (m *machine) underwayFor(t *track) bool {
 // lets one from before it count. A recovery that completes is what brings it up
 // otherwise, whatever the alive that asked for it said.
 func (m *machine) upIfNothingMissing(t *track) {
+	if m.closing {
+		// the state moves as the running machine's does (the backoff is cleared, the producer
+		// is up); what the outside would hear of it is not sent
+		out := m.out
+		m.out = quietOutbox{out}
+		defer func() { m.out = out }()
+	}
 	if t.down &&
 		m.connected &&
-		!m.closing &&
 		t.everRecovered &&
 		t.active == nil &&
 		t.cause != causeProcessingDelay &&
@@ -4767,8 +4786,28 @@ func (m *machine) endedOf(t *track, a *active) ended {
 }
 
 // remember keeps the recovery among the last that ended without reaching every session.
-func (t *track) remember(e ended) {
-	t.ended = remembered(t.ended, e)
+func (m *machine) remember(t *track, e ended) {
+	list := append([]ended{e}, t.ended...)
+	if len(list) > endedRemembered {
+		// the record that goes is the only one of what it did not deliver to a lane that
+		// never saw its marker: the lane keeps what it owes, a full snapshot as missedFull and a
+		// timed start as owed, until a recovery reaches it
+		for _, gone := range list[endedRemembered:] {
+			for id := range gone.undelivered {
+				if s := m.session(id); s != nil {
+					if l := s.lane(t.id); l != nil {
+						if gone.retry.after.IsZero() {
+							l.missedFull = true
+						} else {
+							l.owed = l.owed.with(gone.retry.after)
+						}
+					}
+				}
+			}
+		}
+		list = list[:endedRemembered]
+	}
+	t.ended = list
 }
 
 // rememberEvent keeps the event recovery among the last that ended without
@@ -5061,6 +5100,15 @@ type lane struct {
 	// resetAsksZero says the gap the reset the closing refused (session.wouldReset) would have
 	// opened for the lane asked the zero time, as read when the net came to it.
 	resetAsksZero bool
+	// resetFrom is where the loseLane of that reset would have opened the lane's gap
+	// (lossStart), read with resetAsksZero: the resume point is no later than it.
+	resetFrom time.Time
+	// owed are the starts of the recoveries that ended without reaching the lane, whose record
+	// (ended.undelivered) was forgotten for the later ones (remembered): the lane's queue may
+	// still hold their replay, so a recovery that asks for it again asks from them too
+	// (heldAsked). A recovery that reaches the lane from no later than one of them clears it
+	// (reachedBy).
+	owed starts
 	// jumps are the checkpoints the completions of the lane's recoveries moved, oldest
 	// first, each with when it moved, on the monotonic clock: a delivery taken before a
 	// completion and handled after it, after several perhaps, started from the checkpoint
