@@ -2727,13 +2727,27 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // SetProducerRecoveryFromTimestamp sets the point the first snapshot recovery of
 // the producer starts from, for consumers that persist processed timestamps
 // externally and want recovery to resume from a specific point on next connect.
-// Before Connect the zero time clears a start set earlier (a full snapshot); after
+// Before Connect the zero time clears a start set earlier (the first recovery then has
+// no start of its own, see below); after
 // Connect it does nothing. After Connect, until the producer has completed a first
 // recovery, the start replaces the one set before Connect, earlier or later (a
 // recovery already in flight keeps what it asked for and one more is asked for from
 // the new start); once the producer has a point of its own, an earlier start lowers
 // where the next recovery starts and opens no recovery by itself, and a later one is
 // ignored, with a warning.
+//
+// A nonzero start older than the producer's stateful recovery window is rejected with
+// an error that matches ErrRecoveryStartTooOld (errors.Is). The persisted point is not
+// clamped, so a restart after a downtime longer than the window always meets it. The
+// fallbacks work only before Connect: after it a retry with the zero time returns nil
+// and the first recovery still uses the start set before. A consumer that keeps its
+// own state calls this again with a start just inside the window: now less
+// Producer.StatefulRecoveryWindowInMinutes, plus the SDK's edge margin (one minute, at
+// most a quarter of the window); it still covers a match that closed during the
+// downtime. The zero time clears the start and suits a fresh start only: the first
+// recovery has no start of its own, and with the default settings it recovers only the
+// matches that are not closed or cancelled; when WithInitialSnapshotTime is set it
+// asks that interval back from the producer's time when the subscription opens.
 //
 // The point to persist is Producer.TimestampForRecovery: the oldest time a
 // subscription may still be missing messages from. It does not cover the

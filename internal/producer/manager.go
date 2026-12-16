@@ -67,6 +67,10 @@ func (m *Manager) producer(ctx context.Context, id int) (*data, error) {
 // "manager has no data yet" from "unknown producer id".
 var ErrNotOpened = errors.New("producer manager: not opened (call Open first)")
 
+// ErrRecoveryStartTooOld is returned (wrapped) by SetProducerRecoveryFromTimestamp
+// when a nonzero start is older than the producer's stateful recovery window.
+var ErrRecoveryStartTooOld = errors.New("recovery start older than the stateful recovery window")
+
 // producerCached returns a producer by id WITHOUT triggering a lazy Open.
 // Callers must have ensured Open was called first (recovery hot path
 // guarantees this). Returns ErrNotOpened if Open has not been called yet —
@@ -495,7 +499,7 @@ func (m *Manager) SetProducerRecoveryFromTimestamp(ctx context.Context, id int, 
 		case timestamp.IsZero():
 			break
 		case time.Since(timestamp).Minutes() > float64(maxRequestMinutes):
-			return errors.New("last received message timestamp can not be so long in past")
+			return fmt.Errorf("last received message timestamp can not be so long in past: %w", ErrRecoveryStartTooOld)
 		case time.Until(timestamp) > recoveryFromMaxSkew:
 			// A FUTURE cursor passed the too-old check (time.Since is
 			// negative) and was serialized as the recovery `after`

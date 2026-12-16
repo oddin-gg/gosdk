@@ -490,8 +490,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   own margin to the window's edge, since the recovery after a reset starts there once the
   window has passed the checkpoint.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
-  is the seed of a producer's first recovery, and the zero time clears it (a full
-  snapshot). After `Connect` the zero time does nothing: what was set before it stays
+  is the seed of a producer's first recovery, and the zero time clears it (no start of
+  its own: a full snapshot, or the `WithInitialSnapshotTime` interval back). After `Connect` the zero time does nothing: what was set before it stays
   the seed. Until the producer has completed a first recovery its start is the seed,
   and a value the client sets after `Connect` replaces it, whether it is earlier or
   later (a value the seed already has does nothing; a lane whose queue was lost starts
@@ -504,6 +504,36 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer has a point of its own, an earlier value only lowers where the next
   recovery starts and opens no request, the point it is at does nothing, and a later
   one is ignored, with a WARN.
+- **A start older than the recovery window.** A nonzero start older than the
+  producer's stateful recovery window is rejected with an error that matches
+  `gosdk.ErrRecoveryStartTooOld`. The persisted `TimestampForRecovery()` is not
+  clamped, so a restart after a downtime longer than the window always meets it.
+  The fallbacks work only before `Connect`: after it a retry with the zero time
+  returns nil and changes nothing, and the first recovery still uses the start set
+  before.
+  - A consumer that keeps its own state takes a start just inside the window: the
+    producer's window (`Producer.StatefulRecoveryWindowInMinutes()`) back from now, plus
+    the SDK's edge margin (one minute, at most a quarter of the window). It still covers
+    a match that closed during the downtime.
+  - The zero time suits a fresh start only. It clears the start, so the first recovery
+    has no start of its own: with the default settings it recovers only the matches
+    that are not closed or cancelled, and a match that closed during the downtime gets
+    no result again. With `WithInitialSnapshotTime` set it asks that interval back from
+    the producer's time when the subscription opens.
+
+  ```go
+  // before c.Connect
+  err := c.SetProducerRecoveryFromTimestamp(ctx, id, saved)
+  if errors.Is(err, gosdk.ErrRecoveryStartTooOld) {
+      p, perr := c.Producer(ctx, id)
+      if perr != nil { /* handle */ }
+      window := time.Duration(p.StatefulRecoveryWindowInMinutes()) * time.Minute
+      inside := time.Now().Add(-window + min(time.Minute, window/4)) // just inside the window
+      err = c.SetProducerRecoveryFromTimestamp(ctx, id, inside)
+  }
+  ```
+
+  See [examples/resume/](examples/resume/main.go).
 - **A producer the client disables and enables again.** While the client has a
   producer disabled (`SetProducerEnabled(ctx, id, false)`), every subscription drops
   and acks its messages and alives, and nothing is asked for it. Each subscription
@@ -515,7 +545,7 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   the producer, the producer's clock is not known yet, and the SDK cannot place the
   disable on it: until that alive `TimestampForRecovery()` is the zero time, a full
   snapshot, whatever start the client set (with an initial snapshot interval, the start
-  a cold start asks from, the interval back from the feed's start, or the point itself
+  a cold start asks from, the interval back from the producer's time when the subscription opens, or the point itself
   where that is earlier, also for a producer the SDK learns later), also for a producer disabled before the feed
   opened and never enabled since. When the client enables the producer
   again, every subscription that receives it gets a gap from its disabled start (one
@@ -1081,6 +1111,7 @@ See [examples/](examples/) for working programs:
 - [examples/api_only/](examples/api_only/main.go) — catalog reads without AMQP
 - [examples/recovery/](examples/recovery/main.go) — RecoveryHandle usage
 - [examples/multi_locale/](examples/multi_locale/main.go) — locale fill-in
+- [examples/resume/](examples/resume/main.go) — restore the resume point, with the too-old fallback
 - [examples/replay/](examples/replay/main.go) — replay API
 - [examples/graceful/](examples/graceful/main.go) — clean shutdown
 

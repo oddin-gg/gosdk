@@ -18,3 +18,4 @@ TOKEN=<your-token> ENV=test go run ./examples/basic
 | [multi_locale/](multi_locale/main.go) | Fetching the same entities in several locales; per-locale cache fill-in. |
 | [replay/](replay/main.go) | Replay queue management and playback via `client.Replay()`. |
 | [graceful/](graceful/main.go) | Clean shutdown: drain subscriptions with `sub.Close(ctx)` before `client.Close(ctx)`. |
+| [resume/](resume/main.go) | Resume after a restart: restore a persisted `TimestampForRecovery()` before `Connect`, fall back to a start just inside the window when it is too old, persist the point only after a clean shutdown. |
