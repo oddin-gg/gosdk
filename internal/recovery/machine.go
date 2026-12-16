@@ -598,12 +598,14 @@ func (m *machine) settleAtClose() {
 	// a recovery still in flight ends as the running machine ends one that is given up, with
 	// nothing sent (quietOutbox): the starts the next request would ask are in the state the
 	// point is read from
-	out := m.out
-	m.out = quietOutbox{out}
-	for _, t := range m.tracks {
-		m.giveUp(t, m.mono(), "the client is closing", false)
-	}
-	m.out = out
+	func() {
+		out := m.out
+		m.out = quietOutbox{out}
+		defer func() { m.out = out }()
+		for _, t := range m.tracks {
+			m.giveUp(t, m.mono(), "the client is closing", false)
+		}
+	}()
 	for _, s := range m.sessions {
 		for _, l := range s.lanes {
 			held := l.held
