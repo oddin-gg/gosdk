@@ -155,9 +155,10 @@ const snapshotKeyTemplate = "-.-.-.snapshot_complete.-.-.-."
 //     Subscribe lazy-connects on first call.
 //   - Subscribe(ctx, opts...) returns a *Subscription pumping messages.
 //   - Close(ctx) terminates everything; idempotent. It is ABRUPT for
-//     still-active subscriptions (they are aborted, not drained) — call
-//     Subscription.Close(ctx) on each FIRST for a graceful drain. ctx
-//     caps the wait, not the shutdown work.
+//     still-active subscriptions (they are aborted, not drained; what they
+//     admitted stays readable) and freezes the resume point first, so shut
+//     down with it, not with Subscription.Close on each first. ctx caps the
+//     wait, not the shutdown work.
 //
 // Concurrency: all methods are safe for concurrent use after New returns.
 type Client struct {
@@ -1394,16 +1395,22 @@ func (c *Client) Connect(ctx context.Context) error {
 // Close tears down the client. Idempotent. ctx caps the wait, not the
 // shutdown work itself.
 //
+// Close is the way to shut down with a safe resume point: it freezes the
+// point (Producer.TimestampForRecovery) before it closes the subscriptions,
+// and from then on the point only moves back. Do not close the subscriptions
+// one by one first: each one that closes leaves the point's minimum, and one
+// that is behind (an open gap, a lagging checkpoint, a drain that timed out)
+// can move the point forward past what it missed.
+//
 // Close is ABRUPT for any still-active subscription: it aborts them
 // rather than draining. The in-flight (mid-pipeline) delivery is Nacked
 // / released, and no NEW deliveries are pumped — but messages ALREADY
 // admitted to a subscription's Messages() buffer stay readable until the
 // consumer drains them or stops reading and the channel closes (they
 // were acked on admission; abort discards nothing — only a graceful
-// Subscription.Close that hits its drain deadline discards). To drain
-// the in-flight pipeline too, call Subscription.Close(ctx) on each
-// subscription FIRST and let it complete, THEN call Client.Close;
-// recovery reconciles any gap.
+// Subscription.Close that hits its drain deadline discards). Keep reading
+// Messages() until it closes: what was admitted and not read before the
+// process ends is lost, and the resume point does not cover it.
 //
 //   - On a nil return, shutdown has fully COMPLETED: all subscriptions are
 //     terminated, the long-lived worker goroutines (reconnect loop,

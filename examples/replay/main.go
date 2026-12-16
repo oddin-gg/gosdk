@@ -73,7 +73,9 @@ func main() {
 		log.Fatalf("subscribe: %v", err)
 	}
 
+	consumed := make(chan struct{})
 	go func() {
+		defer close(consumed)
 		// SessionMessage is a tagged union (v2.25): branch on the
 		// embedded EventMessage variants directly.
 		for msg := range sub.Messages() {
@@ -106,13 +108,24 @@ func main() {
 		log.Printf("stop+clear: %v", err)
 	}
 
-	// Drain the subscription BEFORE the deferred client.Close (which is
-	// abrupt for live subscriptions): sub.Close waits until the consumer
-	// goroutine has read every admitted replay message, then Messages()
-	// closes and that goroutine ends.
-	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 10*time.Second)
-	_ = sub.Close(drainCtx)
-	cancelDrain()
+	// A replay subscription has no resume point to protect (it does not take
+	// part in the feed recovery), so drain it gracefully: Close returns once
+	// the consumer has read everything the subscription admitted, and a
+	// delivery still being decoded finishes first. Only then close the client.
+	// A live subscription is shut down with client.Close alone instead; see
+	// examples/graceful.
+	subCtx2, cancelSub2 := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := sub.Close(subCtx2); err != nil {
+		log.Printf("subscription close: %v", err)
+	}
+	cancelSub2()
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = c.Close(closeCtx)
+	cancelClose()
+	select {
+	case <-consumed:
+	case <-time.After(10 * time.Second):
+	}
 }
 
 func parseEnv() types.Environment {

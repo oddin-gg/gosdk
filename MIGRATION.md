@@ -195,29 +195,25 @@ defer func() {
 - Returns `ctx.Err()` if the deadline fires before shutdown completes;
   shutdown still finishes in the background
 
-> ⚠️ **The single most common migration footgun** (NEXT.md §8):
-> consumers that want a graceful drain MUST call `sub.Close(ctx)` on
-> each subscription **before** `client.Close(ctx)`. `sub.Close(ctx)`
-> stops intake, lets the in-flight delivery finish its
-> decode→admit→ack cycle, and waits (up to ctx) until you have read
-> every admitted message; only then close the client:
+> ⚠️ **The single most common migration footgun**: shut down with
+> `client.Close(ctx)` and keep reading `Messages()` until it closes. Do not
+> close the subscriptions one by one first. `client.Close` freezes the resume
+> point (`Producer.TimestampForRecovery`) before it closes the subscriptions; a
+> subscription closed before it leaves the point's minimum, and one that is
+> behind can move the point forward past what it missed. What a subscription
+> admitted stays readable after `client.Close`; what is not read before the
+> process ends is lost, and the point does not cover it.
 >
 > ```go
-> // Graceful shutdown: drain subscriptions first, then close the client.
-> // Fresh bounded ctx PER lifecycle call (see doc.go): if the drain
-> // consumes its budget, client shutdown must not start with an
-> // already-expired deadline.
-> drainCtx, cancelDrain := context.WithTimeout(context.Background(), 30*time.Second)
-> _ = sub.Close(drainCtx)    // one per open subscription
-> cancelDrain()
+> // Fresh bounded ctx per lifecycle call (see doc.go).
 > closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
 > _ = client.Close(closeCtx)
 > cancelClose()
+> select { // bounded wait for the goroutine that ranges over sub.Messages()
+> case <-consumed:
+> case <-time.After(10 * time.Second):
+> }
 > ```
->
-> Calling only `client.Close(ctx)` (fine for the no-subscriptions
-> example above) silently loses the in-flight and undelivered
-> messages a v0.x `feed.Close()` consumer might assume were drained.
 
 ---
 
@@ -263,7 +259,9 @@ sub, err := client.Subscribe(ctx,
 )
 if err != nil { return err }
 
+consumed := make(chan struct{}) // closed when the consumer has read everything
 go func() {
+    defer close(consumed)
     // types.SessionMessage is a tagged union (v2.25 reshape) — the
     // pre-v2 `msg.Message.(type)` switch is gone. Exactly one of the
     // embedded variant fields is non-nil per parsed message.

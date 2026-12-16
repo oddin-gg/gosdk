@@ -60,7 +60,9 @@ func main() {
         log.Fatalf("subscribe: %v", err)
     }
 
+    consumed := make(chan struct{})
     go func() {
+        defer close(consumed)
         // types.SessionMessage is a tagged union — exactly one variant
         // field is non-nil per parsed message.
         for msg := range sub.Messages() {
@@ -77,13 +79,18 @@ func main() {
     signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
     <-sigCh
 
-    // Graceful drain BEFORE the deferred client.Close: client.Close is
-    // abrupt for live subscriptions. sub.Close waits (bounded) until
-    // the consumer goroutine above has read every admitted message —
-    // its Messages() channel then closes, ending the goroutine.
-    drainCtx, cancelDrain := context.WithTimeout(context.Background(), 30*time.Second)
-    _ = sub.Close(drainCtx)
-    cancelDrain()
+    // Shut down with client.Close: it freezes the resume point before it
+    // closes the subscriptions. Do not close the subscriptions one by one
+    // first (see Lifecycle). What the subscription admitted stays readable
+    // after Close, so wait (bounded) for the consumer above to read it:
+    // its Messages() channel closes once the buffer is empty.
+    closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+    _ = client.Close(closeCtx)
+    cancelClose()
+    select {
+    case <-consumed:
+    case <-time.After(10 * time.Second):
+    }
 }
 ```
 
@@ -120,10 +127,30 @@ The full option list is in [config.go](config.go).
   call lazy-connects if `Connect` wasn't called.
 - `client.Close(ctx)` is idempotent. The supplied ctx caps how long the
   caller waits; the shutdown work itself is bounded by
-  `WithShutdownTimeout` (default 5s). For graceful drain, call
-  `sub.Close(drainCtx)` on each subscription **before**
-  `client.Close(ctx)` — `client.Close` is abrupt for active
-  subscriptions.
+  `WithShutdownTimeout` (default 5s). To keep the resume point safe, shut
+  down with `client.Close(ctx)`: it freezes the point before it closes the
+  subscriptions, and from then on the point only moves back, so it does not
+  depend on the order the subscriptions close in. It aborts the
+  subscriptions without draining them; what they admitted stays readable in
+  `Messages()`, so keep reading until the channel closes (a bounded wait for
+  your consumer goroutine after `Close`, as in the example above). What a
+  subscription admitted and you did not read before the process ended is
+  lost, and the point does not cover it.
+- Do not close the subscriptions one by one before `client.Close`. A
+  subscription closed that way leaves the resume point's minimum, so one that
+  is behind at its close (an open gap after a lost queue or a reset, a lagging
+  checkpoint, a drain that timed out) can move `TimestampForRecovery` forward,
+  and a restart from it skips what that subscription still missed. A
+  subscription closed while the client runs also stops counting for the
+  point, and the SDK no longer recovers for it. Closing one is for a
+  subscription you no longer need while the client goes on; it is not a
+  step of the shutdown. If you still want a drain of a subscription before
+  exit (`sub.Close` returns once your consumer has read everything it
+  admitted), the trade-off is that point: a point read after it can be ahead
+  of what that subscription missed, and a point you took before it is no safe
+  substitute either, because a gap that opens later (a queue lost while the
+  drain runs) can still move the point back past it. Track your own
+  processing checkpoint if you need that guarantee.
 
 ### Catalog API
 
@@ -377,7 +404,8 @@ buffer (`WithSubscriptionBuffer`, default 256). Broker prefetch
 can hold unacked in process — not queue depth: a consumer that stops
 reading leaves its exclusive queue accumulating on the broker for as long
 as the subscription stays open, so close a subscription you cannot drain
-rather than stalling it. The queue of a subscription whose setup failed or
+rather than stalling it (it then stops counting for the resume point; see Lifecycle).
+The queue of a subscription whose setup failed or
 was cancelled after the declare is removed by the broker once it stayed
 unused for 10 minutes (`x-expires`; a broker policy with a shorter
 `expires` applies the lower value); a live subscription's queue has a
@@ -430,9 +458,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   oldest checkpoint when nothing is open): the time a client that restarts
   resumes from. The SDK acks a message when it enters the subscription's buffer
   (`WithSubscriptionBuffer`, default 256), and the point counts it from then on,
-  read or not. After a clean close in which the subscriptions were drained,
-  resuming from the point misses nothing. When the process ends without draining,
-  the messages still in a subscription's buffer are lost, up to the buffer's size
+  read or not. After a `client.Close` whose consumers read what the subscriptions
+  had admitted, resuming from the point misses nothing; subscriptions closed one
+  by one before it can move the point forward past what one of them missed (see
+  Lifecycle). When the process ends before the consumer has read the buffer, the
+  messages still in a subscription's buffer are lost, up to the buffer's size
   per subscription, and the point does not cover them: they lie before it (see
   Delivery guarantees).
 - **The producer's now a point is placed at.** A checkpoint, the point a completed
