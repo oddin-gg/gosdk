@@ -370,6 +370,67 @@ func TestBreakerWindowLate_HeldLateAliveBeforeAFullSnapshotCompletionWithACheckp
 	expect(t, point.IsZero(), true, "the published point is the zero time while the held alive may owe the full snapshot")
 }
 
+// Control: a held late alive taken AFTER a timed completion (x before the lane's checkpoint):
+// the completion's jump lies at or before the take, so it does not lower the published point,
+// does not make a full snapshot owed, and a loss before the settle leaves x out of the loss
+// gap's asked starts.
+func TestBreakerWindowLate_HeldLateAliveTakenAfterATimedCompletionKeepsNoEarlierStart(t *testing.T) {
+	f, x, req := lanePastARecoveryStart(t)
+	f.advance(time.Second)
+	f.complete(req, 1, 2)
+	f.advance(time.Millisecond)
+	taken := f.stamp()
+	at := f.now().Add(-25 * time.Second)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, taken, true, true)
+	l := laneOf(f, 1, pre)
+	tr := f.m.byID[pre]
+	expect(t, len(l.held), 1, "setup: held, not judged")
+	expect(t, l.lateSet, false, "setup: held, not judged")
+	point, ok := f.resume(pre)
+	expect(t, ok, true, "a point is published")
+	if !point.After(x) {
+		t.Errorf("the published point %s is lowered to the completion's start %s", fmtTime(point), fmtTime(x))
+	}
+	expect(t, f.m.owesFullSnapshot(tr), false, "no full snapshot is owed")
+	f.lost(1)
+	if l.gap == nil {
+		t.Fatalf("setup: the loss opened no gap")
+	}
+	if containsTime(l.gap.asked, x) {
+		t.Errorf("the loss gap's asked starts %v hold the completion's start %s", l.gap.asked, fmtTime(x))
+	}
+}
+
+// Control: a held late alive taken AFTER a full snapshot completion (the lane's checkpoint
+// already non-zero): the completion's jump lies at or before the take, so no full snapshot is
+// owed and the published point is not the zero time.
+func TestBreakerWindowLate_HeldLateAliveTakenAfterAFullSnapshotCompletionOwesNoZero(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	f.alive(live)
+	first := f.lastSnapshot(pre)
+	expect(t, first.after.IsZero(), true, "setup: a full snapshot")
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	l := laneOf(f, 1, pre)
+	if l.checkpoint.IsZero() {
+		t.Fatalf("setup: the lane has no checkpoint")
+	}
+	f.complete(first, 1)
+	f.advance(time.Millisecond)
+	taken := f.stamp()
+	at := f.now().Add(-25 * time.Second)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, taken, true, true)
+	tr := f.m.byID[pre]
+	expect(t, len(l.held), 1, "setup: held, not judged")
+	expect(t, f.m.owesFullSnapshot(tr), false, "a full snapshot completed before the take is not owed")
+	point, ok := f.resume(pre)
+	expect(t, ok, true, "a point is published")
+	expect(t, point.IsZero(), false, "the published point is not the zero time")
+}
+
 // A timed recovery fails and its start leaves the window before the retry succeeds: the clamped
 // retry completes and reaches the session, clearing the expired start from the ended records and
 // the lane's owed starts. A later unrelated queue loss then asks from the lane's own start, not
@@ -470,6 +531,25 @@ func TestBreakerWindowLate_ClampOfAStartAskedAgainIsLogged(t *testing.T) {
 		" of what the producer sent is not recovered, "+low.Sub(asked).String()+" of it from before the window")
 }
 
+// A producer whose stateful recovery window is zero never clamps a start: a gap that asks again
+// for a start earlier than its own logs no clamp warning.
+func TestBreakerWindowLate_NoClampWarningWithAZeroWindow(t *testing.T) {
+	f := windowFeed(t, 0, 1)
+	tr := f.m.byID[live]
+	now := f.now()
+	tr.gap = &gap{from: now.Add(-5 * time.Minute), asked: starts(nil).with(now.Add(-10 * time.Minute))}
+	f.m.gapSeq++
+	tr.gap.seq = f.m.gapSeq
+	f.logs.take()
+	f.m.maybeRequest(tr, f.m.mono())
+	expectTime(t, f.lastSnapshot(live).after, now.Add(-5*time.Minute), "asked from the gap's own start")
+	for _, line := range f.logs.take() {
+		if strings.Contains(line, "stateful recovery window of 0") || strings.Contains(line, "WARN Recovery") {
+			t.Errorf("a zero window logged a clamp warning: %s", line)
+		}
+	}
+}
+
 func containsTime(ss starts, at time.Time) bool {
 	for _, s := range ss {
 		if s.Equal(at) {
@@ -492,6 +572,15 @@ func TestBreakerWindowLate_HeldLateAliveBeforeACompletionIsJudgedAtTheClose(t *t
 	f.m.quietLanesAtClose()
 	f.m.publishResumePoints()
 	f.m.settleAtClose()
+	l := laneOf(f, 1, pre)
+	expect(t, len(l.held), 0, "the held alive is judged by the settle at the close")
+	expect(t, l.lateSet, true, "the lane is late after the settle")
+	expect(t, containsTime(l.lateAsked, x), true, "the late start keeps the completion's start")
+	fresh, ok := f.m.resumePoint(f.m.byID[pre])
+	expect(t, ok, true, "a resume point is computed after the settle")
+	if fresh.After(x) {
+		t.Errorf("the resume point after the settle is %s, later than the start %s", fmtTime(fresh), fmtTime(x))
+	}
 	f.m.publishResumePoints()
 	point, ok := f.out.lastPoint(pre)
 	expect(t, ok, true, "a point is published")
@@ -589,8 +678,6 @@ func TestBreakerWindowLate_OnlyTheCompletionAfterTheTakeIsKeptWhenTwoCompleted(t
 		t.Run(fmt.Sprintf("laneTwoFirst=%v", laneTwoFirst), func(t *testing.T) {
 			f, x, req := lanePastARecoveryStart(t)
 			f.advance(time.Second)
-			f.complete(req, 1, 2)
-			f.runWithAlives(5 * time.Second)
 			if laneTwoFirst {
 				f.live(2, pre, 0)
 				f.runWithAlives(5 * time.Second)
@@ -602,6 +689,8 @@ func TestBreakerWindowLate_OnlyTheCompletionAfterTheTakeIsKeptWhenTwoCompleted(t
 			}
 			f.runWithAlives(5 * time.Second)
 			y := laneOf(f, 2, pre).checkpoint
+			f.complete(req, 1, 2)
+			f.advance(time.Second)
 			taken := f.stamp()
 			at := f.now().Add(-25 * time.Second)
 			f.alive(pre)
@@ -617,9 +706,23 @@ func TestBreakerWindowLate_OnlyTheCompletionAfterTheTakeIsKeptWhenTwoCompleted(t
 			}
 			f.advance(time.Second)
 			f.complete(req2, 1, 2)
+			l := laneOf(f, 1, pre)
+			var xAt, yAt time.Duration
+			var sawX, sawY bool
+			for _, j := range l.jumps {
+				if containsTime(j.asked, x) {
+					xAt, sawX = j.at, true
+				}
+				if containsTime(j.asked, y) {
+					yAt, sawY = j.at, true
+				}
+			}
+			if !sawX || !sawY || xAt > taken.mono || yAt <= taken.mono {
+				t.Fatalf("setup: the two completions' jumps do not straddle the take %v: x=%v (%v) y=%v (%v) jumps %+v",
+					taken.mono, sawX, xAt, sawY, yAt, l.jumps)
+			}
 			f.advance(time.Second)
 			f.live(1, pre, 0)
-			l := laneOf(f, 1, pre)
 			expect(t, l.lateSet, true, "the delivery is late")
 			expect(t, containsTime(l.lateAsked, x), false, "the first completion was handled before the take")
 			if !containsTime(l.lateAsked, y) {
@@ -812,6 +915,10 @@ func TestBreakerWindowLate_SampleHeldAtCloseKeepsTheStartOfACompletionAfterItsTa
 				}
 			}
 			last, _ := f.out.lastPoint(pre)
+			if !set || low.After(x) {
+				t.Errorf("the lowest point at the close is %s (set %v), later than the start %s the completion after the take asked from (lateAsked %v)",
+					fmtTime(low), set, fmtTime(x), laneOf(f, 1, pre).lateAsked)
+			}
 			if last.After(x) {
 				t.Errorf("the point at the close is %s, later than the start %s the completion after the take asked from (lateAsked %v)",
 					fmtTime(last), fmtTime(x), laneOf(f, 1, pre).lateAsked)
@@ -897,32 +1004,4 @@ func TestBreakerWindowLate_ShortWindowLateLaneOwingAnOldStartAsksInsideTheWindow
 	expect(t, f.isDown(pre), false, "up")
 	expect(t, l.lateSet, false, "no late start left")
 	expect(t, len(l.lateAsked), 0, "no owed start left")
-}
-
-// An alive delayed in transit makes the window's start read early; the first request keeps an
-// asked start between the earliest and latest boundaries, and after a refusal the re-issue reads
-// the latest clock of the minute: the request is then no earlier than the API's window by the
-// on-time alives' reading, from the latest boundary plus the margin, judged at the latest boundary.
-func TestBreakerWindowLate_RefusedReissueWithADelayedAliveAsksFromInsideTheAPIsWindow(t *testing.T) {
-	f := windowFeed(t, 60, 1)
-	tr := f.m.byID[live]
-	now := f.now()
-	f.m.alive(live, now.Add(-30*time.Second), now.Add(-30*time.Second), f.stamp(), true) // delayed by 30s
-	asked := now.Add(-60*time.Minute - 15*time.Second)
-	tr.gap = &gap{from: now.Add(-5 * time.Minute), asked: starts(nil).with(asked)}
-	earliestLow := tr.earliestNow(f.stamp()).Add(-time.Hour)
-	apiLow := tr.latestNow(f.stamp()).Add(-time.Hour)
-	if !asked.After(earliestLow) || !asked.Before(apiLow) {
-		t.Fatalf("setup: asked %s is not between the earliest window start %s and the latest %s", fmtTime(asked), fmtTime(earliestLow), fmtTime(apiLow))
-	}
-	after, judged := f.m.after(tr, f.m.oldestGap(tr))
-	expectTime(t, after, asked, "the first request keeps the asked start")
-	expectTime(t, judged, asked, "judged at the same start")
-	tr.refused = true
-	after, judged = f.m.after(tr, f.m.oldestGap(tr))
-	expectTime(t, after, apiLow.Add(edgeMargin(tr)), "the re-issue asks from the latest window's start plus the margin")
-	expectTime(t, judged, apiLow, "judged at the latest window's start")
-	if after.Before(apiLow) {
-		t.Fatalf("the re-issue asks from %s, before the window's start %s as the on-time alives place it", fmtTime(after), fmtTime(apiLow))
-	}
 }

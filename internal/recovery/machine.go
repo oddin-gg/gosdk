@@ -1669,7 +1669,7 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 // asked from before the window it judged (netAfter): what lay before it can no longer be
 // asked for, and keeping it owed would clamp every later recovery of the lane to the edge.
 func (m *machine) reachedBy(t *track, a *active, id uuid.UUID) {
-	clamped := a.after.After(a.netAfter)
+	clamped := a.beforeWindow
 	for _, e := range t.ended {
 		if e.seq < a.seq && (!a.after.After(e.retry.after) || clamped && !e.retry.after.IsZero() && e.retry.after.Before(a.netAfter)) {
 			delete(e.undelivered, id)
@@ -2089,22 +2089,23 @@ func (m *machine) request(t *track, mono time.Duration) {
 	}
 	now := m.clock.Now()
 	gapStart := m.oldestGap(t)
-	after, judged := m.after(t, gapStart)
+	after, judged, beforeWindow := m.afterClamp(t, gapStart)
 	requestID := m.newRequestID()
 	a := &active{
-		requestID:   requestID,
-		after:       after,
-		from:        gapStart,
-		netAfter:    judged,
-		issuedWall:  now.wall,
-		issuedMono:  mono,
-		seq:         m.nextSeq(),
-		requestedAt: t.producerNow(now),
-		asOf:        t.pointNow(now),
-		covers:      m.gapSeq,
-		awaited:     m.awaited(t),
-		seen:        make(map[uuid.UUID]bool),
-		heardAt:     mono,
+		requestID:    requestID,
+		after:        after,
+		from:         gapStart,
+		netAfter:     judged,
+		beforeWindow: beforeWindow,
+		issuedWall:   now.wall,
+		issuedMono:   mono,
+		seq:          m.nextSeq(),
+		requestedAt:  t.producerNow(now),
+		asOf:         t.pointNow(now),
+		covers:       m.gapSeq,
+		awaited:      m.awaited(t),
+		seen:         make(map[uuid.UUID]bool),
+		heardAt:      mono,
 	}
 	a.earlier = m.earlierThanCheckpoints(t, a)
 	for _, s := range m.sessions {
@@ -2126,7 +2127,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 	}
 	m.log.Infof("Recovery %d of producer %d %s", requestID, t.id, fromWhere(after))
 	effective := m.oldestAskedGap(t, gapStart)
-	if after.After(gapStart) || effective.Before(judged) {
+	if after.After(gapStart) || beforeWindow {
 		m.clamped(t, requestID, effective, judged, after)
 	}
 	m.out.request(snapshotRequest{
@@ -2524,13 +2525,21 @@ func (m *machine) oldestAskedGap(t *track, oldestGap time.Time) time.Time {
 // the safety net judges the recovery's start by (netAfter), so the margin makes none of its
 // checks less cautious.
 func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time) {
+	after, judged, _ = m.afterClamp(t, oldestGap)
+	return after, judged
+}
+
+// afterClamp is after, and beforeWindow says the effective start (oldestAskedGap) lay before
+// the window the request was clamped to (judged, netAfter), even when the start selected
+// equals the window's start (earliestInWindow).
+func (m *machine) afterClamp(t *track, oldestGap time.Time) (after, judged time.Time, beforeWindow bool) {
 	if m.asksFullSnapshot(t) {
-		return time.Time{}, time.Time{}
+		return time.Time{}, time.Time{}, false
 	}
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 || oldestGap.IsZero() {
 		after = m.capped(t, oldestGap)
-		return after, after
+		return after, after, false
 	}
 	now := m.clock.Now()
 	low := t.earliestNow(now).Add(-window)
@@ -2548,7 +2557,7 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 			oldestGap = at
 		}
 		after = m.capped(t, oldestGap)
-		return after, after
+		return after, after, false
 	}
 	after = low.Add(edgeMargin(t))
 	if at, ok := m.earliestInWindow(t, low); ok {
@@ -2559,7 +2568,7 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		// window (oldestAskedGap), and to the earliest start still inside it otherwise
 		after = earlierOf(after, at)
 	}
-	return after, low
+	return after, low, true
 }
 
 // asksFullSnapshot says a gap of the producer, its own, the rewind's or a lane's, asks for a
@@ -5704,6 +5713,11 @@ type active struct {
 	// clamped, the gap's start otherwise: what the safety net judges the start by
 	// (earlierThanCheckpoints, askedFromTheWindowEdge), as cautious as without the margin.
 	netAfter time.Time
+	// beforeWindow says the recovery's effective start (oldestAskedGap) lay before the
+	// producer's stateful recovery window when it was issued, so the request was clamped to
+	// the window's edge (netAfter), even when the start it asks from equals the window's
+	// start (earliestInWindow): reachedBy retires the timed starts before netAfter then.
+	beforeWindow bool
 	// issuedWall is when it was asked for by the SDK's wall clock: what the
 	// recovery info publishes; issuedMono, on the monotonic clock: what its
 	// deadlines count from.

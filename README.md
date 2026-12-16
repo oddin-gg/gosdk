@@ -953,14 +953,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   `SetProducerRecoveryFromTimestamp` does not accept such a point: it returns an error and sets
   nothing, so the caller decides, the zero time for a full snapshot, or a point inside the window
   and the loss of what lies before it. That is a limit of a point past the window, not a loss of
-  messages inside it, with one exception: a gap older than the window is requested from the
-  window's start plus the edge margin (a minute, at most a quarter of the window; see the
-  producer clock above), unless a start still inside the window makes the request earlier, so
-  the messages within that margin of the window's start can be lost. A gap that began inside
-  the window and asks again for a recovery that began before it, once that earlier start has
-  left the window, is requested the same way, from the window's start plus the edge margin (or
-  the earliest start still inside the window, if earlier), as any start before the window is,
-  so what the window still holds of that earlier recovery is repeated.
+  messages inside it, but for the edge margin: a request clamped to the window's start skips the
+  messages in the margin after it (one minute, at most a quarter of the window). A gap that began
+  inside the window and asks again for a recovery that began before it, once that earlier start
+  has left the window, is requested from the window's start plus the edge margin (or the earliest
+  start still inside the window, if earlier), as any start before the window is, so what the
+  window still holds of that earlier recovery past the margin is repeated.
   A genuine late start that the safety net's gap took in, when the net asks before a reset,
   keeps the producer down, is covered by the net's recovery if that completes, and is the
   subscription's late start again if the reset is not made and nothing covers it, asked for

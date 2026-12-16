@@ -135,6 +135,58 @@ func TestReachedBy_ClampedRecoveryClearsOnlyStartsBeforeTheWindowEdge(t *testing
 	}
 }
 
+// A clamped recovery whose earliest inside start equals the window's start asks from that
+// start (after == netAfter): its effective start still lay before the window, so reachedBy
+// retires the expired timed starts from both stores.
+func TestReachedBy_ClampToAnInsideStartAtTheWindowStartRetiresExpiredStarts(t *testing.T) {
+	f := windowFeed(t, 60, 1)
+	tr := f.m.byID[live]
+	low := lowOf(f, live)
+	expired := low.Add(-time.Minute)
+	tr.gap = &gap{from: low, asked: starts(nil).with(expired)}
+	f.m.gapSeq++
+	tr.gap.seq = f.m.gapSeq
+	f.m.maybeRequest(tr, f.m.mono())
+	a := tr.active
+	if a == nil || !a.after.Equal(a.netAfter) || !a.after.Equal(low) || !a.beforeWindow {
+		t.Fatalf("setup: no clamped recovery at the window's start: %+v", a)
+	}
+	id := sid(1)
+	tr.ended = []ended{{requestID: 1, seq: 1, retry: retryRange{after: expired}, undelivered: map[uuid.UUID]bool{id: true}}}
+	ln := laneOf(f, 1, live)
+	ln.owed = starts(nil).with(expired)
+	f.m.reachedBy(tr, a, id)
+	if tr.ended[0].undelivered[id] {
+		t.Errorf("the expired start is still undelivered after a recovery clamped to the window's start")
+	}
+	if containsTime(ln.owed, expired) {
+		t.Errorf("the expired start is still owed after a recovery clamped to the window's start: %v", ln.owed)
+	}
+}
+
+// Control: an unclamped recovery with a real netAfter equal to after keeps an earlier timed
+// start in ended.undelivered and lane.owed: only a recovery clamped to the window retires
+// starts before netAfter.
+func TestReachedBy_UnclampedRecoveryKeepsEarlierTimedStarts(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	tr := f.m.byID[live]
+	id := sid(1)
+	after := time.UnixMilli(2000)
+	earlier := after.Add(-time.Minute)
+	tr.ended = []ended{{requestID: 1, seq: 1, retry: retryRange{after: earlier}, undelivered: map[uuid.UUID]bool{id: true}}}
+	ln := laneOf(f, 1, live)
+	ln.owed = starts(nil).with(earlier)
+	f.m.reachedBy(tr, &active{seq: 2, after: after, netAfter: after}, id)
+	if !tr.ended[0].undelivered[id] {
+		t.Errorf("an unclamped recovery cleared the earlier timed start from ended.undelivered")
+	}
+	if !containsTime(ln.owed, earlier) {
+		t.Errorf("an unclamped recovery cleared the earlier timed start from lane.owed: %v", ln.owed)
+	}
+}
+
 // timedRecoveryWaitingOnlyForSession1 is two sessions, session 2 having missed a full snapshot of
 // the prematch producer; a timed recovery of the live producer is in flight, settled for session
 // 2 and waiting only for session 1.
