@@ -86,8 +86,10 @@ var (
 	// event recovery replays high-priority messages only and a stateful
 	// one low-priority only: a subscription bound to the other priority
 	// takes the snapshot_complete, which has no priority, but none of the
-	// replay. The event is matched as the recovery API resolves it: by
-	// type and number, whatever the prefix, a competitor as a tournament.
+	// replay. The requested event is resolved to its canonical replay key
+	// (prefix "od", a competitor as a tournament, the same number), and
+	// a specified-events subscription counts only if it is bound literally
+	// to that key.
 	ErrNoEventReceiver = recovery.ErrNoEventReceiver
 
 	// ErrItemNotFound is the "definitive absence" sentinel on catalog /

@@ -2809,9 +2809,13 @@ type RecoveryHandle = recovery.Handle
 // ErrNoEventReceiver, before any request is sent. One whose last
 // receiving subscription closes while it is in flight, or while it
 // still waits for a channel, ends Failed at that close: for the drop if a
-// subscription dropped it, else because no receiver is left. The event is
-// matched as the recovery API resolves it: by type and number, whatever
-// the prefix, a competitor as a tournament.
+// subscription dropped it, else because no receiver is left. That is
+// unless a receiving subscription already took the recovery's
+// snapshot_complete and settled through it before closing, in which case
+// the recovery completes instead. The requested event is resolved to its
+// canonical replay key (prefix "od", a competitor as a tournament, the
+// same number), and a specified-events subscription counts only if it is
+// bound literally to that key.
 //
 // A subscription counts as a receiver of every event of the producers it
 // receives, whatever its interest, a priority-only one (high or low priority

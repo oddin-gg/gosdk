@@ -198,6 +198,43 @@ func TestEventReceivers_EventIsMatchedByCanonicalKeyAgainstLiteralBinding(t *tes
 	}
 }
 
+// A subscription bound to the same type and number under another prefix is no receiver of
+// the canonical key: the binding is literal.
+func TestEventReceivers_PrefixOnlyDifferenceIsNoReceiver(t *testing.T) {
+	f := newFeed(t)
+	f.openBound(1, specified, map[types.URN]struct{}{{Prefix: "xx", Type: "tournament", ID: 7}: {}})
+	f.startFeed()
+	if _, err := f.m.recoverEvent(live, types.URN{Prefix: "od", Type: "tournament", ID: 7}, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("bound xx:tournament:7, asked od:tournament:7: err = %v, want ErrNoEventReceiver", err)
+	}
+	expect(t, len(f.eventsAsked()), 0, "requests sent")
+}
+
+// A subscription bound to od:competitor:7 is no receiver of od:tournament:7: the requested
+// key is canonical, the binding literal.
+func TestEventReceivers_CompetitorBindingIsNoReceiverForTournamentRequest(t *testing.T) {
+	f := newFeed(t)
+	f.openBound(1, specified, map[types.URN]struct{}{{Prefix: "od", Type: "competitor", ID: 7}: {}})
+	f.startFeed()
+	if _, err := f.m.recoverEvent(live, types.URN{Prefix: "od", Type: "tournament", ID: 7}, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("bound od:competitor:7, asked od:tournament:7: err = %v, want ErrNoEventReceiver", err)
+	}
+	expect(t, len(f.eventsAsked()), 0, "requests sent")
+}
+
+// An alias-bound session beside a canonically bound one: only the canonical one is awaited.
+func TestEventReceivers_OnlyTheCanonicallyBoundSessionIsAwaited(t *testing.T) {
+	f := newFeed(t)
+	f.openBound(1, specified, map[types.URN]struct{}{{Prefix: "xx", Type: "competitor", ID: 7}: {}})
+	f.openBound(2, specified, map[types.URN]struct{}{{Prefix: "od", Type: "tournament", ID: 7}: {}})
+	f.startFeed()
+	id, err := f.m.recoverEvent(live, types.URN{Prefix: "od", Type: "tournament", ID: 7}, false)
+	if err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+	f.expectAwaited(id, 2)
+}
+
 // (d) a match subscription and request under the same canonical key are unchanged.
 func TestEventReceivers_MatchEventUnchanged(t *testing.T) {
 	f := newFeed(t)
