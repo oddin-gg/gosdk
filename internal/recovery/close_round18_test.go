@@ -164,6 +164,57 @@ func TestReachedBy_ClampToAnInsideStartAtTheWindowStartRetiresExpiredStarts(t *t
 	}
 }
 
+// A recovery clamped exactly to the window's start (an expired asked start forces the clamp,
+// earliestInWindow == low, so after == netAfter) completes for a lane whose previous checkpoint
+// predates low: its completion's jump is clamped, so the lane's first delivery after it, late,
+// keeps the old checkpoint and the start asked (low), and the published point does not skip
+// past the replay.
+func TestBreakerWindowLate_CompletionClampedExactlyToTheWindowStartKeepsItsStartForALateDelivery(t *testing.T) {
+	f := windowFeed(t, 60, 1)
+	f.advance(10 * time.Millisecond)
+	tr := f.m.byID[live]
+	low := lowOf(f, live)
+	expired := low.Add(-time.Minute)
+	old := low.Add(-2 * time.Minute)
+	l := laneOf(f, 1, live)
+	l.checkpoint = old
+	tr.gap = &gap{from: low, asked: starts(nil).with(expired)}
+	f.m.gapSeq++
+	tr.gap.seq = f.m.gapSeq
+	f.m.maybeRequest(tr, f.m.mono())
+	a := tr.active
+	if a == nil || !a.after.Equal(a.netAfter) || !a.after.Equal(low) || !a.beforeWindow {
+		t.Fatalf("setup: no clamped recovery at the window's start: %+v", a)
+	}
+	req := f.lastSnapshot(live)
+	f.complete(req, 1)
+	if len(l.jumps) != 1 || !l.jumps[0].clamped || !l.jumps[0].from.Equal(old) || !containsTime(l.jumps[0].asked, low) {
+		t.Fatalf("the completion's jump is %+v, want a clamped one from %s asking %s", l.jumps, fmtTime(old), fmtTime(low))
+	}
+	jumped := l.jumpedBy(f.stamp().mono)
+	if !jumped.set || !jumped.from.Equal(old) || !containsTime(jumped.asked, low) {
+		t.Fatalf("jumpedBy returned %+v, want from %s and asked %s", jumped, fmtTime(old), fmtTime(low))
+	}
+	f.advance(time.Second)
+	f.live(1, live, 25*time.Second)
+	if !l.lateSet {
+		t.Fatalf("setup: the first delivery after the completion is not late")
+	}
+	if l.lateFrom.After(low) {
+		t.Errorf("the late start is %s, past the completion's start %s", fmtTime(l.lateFrom), fmtTime(low))
+	}
+	if !containsTime(l.lateAsked, low) {
+		t.Errorf("the late start's asked starts %v miss the completion's start %s", l.lateAsked, fmtTime(low))
+	}
+	point, ok := f.resume(live)
+	if !ok {
+		t.Fatalf("no point is published")
+	}
+	if point.After(low) {
+		t.Errorf("the published point %s is past the completion's start %s", fmtTime(point), fmtTime(low))
+	}
+}
+
 // Control: an unclamped recovery with a real netAfter equal to after keeps an earlier timed
 // start in ended.undelivered and lane.owed: only a recovery clamped to the window retires
 // starts before netAfter.

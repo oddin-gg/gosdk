@@ -2982,7 +2982,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 				l.missedFull = false
 			}
 			// the snapshot is as of the request, and what came after was in the queue before it
-			l.jump(mono, a.after, a.after.After(a.netAfter))
+			l.jump(mono, a.after, a.beforeWindow || a.after.After(a.netAfter))
 			l.checkpoint = laterOf(l.checkpoint, a.asOf)
 		}
 	}
@@ -3219,7 +3219,7 @@ const (
 func (m *machine) jumpOverUnfinished(t *track, a *active, mono time.Duration) {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && a.seen[s.id] {
-			l.jump(mono, a.after, a.after.After(a.netAfter))
+			l.jump(mono, a.after, a.beforeWindow || a.after.After(a.netAfter))
 		}
 	}
 }

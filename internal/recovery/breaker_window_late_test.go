@@ -371,10 +371,10 @@ func TestBreakerWindowLate_HeldLateAliveBeforeAFullSnapshotCompletionWithACheckp
 }
 
 // Control: a held late alive taken AFTER a timed completion (x before the lane's checkpoint):
-// the completion's jump lies at or before the take, so it does not lower the published point,
-// does not make a full snapshot owed, and a loss before the settle leaves x out of the loss
-// gap's asked starts.
-func TestBreakerWindowLate_HeldLateAliveTakenAfterATimedCompletionKeepsNoEarlierStart(t *testing.T) {
+// the completion's jump lies at or before the take, so it does not lower the published point
+// and does not make a full snapshot owed; a loss before the settle keeps x in the loss gap's
+// asked starts until a take after the completion prunes the jump.
+func TestBreakerWindowLate_HeldLateAliveTakenAfterATimedCompletionKeepsXInTheLossGapUntilATake(t *testing.T) {
 	f, x, req := lanePastARecoveryStart(t)
 	f.advance(time.Second)
 	f.complete(req, 1, 2)
@@ -400,6 +400,55 @@ func TestBreakerWindowLate_HeldLateAliveTakenAfterATimedCompletionKeepsNoEarlier
 	// take: a delivery taken before it may still wait among the samples (a repeat, never a skip)
 	if !containsTime(l.gap.asked, x) {
 		t.Errorf("the loss gap's asked starts %v miss the completion's start %s", l.gap.asked, fmtTime(x))
+	}
+}
+
+// resetAsked before a queue loss keeps the start of a timed completion whose start precedes the
+// lane's checkpoint only when the completion was handled after the held alive's take: the loss
+// gap may still hold its replay then, while one at or before the take was handled before it.
+func TestBreakerWindowLate_ResetAskedKeepsACompletionAfterAHeldAliveTakeOnly(t *testing.T) {
+	cases := []struct {
+		name      string
+		afterTake bool
+		beforeBy  time.Duration
+	}{
+		{"after the take", true, 0},
+		{"at the take", false, 0},
+		{"before the take", false, time.Millisecond},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, x, req := lanePastARecoveryStart(t)
+			l := laneOf(f, 1, pre)
+			if !l.checkpoint.After(x) {
+				t.Fatalf("setup: the checkpoint %s is not after the recovery's start %s", fmtTime(l.checkpoint), fmtTime(x))
+			}
+			at := f.now().Add(-25 * time.Second)
+			take := func() {
+				taken := f.stamp()
+				f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, taken, true, true)
+			}
+			if c.afterTake {
+				take()
+				f.advance(time.Second)
+				f.complete(req, 1, 2)
+			} else {
+				f.advance(time.Second)
+				f.complete(req, 1, 2)
+				if c.beforeBy > 0 {
+					f.advance(c.beforeBy)
+				}
+				at = f.now().Add(-25 * time.Second)
+				take()
+			}
+			if len(l.held) != 1 {
+				t.Fatalf("setup: the late alive is not held: %+v", l.held)
+			}
+			asked := f.m.resetAsked(f.m.byID[pre], f.m.session(sid(1)), l)
+			if got := containsTime(asked, x); got != c.afterTake {
+				t.Errorf("resetAsked starts %v contain the completion's start %s = %v, want %v", asked, fmtTime(x), got, c.afterTake)
+			}
+		})
 	}
 }
 
