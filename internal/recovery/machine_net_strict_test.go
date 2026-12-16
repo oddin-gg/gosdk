@@ -873,8 +873,9 @@ func TestNet_GapOpenedBeforeAnAcceptanceBySiblingsSnapshotCompleteCancelsTheRese
 // keep the session lagging: the checkpoint alone starts the net, which asks. The
 // recovery it asks for starts at the rewind, near the window's edge, so the last
 // acceptance makes no reset: the recoveries finish on the queue as it is, which
-// clears the rewind, and a later episode of the session is reset as usual.
-func TestNet_RewindInsideTheWindowMarginIsAskedButNotResetAndAFollowingEpisodeIs(t *testing.T) {
+// clears the rewind. The lane stays late and owes the rewind's start, so a later episode,
+// once that start has left the window, asks from the edge and is not reset either.
+func TestNet_RewindInsideTheWindowMarginIsAskedButNotResetAndALaterEpisodeAsksFromTheEdge(t *testing.T) {
 	f := upNetWithWindow(t, 60)
 	f.runFor(40 * time.Minute)
 	cp, _ := f.checkpoint(1, pre)
@@ -904,14 +905,24 @@ func TestNet_RewindInsideTheWindowMarginIsAskedButNotResetAndAFollowingEpisodeIs
 	expect(t, f.m.byID[pre].rewind == nil, true, "the rewind pending")
 	expect(t, f.m.byID[pre].active == nil && f.m.byID[live].active == nil, true, "recoveries in flight")
 
-	// a later episode is reset normally
+	// the lane is still late and still owes the rewind's start: the queue was behind while
+	// that recovery's replay went through it. In a later episode that start has left the
+	// window, so the net's recovery asks from the window's edge and the reset, which would
+	// drop what no request can repeat, is not made
+	l := f.m.session(sid(1)).lane(pre)
+	expect(t, l.lateSet && len(l.lateAsked) == 1 && l.lateAsked[0].Equal(rewind), true, "the late lane owes the rewind's start")
 	f.runFor(5 * time.Minute)
 	before = f.calls()
 	f.stale(1, 3*time.Minute, 5*time.Minute, f.untilAsked(before))
 	expect(t, f.calls() > before, true, "requests of the next episode")
-	f.accept(f.lastSnapshot(pre))
+	next := f.lastSnapshot(pre)
+	edge, _ := f.m.windowStart(f.m.byID[pre])
+	if next.after.After(edge.Add(time.Minute)) {
+		t.Fatalf("the next episode's recovery starts at %v, want no later than the window's edge %v and its margin", next.after, edge)
+	}
+	f.accept(next)
 	f.accept(f.lastSnapshot(live))
-	expectSessions(t, f.resetSessions(), []int{1}, "resets")
+	expect(t, len(f.out.resets), 0, "resets")
 }
 
 // A rewind older than the window, with the checkpoint inside it: the net starts, and

@@ -2449,6 +2449,29 @@ func (m *machine) oldestGap(t *track) time.Time {
 	return oldest
 }
 
+// oldestAskedGap is oldestGap lowered by the earliest timed start the gaps it reads ask for
+// again (gap.asked): the start a recovery of them must reach back to, as gap.start reads it,
+// as far as the producer's window still holds it.
+func (m *machine) oldestAskedGap(t *track, oldestGap time.Time) time.Time {
+	oldest := oldestGap
+	consider := func(g *gap) {
+		if g == nil {
+			return
+		}
+		if at, ok := g.asked.earliestTimed(); ok {
+			oldest = earlierOf(oldest, at)
+		}
+	}
+	consider(t.gap)
+	consider(t.rewind)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			consider(l.gap)
+		}
+	}
+	return oldest
+}
+
 // after is where a recovery starts: the oldest open gap, clamped to the producer's stateful
 // recovery window and capped at the producer's now; the zero time asks for a full snapshot.
 // The window's start is read on the earliest clock the alives of the last minute show
@@ -2459,7 +2482,11 @@ func (m *machine) oldestGap(t *track) time.Time {
 //
 // A start before the window's start goes edgeMargin after it, but never past the earliest
 // start inside the window of another gap of the producer, or of a recovery that a gap asks for
-// again (earliestInWindow): the margin is the cost of a gap older than the window alone. That
+// again (earliestInWindow): the margin is the cost of a gap older than the window alone. A
+// gap whose own start is inside the window, but that asks again for a recovery that began
+// before it, is clamped the same once that earlier start has left the window (oldestAskedGap):
+// the request goes before the window's edge, not from the gap's own start, or it would skip
+// what the window still holds of that earlier recovery. That
 // start is not capped: it lies before the producer's now as the cap places it, but for a
 // producer whose clock every alive of the minute shows ahead of the SDK's by about its window
 // or more, where the cap at the SDK's clock would ask from before the window, which the API
@@ -2498,7 +2525,7 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		// errs toward where the API places it, but no more than the margin past the earliest
 		low = earlierOf(t.latestNow(now).Add(-window), low.Add(edgeMargin(t)))
 	}
-	if !oldestGap.Before(low) {
+	if !m.oldestAskedGap(t, oldestGap).Before(low) {
 		// a start a gap asks for again that lies inside the window before the gap's own (never
 		// later than the oldest gap's: earliestInWindow reads those too): the recovery asks from it,
 		// as the resume point does (gap.start)
@@ -2512,7 +2539,9 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 	if at, ok := m.earliestInWindow(t, low); ok {
 		// a gap that began inside the window, or a recovery a gap asks for again whose start
 		// is still inside it, what a session dropped or may have lost: the edge would skip
-		// its start; one that has left the window hides none of the later ones
+		// its start. A gap whose own start is inside the window but that asks again for a
+		// recovery that began before it is clamped to the edge once that start has left the
+		// window (oldestAskedGap), and to the earliest start still inside it otherwise
 		after = earlierOf(after, at)
 	}
 	return after, low
@@ -5495,9 +5524,9 @@ type gap struct {
 	// (retryWhatWasDropped, heldAsked, lane.lateAsked, askedAgainFrom), each on its own: a
 	// lane's gap has them, and the producer's gap has those of the recoveries it covered that
 	// were given up (askedAgainFrom). A recovery of the gap asks from no later than the earliest of them still
-	// inside the window (after, earliestInWindow):
-	// clamped to the window's edge as it is then, it would skip the start of what that
-	// recovery sent.
+	// inside the window, and once one has left the window, from the window's edge as any
+	// start before the window is (after, oldestAskedGap, earliestInWindow): clamped to the
+	// window's edge as it is then, it would skip the start of what that recovery sent.
 	asked starts
 	// renumberedFrom is the full snapshot in flight that covered the gap when it was joined
 	// with another start and renumbered (renumbering): the part it covered is closed when it
@@ -5535,7 +5564,8 @@ func (g *gap) start() time.Time {
 
 // starts are where recoveries asked from (active.after), each on its own, ascending: a
 // recovery that asks for their messages again asks from no later than the earliest still
-// inside the window, and one that has left the window hides none of the later ones. At
+// inside the window, and once one has left the window it is clamped to the edge as any
+// start before the window is; one that has left the window hides none of the later ones. At
 // most maxStarts: past them a middle one goes (compacted), the earliest stays as the lower boundary. A value is
 // never changed in place, so gaps and lanes may share one.
 type starts []time.Time
