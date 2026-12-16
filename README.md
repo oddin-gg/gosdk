@@ -430,10 +430,18 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   to resume from until one completes. A quiet subscription that merely opened during
   a full snapshot, with no gap and not late, keeps a timed point.
   After `Close` returns nil the point is safe to persist: `Close` reads the enabled
-  state of the producers, handles every fact the recovery actor was already given
-  (within `WithShutdownTimeout`, the deadline moving on with each fact handled), judges
-  the late alives still held, and only then publishes the point, so a restart from it
-  asks no recovery that starts later than the running client would have, and gets a full
+  state of the producers, drains what the recovery actor was already given, judges the
+  late alives still held, and only then publishes the point. The drain keeps the running
+  order with one exception: the samples of a subscription whose closure is among the
+  queued facts are read before those facts, so the closure does not erase the late
+  evidence they hold; the queued facts are then handled (within `WithShutdownTimeout`,
+  the deadline moving on with each fact handled), each followed by a look at the lanes
+  that have turned quiet, and the remaining samples (those of subscriptions not closed
+  by a queued fact) are read after them, with the running handlers (`sampleAtClose`), in
+  the order they were taken. Then a recovery still in flight is ended as a given-up one
+  (sending nothing), the held late alives are judged (`settleAtClose`), and the point is
+  published. A restart from it asks no recovery that starts later than the running
+  client would have, and gets a full
   snapshot (the zero time) where the running client could still come to ask one for a
   subscription open at `Close`: a subscription that missed a full snapshot and is late or
   whose producer is disabled, one the safety net could still reset whose gap would ask
@@ -443,6 +451,15 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   complete. Not covered: `SetProducerEnabled` calls and connection events after `Close`
   began (the lost queues `Close`'s own broker teardown causes among them), a process
   that is killed, and a `Close` that returns an error, whose point must not be persisted.
+  Also not covered at `Close`: interleavings that need several things queued at once (a
+  held late alive plus a recovery in flight, a closure queued behind a late sample, or a
+  queue loss, rebind and replacement delivery all undrained at close): a held late alive
+  judged after the in-flight recovery is given up; held late evidence of a subscription
+  whose closure is queued, removed before the settled close judges it; and
+  replacement-queue samples handled before the loss of the previous queue, when both are
+  queued at close. Also not covered: a late delivery taken while a timed recovery is in
+  flight and handled after the recovery completed (the actor handles the marker before the
+  sample) leaves the resume point at the lane's late start, past the recovery's start.
   The SDK acks a message when it enters the subscription's buffer
   (`WithSubscriptionBuffer`, default 256), and the point counts it from then on,
   read or not. After a clean close in which the subscriptions were drained,
@@ -794,16 +811,21 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   then. Every possible start, genuine or not, and such an alive not judged yet lower the
   resume point, and a lost queue, a reset or a closing client starts its recovery, or its
   resume point, before them; a lost queue also before what its deliveries not reported yet
-  could still prove; as the SDK closes, the facts still queued (a subscription's closure among them) are
-  handled first, then the samples still queued and the one taken off the queue just as it closes, with
-  the handlers of the running client, in the order it would have handled them: a sample of a
-  subscription a queued closure took is dropped, as it is when running, and the rest are read for
-  a late one that does. A point that has already fallen out of the producer's recovery window
+  could still prove; as the SDK closes, the samples of a subscription whose closure is among the
+  queued facts are read before those facts, so the closure does not erase the late evidence they
+  hold; the facts still queued (a subscription's closure among them) are then handled, and after
+  them the remaining samples (those still queued and the one taken off the queue just as it
+  closes) are read with the running handlers (`sampleAtClose`), in the order they were taken, for a
+  late one that takes the point back. A point that has already fallen out of the producer's recovery window
   stays as it is: what lies before the window cannot be recovered by any request. The setter
   `SetProducerRecoveryFromTimestamp` does not accept such a point: it returns an error and sets
   nothing, so the caller decides, the zero time for a full snapshot, or a point inside the window
   and the loss of what lies before it. That is a limit of a point past the window, not a loss of
-  messages inside it.
+  messages inside it, with one exception: a gap that began inside the window and asks again for
+  a recovery that began before it, once that earlier start has left the window, is requested
+  from the earliest start still inside the window (a gap's own start, or a recovery's start a
+  gap asks again for), not from the window's start, so the part of that earlier recovery's
+  replay between the window's start and that start, still inside the window, is skipped.
   A genuine late start that the safety net's gap took in, when the net asks before a reset,
   keeps the producer down, is covered by the net's recovery if that completes, and is the
   subscription's late start again if the reset is not made and nothing covers it, asked for
