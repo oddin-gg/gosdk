@@ -5268,8 +5268,16 @@ func (l *lane) start() time.Time {
 		start = earlierOf(start, l.lateFrom)
 	}
 	for _, h := range l.held {
-		// not judged yet: as far back as it may be
+		// not judged yet: as far back as it may be, the starts of completions handled
+		// after its take included
 		start = earlierOf(start, l.checkpointAt(h.at))
+		for _, j := range l.jumps {
+			if j.at > h.at {
+				if at, ok := j.asked.earliestTimed(); ok {
+					start = earlierOf(start, at)
+				}
+			}
+		}
 	}
 	return start
 }
