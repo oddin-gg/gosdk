@@ -90,10 +90,12 @@ import (
 // connection or the channel of a session that has not seen its
 // snapshot_complete, since that takes its snapshot_complete with it. It fails
 // when the API refuses it before a marker is received and times out at the
-// maximum recovery time, or when nothing of it is heard for the
-// snapshot-complete timeout after the API accepted it or a marker was
-// received. One asked for while a session that receives the event has no queue
-// bound waits for it, since its snapshot could go to either queue or to none,
+// maximum recovery time, or when it still awaits a marker and nothing of it is
+// heard for the snapshot-complete timeout after the API accepted it or a marker
+// was received (once every awaited session has taken its marker, only the
+// maximum recovery time bounds the settlement). One asked for while a session
+// that receives the event has no queue bound waits for it, since its snapshot
+// could go to either queue or to none,
 // and is asked for once the queue is back. Whatever is in flight when the feed
 // closes fails (its handle ends Failed with ErrManagerClosed, which matches the
 // public ErrAlreadyClosed), and one asked for once the feed is closing is

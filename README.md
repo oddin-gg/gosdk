@@ -140,7 +140,10 @@ The full option list is in [config.go](config.go).
   waiting for its `snapshot_complete`, or waiting for a channel) ends Failed
   with an error matching `ErrAlreadyClosed`, and its REST request is
   cancelled; a marker and settlement already queued before the close are
-  handled first and can still complete it. A
+  handled first and can still complete it, but only within the shutdown
+  budget (the earlier of the `WithShutdownTimeout` deadline and a
+  two-second finish window) — a settlement not reached in that budget ends
+  Failed with `ErrAlreadyClosed`. A
   `RecoverEventOdds`/`RecoverEventStateful` call not yet accepted returns a
   nil handle and `ErrAlreadyClosed`, and one already completed stays
   completed.
@@ -692,10 +695,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   was handed before the marker is admitted to its `Messages()` buffer); it fails when
   the API refuses it before a marker is received, when the queue it waits for is
   lost (the connection, or the channel of one of those subscriptions that has not
-  taken its `snapshot_complete`), when nothing
+  taken its `snapshot_complete`), when it still awaits a marker and nothing
   of it is heard for `WithSnapshotCompleteDeadline` after the API accepted it or a
   session took its `snapshot_complete`, and when it outlives
-  `WithMaxRecoveryExecution`. A session's `snapshot_complete` says the API took the
+  `WithMaxRecoveryExecution` (which also bounds the wait for settlement once every
+  awaited subscription has taken its `snapshot_complete`). A session's
+  `snapshot_complete` says the API took the
   request, whatever it answers later: once every awaited subscription has taken it
   and settled through it, the recovery completes even before the API answers, and a
   later API answer (acceptance or refusal) changes nothing. A
@@ -736,7 +741,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   closes, an event recovery still in flight (its API call in flight, accepted and
   waiting for its marker, or waiting for a channel) ends Failed with an error matching
   `ErrAlreadyClosed`, and a marker and settlement already queued before the close are
-  handled first and can still complete it; one already completed stays completed.
+  handled first and can still complete it, but only within the shutdown budget (the
+  earlier of the `WithShutdownTimeout` deadline and a two-second finish window); a
+  settlement not reached in that budget ends Failed with `ErrAlreadyClosed`; one
+  already completed stays completed.
 - **The safety net.** A subscription whose live messages stay older than
   `WithStaleMessageLimit` (default 2 minutes, by the producer's clock, measured
   against the offset taken from its alives) for `WithStaleMessageWindow` (default

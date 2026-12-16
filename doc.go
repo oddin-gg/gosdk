@@ -70,11 +70,14 @@
 //     producer, or those that do are bound to other events with
 //     WithSpecificEvents).
 //     During Close, a recovery still in flight when the feed closes ends
-//     Failed with an error matching ErrAlreadyClosed (a marker and
+//     Failed with an error matching ErrAlreadyClosed, and its REST request
+//     is cancelled; a call not yet accepted returns a nil handle and
+//     ErrAlreadyClosed; one already completed stays completed. A marker and
 //     settlement already queued before the close are handled first and can
-//     still complete it), and its REST request is cancelled; a call not yet
-//     accepted returns a nil handle and ErrAlreadyClosed; one already
-//     completed stays completed.
+//     still complete it, but only within the shutdown budget (the earlier of
+//     the WithShutdownTimeout deadline and a two-second finish window); a
+//     settlement not reached in that budget ends Failed with
+//     ErrAlreadyClosed.
 //   - The ConnectionEvents(), RecoveryEvents() and APIEvents()
 //     channels exist on the Client regardless of mode. APIEvents fire
 //     as soon as the client makes HTTP calls — including the who-am-i
