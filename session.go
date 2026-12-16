@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -221,6 +222,9 @@ type recoveryMessageProcessor interface {
 }
 
 type oddsFeedSessionImpl struct {
+	// events are the events a session of the specified-events interest is bound to (see
+	// bindToEvents); nil for any other.
+	events          map[types.URN]struct{}
 	channelConsumer *feed.ChannelConsumer
 	producerManager *producer.Manager
 	// discardTold is, by producer, the recent recoveries whose discarded messages were
@@ -381,6 +385,20 @@ func (o *oddsFeedSessionImpl) awaitRecoveryFacts(stop <-chan struct{}, limit tim
 	return true
 }
 
+// eventBoundProcessor is what a recovery processor that tells the sessions of the
+// specified-events interest by the events they are bound to implements, beside
+// recoveryMessageProcessor.
+type eventBoundProcessor interface {
+	OnClientSessionOpenedFor(session uuid.UUID, messageInterest types.MessageInterest, events map[types.URN]struct{}, openedAt recovery.Stamp)
+}
+
+// bindToEvents tells the session the events its routing keys are bound to, before Open: the
+// recovery then waits for it only for those events. Called for the specified-events interest
+// only.
+func (o *oddsFeedSessionImpl) bindToEvents(events map[types.URN]struct{}) {
+	o.events = maps.Clone(events)
+}
+
 func (o *oddsFeedSessionImpl) Open(
 	ctx context.Context,
 	routingKeys []string,
@@ -395,7 +413,11 @@ func (o *oddsFeedSessionImpl) Open(
 	// are not part of the live feed.
 	if !o.isReplay {
 		o.recoveryMessageProcessor.RegisterSessionResetter(o.sessionID, o.channelConsumer)
-		o.recoveryMessageProcessor.OnClientSessionOpened(o.sessionID, *messageInterest, o.stamp())
+		if p, ok := o.recoveryMessageProcessor.(eventBoundProcessor); ok && *messageInterest == types.SpecifiedMatchesOnlyMessageInterest {
+			p.OnClientSessionOpenedFor(o.sessionID, *messageInterest, o.events, o.stamp())
+		} else {
+			o.recoveryMessageProcessor.OnClientSessionOpened(o.sessionID, *messageInterest, o.stamp())
+		}
 	}
 	ch, err := o.channelConsumer.Open(ctx, routingKeys, messageInterest)
 	if err != nil {
@@ -1346,6 +1368,9 @@ func (g *completionGate) settle() {
 // after runs fn once every message handed over so far has settled. It returns the id the
 // waiter can be cancelled by, 0 when fn is ready at once (it is queued to run, not
 // cancellable).
+//
+// hold runs when the waiter is kept, and release when it is done (it ran, or was cancelled).
+// Both production calls pass no-ops: they are seams for the tests of the gate's bookkeeping.
 func (g *completionGate) after(fn func(), hold, release func()) uint64 {
 	g.mu.Lock()
 	if g.settled >= g.handed {

@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"log/slog"
 	"os"
@@ -91,17 +92,51 @@ func main() {
 	}
 	log.Printf("requesting odds recovery on producer %d (%s) for %s", live.ID(), live.Name(), eventURN.ToString())
 
+	// An event recovery waits for the subscriptions that can receive the
+	// event, and is refused (ErrNoEventReceiver) when there is none. Connect
+	// opens only the internal alive-only session, so subscribe to the event
+	// first. WithSpecificEvents narrows the subscription to this event.
+	subCtx, cancelSub := callCtx()
+	sub, err := c.Subscribe(subCtx, gosdk.WithSpecificEvents(*eventURN))
+	cancelSub()
+	if err != nil {
+		log.Fatalf("subscribe: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := sub.Close(ctx); err != nil {
+			log.Printf("subscription close: %v", err)
+		}
+	}()
+	// Drain the stream so the subscription never backs up; the range ends
+	// when the subscription closes Messages(), so no goroutine is left
+	// behind on shutdown.
+	go func() {
+		for msg := range sub.Messages() {
+			switch {
+			case msg.OddsChange != nil:
+				log.Printf("odds change: event=%v", msg.OddsChange.Event())
+			case msg.BetSettlement != nil:
+				log.Printf("settlement: event=%v", msg.BetSettlement.Event())
+			}
+		}
+	}()
+
 	recoverCtx, cancelRecover := callCtx()
 	defer cancelRecover()
 	handle, err := c.RecoverEventOdds(recoverCtx, live.ID(), *eventURN)
+	if errors.Is(err, gosdk.ErrNoEventReceiver) {
+		log.Fatalf("recover: no open subscription can receive %s: %v", eventURN.ToString(), err)
+	}
 	if err != nil {
 		log.Fatalf("recover: %v", err)
 	}
 	log.Printf("recovery request id: %d", handle.RequestID())
 
-	// Reliable per-request completion: even if the lossy
-	// RecoveryEvents channel drops the event, handle.Done() unblocks
-	// when the corresponding SnapshotComplete arrives.
+	// Per-request completion: handle.Done() unblocks when the request ends,
+	// whatever becomes of its event on the RecoveryEvents channel (which holds
+	// at most 4096 completions of an unread channel and drops the oldest after).
 	go func() {
 		<-handle.Done()
 		res := handle.Result()

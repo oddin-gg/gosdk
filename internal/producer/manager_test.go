@@ -878,8 +878,10 @@ func TestSetProducerRecoveryFromTimestamp_RoundTrips(t *testing.T) {
 
 	// Out-of-range timestamps should error.
 	tooOld := time.Now().Add(-2 * time.Hour)
-	if err := mgr.SetProducerRecoveryFromTimestamp(t.Context(), 1, tooOld); err == nil {
-		t.Error("expected error for too-old timestamp")
+	if err := mgr.SetProducerRecoveryFromTimestamp(t.Context(), 1, tooOld); !errors.Is(err, ErrRecoveryStartTooOld) {
+		t.Errorf("too-old timestamp: err = %v, want ErrRecoveryStartTooOld", err)
+	} else if want := "last received message timestamp can not be so long in past: recovery start older than the stateful recovery window"; err.Error() != want {
+		t.Errorf("too-old timestamp: message = %q, want %q (no internal component named in it)", err.Error(), want)
 	}
 
 	// FUTURE timestamps must error too: time.Since(future) is negative,
@@ -890,6 +892,8 @@ func TestSetProducerRecoveryFromTimestamp_RoundTrips(t *testing.T) {
 	future := time.Now().Add(2 * time.Hour)
 	if err := mgr.SetProducerRecoveryFromTimestamp(t.Context(), 1, future); err == nil {
 		t.Error("expected error for future timestamp")
+	} else if errors.Is(err, ErrRecoveryStartTooOld) {
+		t.Errorf("future timestamp: err = %v, must not match ErrRecoveryStartTooOld", err)
 	}
 	skewed := time.Now().Add(10 * time.Second)
 	if err := mgr.SetProducerRecoveryFromTimestamp(t.Context(), 1, skewed); err != nil {

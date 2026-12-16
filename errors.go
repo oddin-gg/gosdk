@@ -6,6 +6,7 @@ import (
 	"github.com/oddin-gg/gosdk/internal/api"
 	"github.com/oddin-gg/gosdk/internal/cache"
 	"github.com/oddin-gg/gosdk/internal/producer"
+	"github.com/oddin-gg/gosdk/internal/recovery"
 	"github.com/oddin-gg/gosdk/internal/sdkerr"
 )
 
@@ -66,12 +67,48 @@ var (
 	// member. Match with errors.Is.
 	ErrProducerNotFound = producer.ErrProducerNotFound
 
+	// ErrRecoveryStartTooOld is returned (wrapped) by
+	// Client.SetProducerRecoveryFromTimestamp when a nonzero start is older than the
+	// producer's stateful recovery window, which the server will not serve. A persisted
+	// Producer.TimestampForRecovery is not clamped, so a restart after a downtime longer
+	// than the window always meets it. Match with errors.Is.
+	//
+	// Two fallbacks, both only before Connect: after it a retry with the zero time
+	// returns nil and changes nothing, the first recovery still uses the start set
+	// before. A consumer that keeps its own state takes a start just inside the window:
+	// the producer's window (Producer.StatefulRecoveryWindowInMinutes) back from now,
+	// plus the SDK's edge margin (one minute, at most a quarter of the window). It still
+	// covers a match that closed during the downtime. The zero time suits a fresh start
+	// only: it clears the start, so the request has no start of its own, and with the
+	// default settings it recovers only the matches that are not closed or cancelled
+	// (with WithInitialSnapshotTime, that interval back from the producer's time when
+	// the subscription opens).
+	ErrRecoveryStartTooOld = producer.ErrRecoveryStartTooOld
+
 	// ErrManagerNotOpen is returned by feed-dependent operations
 	// (RecoverEventOdds, RecoverEventStateful) invoked before the feed
 	// pipeline is up — call Connect first, or let Subscribe lazy-connect
 	// (see doc.go "API-only mode"). Match with errors.Is; retryable
 	// once the client is connected.
 	ErrManagerNotOpen = errors.New("gosdk: recovery manager not open (call Connect first)")
+
+	// ErrNoEventReceiver is returned by RecoverEventOdds and
+	// RecoverEventStateful when no subscription of the client can receive
+	// the event's messages: no subscription receives the producer at all,
+	// or the ones that do are bound to other events
+	// (WithSpecificEvents). The recovery is refused before any request is
+	// sent, nothing is tracked and no pending slot is taken. Match with
+	// errors.Is; it is retryable once a subscription that receives the
+	// event is open. A subscription of any other interest counts as a
+	// receiver, a high- or low-priority-only one included, though an odds
+	// event recovery replays high-priority messages only and a stateful
+	// one low-priority only: a subscription bound to the other priority
+	// takes the snapshot_complete, which has no priority, but none of the
+	// replay. The requested event is resolved to its canonical replay key
+	// (prefix "od", a competitor as a tournament, the same number), and
+	// a specified-events subscription counts only if it is bound literally
+	// to that key.
+	ErrNoEventReceiver = recovery.ErrNoEventReceiver
 
 	// ErrItemNotFound is the "definitive absence" sentinel on catalog /
 	// entity lookups (Sport, Match, Tournament, MarketDescription,

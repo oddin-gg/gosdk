@@ -610,6 +610,7 @@ func TestNet_ClosingEndsADeferredEventRecoveryAsFailed(t *testing.T) {
 // SafetyNetTest: aDeferredEventRecoveryGoesOutWhenTheResettingSessionCloses
 func TestNet_DeferredEventRecoveryGoesOutWhenTheResettingSessionCloses(t *testing.T) {
 	f := resetUnderWay(t)
+	f.open(2, all) // another session receives it: it is not the last one that closes
 	f.recoverEvent(live)
 	expect(t, len(f.out.events), 0, "event requests while the reset is under way")
 	f.close(1)

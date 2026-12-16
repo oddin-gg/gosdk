@@ -56,6 +56,12 @@ func (m *machine) tick() {
 		if !m.seeEnabling(t) {
 			// its messages reach no sample: what the net had of its stale window goes
 			m.clearStaleWindows(t)
+			// the cap on the recovery's time holds while the producer is disabled, as it does
+			// for an event recovery: one that every session took but one has not settled
+			// through must not outlive it with no end told
+			if a := t.active; a != nil && mono-a.issuedMono > m.settings.maxRecoveryTime {
+				m.timedOutAtMaxTime(t, a, mono)
+			}
 			if !t.disabledSeen {
 				t.disabledSeen = true
 				m.producerDisabled(t)
@@ -75,14 +81,8 @@ func (m *machine) tick() {
 				a.heardAt = mono
 			}
 			switch {
-			case mono-a.issuedMono > m.settings.maxRecoveryTime && m.underwayFor(t):
-				// the reset of a session replaces the queue its snapshot went to, and its
-				// snapshot_complete is ignored meanwhile: it is given up, not failed, so
-				// that no retry delay holds back the recovery asked for once it is done
-				m.giveUp(t, mono, "no snapshot complete within "+m.settings.maxRecoveryTime.String()+", with a reset under way", true)
 			case mono-a.issuedMono > m.settings.maxRecoveryTime:
-				m.counters.timedOut++
-				m.failed(t, a, mono, m.maxTimeCause(a.receivedByAll()), endedTimedOut)
+				m.timedOutAtMaxTime(t, a, mono)
 			case mono-a.heardAt > m.settings.snapshotCompleteTimeout && !m.underwayFor(t) && !a.receivedByAll():
 				// a reset underway gives it up once done; else its snapshot_complete is lost.
 				// Not once every awaited session has taken it: what is left is a client still
@@ -119,6 +119,19 @@ func (m *machine) tick() {
 		m.maybeRequest(t, mono)
 	}
 	m.expireEvents(mono)
+}
+
+// timedOutAtMaxTime ends the recovery that outlived the maximum recovery time.
+func (m *machine) timedOutAtMaxTime(t *track, a *active, mono time.Duration) {
+	if m.underwayFor(t) {
+		// the reset of a session replaces the queue its snapshot went to, and its
+		// snapshot_complete is ignored meanwhile: it is given up, not failed, so
+		// that no retry delay holds back the recovery asked for once it is done
+		m.giveUp(t, mono, "no snapshot complete within "+m.settings.maxRecoveryTime.String()+", with a reset under way", true)
+		return
+	}
+	m.counters.timedOut++
+	m.failed(t, a, mono, m.maxTimeCause(a.receivedByAll()), endedTimedOut)
 }
 
 // maxTimeCause is what a recovery that outlived the maximum recovery time says it waited

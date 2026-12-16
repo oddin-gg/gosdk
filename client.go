@@ -155,9 +155,10 @@ const snapshotKeyTemplate = "-.-.-.snapshot_complete.-.-.-."
 //     Subscribe lazy-connects on first call.
 //   - Subscribe(ctx, opts...) returns a *Subscription pumping messages.
 //   - Close(ctx) terminates everything; idempotent. It is ABRUPT for
-//     still-active subscriptions (they are aborted, not drained) — call
-//     Subscription.Close(ctx) on each FIRST for a graceful drain. ctx
-//     caps the wait, not the shutdown work.
+//     still-active subscriptions (they are aborted, not drained; what they
+//     admitted stays readable) and freezes the resume point first, so shut
+//     down with it, not with Subscription.Close on each first. ctx caps the
+//     wait, not the shutdown work.
 //
 // Concurrency: all methods are safe for concurrent use after New returns.
 type Client struct {
@@ -1394,16 +1395,22 @@ func (c *Client) Connect(ctx context.Context) error {
 // Close tears down the client. Idempotent. ctx caps the wait, not the
 // shutdown work itself.
 //
+// Close is the way to shut down with a safe resume point: it freezes the
+// point (Producer.TimestampForRecovery) before it closes the subscriptions,
+// and from then on the point only moves back. Do not close the subscriptions
+// one by one first: each one that closes leaves the point's minimum, and one
+// that is behind (an open gap, a lagging checkpoint, a drain that timed out)
+// can move the point forward past what it missed.
+//
 // Close is ABRUPT for any still-active subscription: it aborts them
 // rather than draining. The in-flight (mid-pipeline) delivery is Nacked
 // / released, and no NEW deliveries are pumped — but messages ALREADY
 // admitted to a subscription's Messages() buffer stay readable until the
 // consumer drains them or stops reading and the channel closes (they
 // were acked on admission; abort discards nothing — only a graceful
-// Subscription.Close that hits its drain deadline discards). To drain
-// the in-flight pipeline too, call Subscription.Close(ctx) on each
-// subscription FIRST and let it complete, THEN call Client.Close;
-// recovery reconciles any gap.
+// Subscription.Close that hits its drain deadline discards). Keep reading
+// Messages() until it closes: what was admitted and not read before the
+// process ends is lost, and the resume point does not cover it.
 //
 //   - On a nil return, shutdown has fully COMPLETED: all subscriptions are
 //     terminated, the long-lived worker goroutines (reconnect loop,
@@ -1775,6 +1782,27 @@ func resolveSubscribeOptions(opts ...SubscribeOption) subscribeConfig {
 	return subCfg
 }
 
+// planSubscribe resolves the options of a Subscribe call into the config, the routing keys
+// to bind and the message interest the session is opened with. A replay subscription takes
+// every message of the replay exchange (event selection is done through the replay queue
+// API): its interest is normalised to every message here, once, so the bindings, the
+// session's filter, the scope checks and the raw-message hooks all see the same interest.
+// A caller-supplied interest is validated first, so an unknown one is still rejected.
+func (c *Client) planSubscribe(opts ...SubscribeOption) (subscribeConfig, []string, types.MessageInterest, error) {
+	subCfg := resolveSubscribeOptions(opts...)
+	if subCfg.replay {
+		if !subCfg.messageInterest.IsKnown() {
+			return subCfg, nil, "", fmt.Errorf("gosdk: WithMessageInterest: unknown message interest %q — use one of the types.*MessageInterest constants", string(subCfg.messageInterest))
+		}
+		subCfg.messageInterest = types.AllMessageInterest
+	}
+	routingKeys, err := c.routingKeys(subCfg)
+	if err != nil {
+		return subCfg, nil, "", err
+	}
+	return subCfg, routingKeys, subCfg.messageInterest, nil
+}
+
 // Subscribe creates a new subscription and returns the *Subscription.
 // First call lazy-connects if Connect was not called.
 //
@@ -1783,13 +1811,11 @@ func resolveSubscribeOptions(opts ...SubscribeOption) subscribeConfig {
 // once Subscribe returns, the subscription lives until the caller calls
 // Subscription.Close, the Client closes, or a terminal error occurs.
 func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subscription, error) {
-	subCfg := resolveSubscribeOptions(opts...)
-
 	// Validate routing keys BEFORE opening the AMQP pipeline. An
 	// invalid subscription config (e.g. SpecifiedMatchesOnly without
 	// WithSpecificEvents) used to trigger a lazy-connect first and
 	// only fail afterward — wasted dial + rollback.
-	routingKeys, err := c.routingKeys(subCfg)
+	subCfg, routingKeys, mi, err := c.planSubscribe(opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1844,7 +1870,7 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 
 	sub := c.newSubscription(session)
 
-	mi := subCfg.messageInterest
+	bindSessionToEvents(session, subCfg)
 	if err := c.openAndAdmit(ctx, session, sub, routingKeys, &mi); err != nil {
 		return nil, err
 	}
@@ -1852,6 +1878,22 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 	go c.pumpSubscription(sub) //nolint:contextcheck // abort path is the documented Background-rooted shutdown chain
 
 	return sub, nil
+}
+
+// bindSessionToEvents tells a session of the specified-events interest the events its routing
+// keys are bound to (routingKeys binds those of these events alone), so an event recovery of
+// any other event neither waits for the subscription nor is held back by it. A subscription
+// of any other interest receives its producers whole, whatever events it carries, and is told
+// nothing.
+func bindSessionToEvents(session sdkOddsFeedSession, subCfg subscribeConfig) {
+	if subCfg.messageInterest != types.SpecifiedMatchesOnlyMessageInterest {
+		return
+	}
+	if b, ok := session.(interface {
+		bindToEvents(map[types.URN]struct{})
+	}); ok {
+		b.bindToEvents(subCfg.specificEvents)
+	}
 }
 
 // newSubscription builds the subscription over a session, with the buffer the client is
@@ -1871,6 +1913,7 @@ func (c *Client) newSubscription(session sdkOddsFeedSession) *Subscription {
 		markerWake:      make(chan struct{}, 1),
 		shutdownTimeout: c.cfg.shutdownTimeout,
 		client:          c,
+		watchTerminal:   c.cfg.recoveryMarkers,
 	}
 }
 
@@ -1966,7 +2009,10 @@ func (c *Client) pumpSubscription(sub *Subscription) {
 	}
 	// a terminal error of the session reaches the subscription whatever the pump is blocked
 	// on: a full Messages() must not hide it (abortWithErr never blocks)
-	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok {
+	// Only with recovery markers on: they are what a pump can be blocked on while the stream is
+	// open. Without them the pump sees the terminal error when the stream closes, and the
+	// abort of a watcher would drop the delivery the pump holds for a consumer that is late.
+	if t, ok := sub.underlying.(interface{ terminal() <-chan struct{} }); ok && sub.watchTerminal {
 		go func() {
 			select {
 			case <-t.terminal():
@@ -2531,17 +2577,11 @@ func (c *Client) routingKeys(cfg subscribeConfig) ([]string, error) {
 	// bindings, so an arbitrary value either silently matches nothing
 	// (typo) or broadens the binding via wildcards ("#" produces a
 	// "#.#" binding). Unknown values would also default-accept every
-	// producer scope in IsProducerInScope. Rejected even for replay
-	// (where interests are ignored) — a bogus value there is equally a
-	// programming error, just a latent one.
+	// producer scope in IsProducerInScope. A replay subscription arrives here
+	// with its interest already normalised to every message (planSubscribe).
 	if !cfg.messageInterest.IsKnown() {
 		return nil, fmt.Errorf("gosdk: WithMessageInterest: unknown message interest %q — use one of the types.*MessageInterest constants", string(cfg.messageInterest))
 	}
-	if cfg.replay {
-		// Replay sessions consume everything from the replay exchange.
-		return []string{string(types.AllMessageInterest)}, nil
-	}
-
 	keysSet := make(map[string]struct{})
 	var basicKeys []string
 	if cfg.messageInterest == types.SpecifiedMatchesOnlyMessageInterest {
@@ -2571,7 +2611,9 @@ func (c *Client) routingKeys(cfg subscribeConfig) ([]string, error) {
 
 	nodeID := c.cfg.SdkNodeID()
 	var snapshotKey string
-	if nodeID != nil {
+	// the feed writes the node digits of a routing key only for a positive node id and a
+	// dash for any other, so node 0 binds the snapshot key like no node id
+	if nodeID != nil && *nodeID > 0 {
 		snapshotKey = fmt.Sprintf("%s%d", snapshotKeyTemplate, *nodeID)
 	} else {
 		snapshotKey = fmt.Sprintf("%s%s", snapshotKeyTemplate, "-")
@@ -2722,7 +2764,8 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // SetProducerRecoveryFromTimestamp sets the point the first snapshot recovery of
 // the producer starts from, for consumers that persist processed timestamps
 // externally and want recovery to resume from a specific point on next connect.
-// Before Connect the zero time clears a start set earlier (a full snapshot); after
+// Before Connect the zero time clears a start set earlier (the first recovery then has
+// no start of its own, see below); after
 // Connect it does nothing. After Connect, until the producer has completed a first
 // recovery, the start replaces the one set before Connect, earlier or later, for a
 // recovery not asked yet (a recovery already in flight keeps what it asked for and one
@@ -2731,6 +2774,19 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // set after Connect never skips what a session still misses; once the producer has a point of its own, an earlier start lowers
 // where the next recovery starts and opens no recovery by itself, and a later one is
 // ignored, with a warning.
+//
+// A nonzero start older than the producer's stateful recovery window is rejected with
+// an error that matches ErrRecoveryStartTooOld (errors.Is). The persisted point is not
+// clamped, so a restart after a downtime longer than the window always meets it. The
+// fallbacks work only before Connect: after it a retry with the zero time returns nil
+// and the first recovery still uses the start set before. A consumer that keeps its
+// own state calls this again with a start just inside the window: now less
+// Producer.StatefulRecoveryWindowInMinutes, plus the SDK's edge margin (one minute, at
+// most a quarter of the window); it still covers a match that closed during the
+// downtime. The zero time clears the start and suits a fresh start only: the first
+// recovery has no start of its own, and with the default settings it recovers only the
+// matches that are not closed or cancelled; when WithInitialSnapshotTime is set it
+// asks that interval back from the producer's time when the subscription opens.
 //
 // The point to persist is Producer.TimestampForRecovery: the oldest time a
 // subscription may still be missing messages from. It does not cover the
@@ -2789,6 +2845,31 @@ type RecoveryHandle = recovery.Handle
 // the feed pipeline to be UP: before Connect completes (or while it is
 // still connecting) this reports ErrManagerNotOpen, and once Close has
 // begun it reports ErrAlreadyClosed (match with errors.Is).
+//
+// The recovery waits only for the subscriptions that can receive the
+// event: those that receive the producer and are not bound to other
+// events (WithSpecificEvents). With none it is refused with
+// ErrNoEventReceiver, before any request is sent. One whose last
+// receiving subscription closes while it is in flight, or while it
+// still waits for a channel, ends Failed at that close: for the drop if a
+// subscription dropped it, else because no receiver is left. That is
+// unless a receiving subscription already took the recovery's
+// snapshot_complete and settled through it before closing, in which case
+// the recovery completes instead. The requested event is resolved to its
+// canonical replay key (prefix "od", a competitor as a tournament, the
+// same number), and a specified-events subscription counts only if it is
+// bound literally to that key.
+//
+// A subscription counts as a receiver of every event of the producers it
+// receives, whatever its interest, a priority-only one (high or low priority
+// messages only) included. That is not exact: an odds event recovery
+// replays the open markets as high-priority messages only, a stateful one
+// settlements and cancels as low-priority only, so a subscription bound to
+// the other priority takes the snapshot_complete (it has no priority) but
+// none of the replay, and a Completed recovery does not mean a given
+// subscription held messages of it. Only a subscription bound to specific
+// events (WithSpecificEvents) is narrowed per event, because its events are
+// known up front.
 func (c *Client) RecoverEventOdds(ctx context.Context, producerID int, eventID types.URN) (*RecoveryHandle, error) {
 	rmgr, err := c.readyRecoveryManager()
 	if err != nil {
@@ -2802,7 +2883,8 @@ func (c *Client) RecoverEventOdds(ctx context.Context, producerID int, eventID t
 }
 
 // RecoverEventStateful initiates a stateful-recovery for a single event.
-// Same ctx/admission/lifecycle contract as RecoverEventOdds.
+// Same ctx/admission/lifecycle contract as RecoverEventOdds, and the same
+// rule for which subscriptions count as receivers of the event.
 func (c *Client) RecoverEventStateful(ctx context.Context, producerID int, eventID types.URN) (*RecoveryHandle, error) {
 	rmgr, err := c.readyRecoveryManager()
 	if err != nil {

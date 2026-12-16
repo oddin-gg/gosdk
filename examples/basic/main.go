@@ -46,7 +46,9 @@ func main() {
 		log.Fatalf("subscribe: %v", err)
 	}
 
+	consumed := make(chan struct{})
 	go func() {
+		defer close(consumed)
 		// SessionMessage is a tagged union (v2.25): exactly one of
 		// the embedded EventMessage variants OR UnparsableMessage is
 		// non-nil per envelope. Branch with simple nil checks.
@@ -68,14 +70,18 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	<-sigCh
 
-	// Graceful drain BEFORE the deferred client.Close (which is abrupt
-	// for live subscriptions): sub.Close waits until the consumer
-	// goroutine above has read every admitted message, then its
-	// Messages() channel closes, ending that goroutine. See
-	// examples/graceful for the fully-instrumented version.
-	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 30*time.Second)
-	_ = sub.Close(drainCtx)
-	cancelDrain()
+	// Shut down with client.Close: it freezes the resume point before it
+	// closes the subscriptions, so do not close them one by one first. What
+	// the subscription admitted stays readable, so wait (bounded) for the
+	// consumer above to read it; Messages() closes once the buffer is empty.
+	// See examples/graceful for the fully-instrumented version.
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = c.Close(closeCtx)
+	cancelClose()
+	select {
+	case <-consumed:
+	case <-time.After(10 * time.Second):
+	}
 }
 
 func envOrDie(key string) string {

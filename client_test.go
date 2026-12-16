@@ -595,6 +595,19 @@ func TestClient_SetProducerState_AndRecoveryTimestamp(t *testing.T) {
 	}
 }
 
+// TestClient_SetProducerRecoveryFromTimestamp_TooOld pins that the sentinel
+// survives the public method's wrapping.
+func TestClient_SetProducerRecoveryFromTimestamp_TooOld(t *testing.T) {
+	c := newTestClient(t)
+	err := c.SetProducerRecoveryFromTimestamp(t.Context(), 1, time.Now().Add(-100*24*time.Hour))
+	if !errors.Is(err, ErrRecoveryStartTooOld) {
+		t.Fatalf("err = %v, want errors.Is ErrRecoveryStartTooOld", err)
+	}
+	if err := c.SetProducerRecoveryFromTimestamp(t.Context(), 1, time.Time{}); err != nil {
+		t.Errorf("zero time after a rejected start: %v", err)
+	}
+}
+
 // TestClient_Sports_Methods covers Sports + ActiveTournaments +
 // AvailableTournaments.
 func TestClient_Sports_Methods(t *testing.T) {

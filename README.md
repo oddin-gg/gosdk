@@ -60,7 +60,9 @@ func main() {
         log.Fatalf("subscribe: %v", err)
     }
 
+    consumed := make(chan struct{})
     go func() {
+        defer close(consumed)
         // types.SessionMessage is a tagged union — exactly one variant
         // field is non-nil per parsed message.
         for msg := range sub.Messages() {
@@ -77,13 +79,18 @@ func main() {
     signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
     <-sigCh
 
-    // Graceful drain BEFORE the deferred client.Close: client.Close is
-    // abrupt for live subscriptions. sub.Close waits (bounded) until
-    // the consumer goroutine above has read every admitted message —
-    // its Messages() channel then closes, ending the goroutine.
-    drainCtx, cancelDrain := context.WithTimeout(context.Background(), 30*time.Second)
-    _ = sub.Close(drainCtx)
-    cancelDrain()
+    // Shut down with client.Close: it freezes the resume point before it
+    // closes the subscriptions. Do not close the subscriptions one by one
+    // first (see Lifecycle). What the subscription admitted stays readable
+    // after Close, so wait (bounded) for the consumer above to read it:
+    // its Messages() channel closes once the buffer is empty.
+    closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+    _ = client.Close(closeCtx)
+    cancelClose()
+    select {
+    case <-consumed:
+    case <-time.After(10 * time.Second):
+    }
 }
 ```
 
@@ -120,10 +127,30 @@ The full option list is in [config.go](config.go).
   call lazy-connects if `Connect` wasn't called.
 - `client.Close(ctx)` is idempotent. The supplied ctx caps how long the
   caller waits; the shutdown work itself is bounded by
-  `WithShutdownTimeout` (default 5s). For graceful drain, call
-  `sub.Close(drainCtx)` on each subscription **before**
-  `client.Close(ctx)` — `client.Close` is abrupt for active
-  subscriptions.
+  `WithShutdownTimeout` (default 5s). To keep the resume point safe, shut
+  down with `client.Close(ctx)`: it freezes the point before it closes the
+  subscriptions, and from then on the point only moves back, so it does not
+  depend on the order the subscriptions close in. It aborts the
+  subscriptions without draining them; what they admitted stays readable in
+  `Messages()`, so keep reading until the channel closes (a bounded wait for
+  your consumer goroutine after `Close`, as in the example above). What a
+  subscription admitted and you did not read before the process ended is
+  lost, and the point does not cover it.
+- Do not close the subscriptions one by one before `client.Close`. A
+  subscription closed that way leaves the resume point's minimum, so one that
+  is behind at its close (an open gap after a lost queue or a reset, a lagging
+  checkpoint, a drain that timed out) can move `TimestampForRecovery` forward,
+  and a restart from it skips what that subscription still missed. A
+  subscription closed while the client runs also stops counting for the
+  point, and the SDK no longer recovers for it. Closing one is for a
+  subscription you no longer need while the client goes on; it is not a
+  step of the shutdown. If you still want a drain of a subscription before
+  exit (`sub.Close` returns once your consumer has read everything it
+  admitted), the trade-off is that point: a point read after it can be ahead
+  of what that subscription missed, and a point you took before it is no safe
+  substitute either, because a gap that opens later (a queue lost while the
+  drain runs) can still move the point back past it. Track your own
+  processing checkpoint if you need that guarantee.
 
 ### Catalog API
 
@@ -377,7 +404,12 @@ buffer (`WithSubscriptionBuffer`, default 256). Broker prefetch
 can hold unacked in process — not queue depth: a consumer that stops
 reading leaves its exclusive queue accumulating on the broker for as long
 as the subscription stays open, so close a subscription you cannot drain
-rather than stalling it. The boundary also means that if the process
+rather than stalling it (it then stops counting for the resume point; see Lifecycle).
+The queue of a subscription whose setup failed or
+was cancelled after the declare is removed by the broker once it stayed
+unused for 10 minutes (`x-expires`; a broker policy with a shorter
+`expires` applies the lower value); a live subscription's queue has a
+consumer and never expires. The boundary also means that if the process
 dies, whatever sits **unread in that buffer is gone**: it was acked and
 the queue is exclusive and auto-delete, so nothing is redelivered. Size
 the buffer for how much you can afford to lose on a crash, and read
@@ -401,9 +433,18 @@ the previous status you saw.
 ### Recovery
 
 ```go
+// A subscription that can receive the event must be open first, or the call
+// is refused with ErrNoEventReceiver (Connect alone opens none).
+sub, err := client.Subscribe(ctx, gosdk.WithSpecificEvents(eventURN))
+if err != nil {
+    return err
+}
+defer sub.Close(ctx)
+go func() { for range sub.Messages() { /* handle */ } }()
+
 handle, err := client.RecoverEventOdds(ctx, producerID, eventURN)
 if err != nil {
-    return err // recovery was not accepted; handle is nil
+    return err // recovery was not accepted (errors.Is(err, gosdk.ErrNoEventReceiver) when no subscription can receive the event); handle is nil
 }
 <-handle.Done()
 res := handle.Result()
@@ -462,9 +503,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   sample) leaves the resume point at the lane's late start, past the recovery's start.
   The SDK acks a message when it enters the subscription's buffer
   (`WithSubscriptionBuffer`, default 256), and the point counts it from then on,
-  read or not. After a clean close in which the subscriptions were drained,
-  resuming from the point misses nothing. When the process ends without draining,
-  the messages still in a subscription's buffer are lost, up to the buffer's size
+  read or not. After a `client.Close` whose consumers read what the subscriptions
+  had admitted, resuming from the point misses nothing; subscriptions closed one
+  by one before it can move the point forward past what one of them missed (see
+  Lifecycle). When the process ends before the consumer has read the buffer, the
+  messages still in a subscription's buffer are lost, up to the buffer's size
   per subscription, and the point does not cover them: they lie before it (see
   Delivery guarantees).
 - **The producer's now a point is placed at.** A checkpoint, the point a completed
@@ -522,8 +565,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   own margin to the window's edge, since the recovery after a reset starts there once the
   window has passed the checkpoint.
 - **The start the client sets.** `SetProducerRecoveryFromTimestamp` before `Connect`
-  is the seed of a producer's first recovery, and the zero time clears it (a full
-  snapshot). After `Connect` the zero time does nothing: what was set before it stays
+  is the seed of a producer's first recovery, and the zero time clears it (no start of
+  its own: a full snapshot, or the `WithInitialSnapshotTime` interval back). After `Connect` the zero time does nothing: what was set before it stays
   the seed. Until the producer has completed a first recovery its start is the seed,
   and a value the client sets after `Connect` replaces it, whether it is earlier or
   later (a value the seed already has does nothing; a lane whose queue was lost starts
@@ -539,6 +582,36 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   producer has a point of its own, an earlier value only lowers where the next
   recovery starts and opens no request, the point it is at does nothing, and a later
   one is ignored, with a WARN.
+- **A start older than the recovery window.** A nonzero start older than the
+  producer's stateful recovery window is rejected with an error that matches
+  `gosdk.ErrRecoveryStartTooOld`. The persisted `TimestampForRecovery()` is not
+  clamped, so a restart after a downtime longer than the window always meets it.
+  The fallbacks work only before `Connect`: after it a retry with the zero time
+  returns nil and changes nothing, and the first recovery still uses the start set
+  before.
+  - A consumer that keeps its own state takes a start just inside the window: the
+    producer's window (`Producer.StatefulRecoveryWindowInMinutes()`) back from now, plus
+    the SDK's edge margin (one minute, at most a quarter of the window). It still covers
+    a match that closed during the downtime.
+  - The zero time suits a fresh start only. It clears the start, so the first recovery
+    has no start of its own: with the default settings it recovers only the matches
+    that are not closed or cancelled, and a match that closed during the downtime gets
+    no result again. With `WithInitialSnapshotTime` set it asks that interval back from
+    the producer's time when the subscription opens.
+
+  ```go
+  // before c.Connect
+  err := c.SetProducerRecoveryFromTimestamp(ctx, id, saved)
+  if errors.Is(err, gosdk.ErrRecoveryStartTooOld) {
+      p, perr := c.Producer(ctx, id)
+      if perr != nil { /* handle */ }
+      window := time.Duration(p.StatefulRecoveryWindowInMinutes()) * time.Minute
+      inside := time.Now().Add(-window + min(time.Minute, window/4)) // just inside the window
+      err = c.SetProducerRecoveryFromTimestamp(ctx, id, inside)
+  }
+  ```
+
+  See [examples/resume/](examples/resume/main.go).
 - **A producer the client disables and enables again.** While the client has a
   producer disabled (`SetProducerEnabled(ctx, id, false)`), every subscription drops
   and acks its messages and alives, and nothing is asked for it. Each subscription
@@ -550,7 +623,7 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   the producer, the producer's clock is not known yet, and the SDK cannot place the
   disable on it: until that alive `TimestampForRecovery()` is the zero time, a full
   snapshot, whatever start the client set (with an initial snapshot interval, the start
-  a cold start asks from, the interval back from the feed's start, or the point itself
+  a cold start asks from, the interval back from the producer's time when the subscription opens, or the point itself
   where that is earlier, also for a producer the SDK learns later), also for a producer disabled before the feed
   opened and never enabled since. When the client enables the producer
   again, every subscription that receives it gets a gap from its disabled start (one
@@ -641,15 +714,40 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   backoff again. A new request id is used for each, and a late
   `snapshot_complete` of an abandoned one is ignored.
 - **Event recoveries** (`RecoverEventOdds`, `RecoverEventStateful`) run beside the
-  producer's recovery. Each ends when every subscription that receives the
-  producer has taken its `snapshot_complete`; it fails when the API refuses it,
-  when the queue it waits for is lost (the connection, or a subscription's
-  channel), and when nothing of it is heard for `WithSnapshotCompleteDeadline`
-  after the API accepted it. One that no subscription awaits, because none
-  received the producer when it was asked for or the last that did closed before
-  taking its `snapshot_complete`, is still asked for and has its request id, but
-  nothing says its snapshot reached the client: it fails, for "no session awaits its
-  snapshot complete, so nothing says it arrived", once the API has accepted it. A producer going down for any other reason (a
+  producer's recovery. Each waits only for the subscriptions that can receive its
+  event: those that receive the producer and are not bound to other events
+  (`WithSpecificEvents` narrows a subscription to its events only when the interest is
+  the specified-events one; a subscription of another interest that carries events
+  receives the producer whole). It ends when every one of them has taken its
+  `snapshot_complete`; it fails when the API refuses it, when the queue it waits for is
+  lost (the connection, or the channel of one of those subscriptions), and when nothing
+  of it is heard for `WithSnapshotCompleteDeadline` after the API accepted it. A
+  subscription that cannot receive the event never completes, fails, defers or delays
+  it, and what it takes of it counts for nothing. A subscription bound to one priority
+  only (high or low) still counts as a receiver of every event of its producers, though
+  an odds event recovery replays high-priority messages only (the open markets, as
+  `odds_change`) and a stateful one low-priority only (settlements and cancels): a
+  subscription bound to the other priority takes the `snapshot_complete`, which has no
+  priority, but none of the replay. So a low-priority-only subscription alone can complete
+  an odds event recovery with nothing delivered, and the lost queue of the one that gets
+  no message fails a recovery the other received whole (the mirror case for a stateful
+  one). Counting such a subscription only for the matching kind is not done; the
+  specified-events interest is narrowed per event, since its events are known up front.
+  The requested event is resolved to its canonical replay key: prefix `od`, a `competitor`
+  as a `tournament`, the same number. The replay is published only under that key, so a
+  specified-events subscription receives it only if it is bound literally to that key
+  (e.g. `od:tournament:7`); a subscription bound under another spelling does not receive
+  the replay and does not count as a receiver, and when no subscription can receive the
+  event the call is refused with `ErrNoEventReceiver`, before any request is sent: no
+  handle, nothing tracked, no pending slot taken (the refusal is counted with the other
+  refused requests and logged, the first and then one in a thousand). One whose last
+  receiving subscription closes while it is in flight, or while it still waits for a
+  channel (nothing is sent then), fails at that close. The reason is the drop (its
+  messages were dropped because the producer was disabled) if a subscription dropped it
+  and no closed one had taken its `snapshot_complete` and settled through it, else that no
+  receiver is left; one that a receiving subscription had taken and settled through
+  before stays completed. A subscription opened after the
+  request went out is not added to it. A producer going down for any other reason (a
   processing delay, an alive interval, an unsubscribed alive) does not end it. One asked for while a subscription
   is waiting for its queue to be bound waits for it. At most 128 per producer are
   pending; an identical request while one is in flight is that one, unless no
@@ -897,15 +995,23 @@ channels, read independently, so the SDK orders what it publishes:
 - `WithRecoveryMarkers(true)` puts the end of each recovery into `Messages()` itself:
   one `SessionMessage` with `RecoveryMarker` set (producer, request id, snapshot or
   event recovery, completed or failed) after every replay message of the recovery the
-  subscription was handed, for every subscription that awaited it. A consumer that
-  reads `Messages()` in order applies its buffered live messages when it reads the
-  marker. A failed marker means the SDK stopped waiting for that recovery: replay
+  subscription was handed before the request's `snapshot_complete`, for every subscription
+  that awaited it. A consumer that reads `Messages()` in order applies its buffered live
+  messages when it reads the marker. The feed can send a `snapshot_complete` when the
+  recovery's deadline passes, or when part of it failed, while replay of that request is
+  still on its way or is missing, and the SDK cannot tell it from a full one: replay
+  that arrives after it comes as ordinary messages, before or after the marker (the marker
+  is queued when the whole recovery has ended, not at that session's `snapshot_complete`),
+  so a consumer that flushes at a completed marker can see late replay over newer live
+  data and should
+  compare the replay's own timestamps and request ids with what it holds. A failed marker means the SDK stopped waiting for that recovery: replay
   messages of it that the broker still delivers afterwards are not dropped, they arrive
   as ordinary messages after the marker (carrying its request id where the message type
   has one), and the follow-up recovery has its own marker after its own replay. Off by
   default; nothing new is delivered then. The markers the SDK holds for a
   subscription that are not yet in `Messages()` are bounded (1024, on top of its buffer): past that the subscription ends with
-  `ErrRecoveryMarkersOverflow` and its waiting markers are released.
+  `ErrRecoveryMarkersOverflow`, its waiting markers are released, and an ordinary delivery
+  the pump holds for want of room in `Messages()` is lost with them.
 - `RecoveryEvents()` no longer drops what matters: the statuses of one producer are
   coalesced (the latest is delivered), the completion of an event recovery is delivered
   (at most 4096 wait for a channel nobody reads; past that the oldest is dropped with a
@@ -933,6 +1039,10 @@ What a client that relied on the earlier behaviour will see differently:
   `snapshot_complete`; a `SystemAliveOnly` subscription takes none. A slow
   subscription next to a fast one keeps the producer down longer, and a producer
   of both scopes with only a live-only subscription completes.
+- **A subscription of `SystemAliveOnly` with extended data gets no `snapshot_complete`
+  envelopes.** Was: with `WithExtendedDataReporting(true)` it was bound to the snapshot
+  key and received the raw `snapshot_complete` envelopes. Is: it is not bound to it (it
+  awaits no recovery), so none arrive.
 - **A recovery starts when a subscription exists.** Was: the first alive after
   `Connect` asked for a recovery. Is: a producer no subscription receives comes up
   on a fresh alive with no recovery, and the first `Subscribe` that covers it takes
@@ -982,11 +1092,14 @@ What a client that relied on the earlier behaviour will see differently:
   on a fresh alive, with no recovery; the first `Subscribe` that covers it takes it
   down (`OtherProducerStatusReason`), and its real first recovery ends with
   `ReturnedFromInactivityProducerStatusReason`.
-- **An event recovery with no subscription completes at the API's acceptance.** Was:
-  it waited for a `snapshot_complete` no subscription could take. Is: with no
-  subscription receiving the producer there is nothing to wait for; it completes when
-  the API accepts it, and the stream tells of it. With subscriptions, every subscription that receives
-  the producer must take its `snapshot_complete`.
+- **An event recovery waits only for the subscriptions that receive its event.** Was:
+  it waited for every subscription that receives the producer, including one bound to
+  other events (`WithSpecificEvents`), which is sent the `snapshot_complete` but not the
+  replay: the handle could complete with nothing delivered, and such a subscription could
+  fail, delay or defer a recovery it had no part in. Is: only the subscriptions that can
+  receive the event are waited for, and with none the call is refused with
+  `ErrNoEventReceiver` and nothing is sent (was: asked for, then failed at the API's
+  acceptance).
 - **`Producer.RecoveryInfo()` also tells a failure.** Was: set only when a request
   was accepted. Is: set when a request is accepted and when it fails (refused, or
   timed out), with `Successful() == false` for a failure. A request the close aborted
@@ -1045,6 +1158,18 @@ feed is trusted not to send such bodies. A reader that stops reading while the
 subscription buffer (256 messages by default) fills could hold about 2 GiB that
 way, from a few MiB of gzip traffic on the wire.
 
+The worst case in process is larger, since the broker's prefetch window comes on top:
+deliveries are acked when they are admitted to the buffer, so the buffer and the unacked
+window are different messages, and a subscription that is not read can hold up to
+(`WithSubscriptionBuffer` + `WithAMQPPrefetch`) × 8 MiB of message bodies: with the
+defaults (256 + 1000) × 8 MiB, about 9.8 GiB. This is per subscription: each
+`Subscribe` has its own buffer and its own consumer with its own prefetch window, so a
+client with several subscriptions that are not read can hold the sum, for example about
+19.6 GiB with two. A delivery received over the limit is held
+as received until it is handled, which the SDK does not bound; the broker's own message
+size limit does. Size the buffer and the prefetch for the memory you have, and read
+`Messages()`.
+
 ### Memory bound
 
 The per-entity caches are size-capped LRUs with a 12 h TTL; none of the
@@ -1090,6 +1215,13 @@ go func() {
 state := client.ConnectionState()                     // polling getter
 ```
 
+### Replay subscriptions
+
+`Subscribe(ctx, gosdk.WithReplay())` takes every message of the replay exchange.
+`WithMessageInterest` and `WithSpecificEvents` have no effect on it (an unknown
+message interest is still rejected): choose the events to replay through the replay
+queue API, `client.Replay().AddEvent`.
+
 ### Examples
 
 See [examples/](examples/) for working programs:
@@ -1098,6 +1230,7 @@ See [examples/](examples/) for working programs:
 - [examples/api_only/](examples/api_only/main.go) — catalog reads without AMQP
 - [examples/recovery/](examples/recovery/main.go) — RecoveryHandle usage
 - [examples/multi_locale/](examples/multi_locale/main.go) — locale fill-in
+- [examples/resume/](examples/resume/main.go) — restore the resume point, with the too-old fallback
 - [examples/replay/](examples/replay/main.go) — replay API
 - [examples/graceful/](examples/graceful/main.go) — clean shutdown
 
