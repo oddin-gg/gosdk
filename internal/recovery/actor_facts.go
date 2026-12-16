@@ -28,6 +28,8 @@ type factOpened struct {
 	interest   types.MessageInterest
 	at         Stamp
 	registered map[int]enableReading
+	// events are the events a session of the specified-events interest is bound to.
+	events map[types.URN]struct{}
 }
 
 // factClosed is a session of the client gone.

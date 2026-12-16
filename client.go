@@ -1857,6 +1857,7 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 
 	sub := c.newSubscription(session)
 
+	bindSessionToEvents(session, subCfg)
 	if err := c.openAndAdmit(ctx, session, sub, routingKeys, &mi); err != nil {
 		return nil, err
 	}
@@ -1864,6 +1865,22 @@ func (c *Client) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 	go c.pumpSubscription(sub) //nolint:contextcheck // abort path is the documented Background-rooted shutdown chain
 
 	return sub, nil
+}
+
+// bindSessionToEvents tells a session of the specified-events interest the events its routing
+// keys are bound to (routingKeys binds those of these events alone), so an event recovery of
+// any other event neither waits for the subscription nor is held back by it. A subscription
+// of any other interest receives its producers whole, whatever events it carries, and is told
+// nothing.
+func bindSessionToEvents(session sdkOddsFeedSession, subCfg subscribeConfig) {
+	if subCfg.messageInterest != types.SpecifiedMatchesOnlyMessageInterest {
+		return
+	}
+	if b, ok := session.(interface {
+		bindToEvents(map[types.URN]struct{})
+	}); ok {
+		b.bindToEvents(subCfg.specificEvents)
+	}
 }
 
 // newSubscription builds the subscription over a session, with the buffer the client is
@@ -2806,6 +2823,31 @@ type RecoveryHandle = recovery.Handle
 // the feed pipeline to be UP: before Connect completes (or while it is
 // still connecting) this reports ErrManagerNotOpen, and once Close has
 // begun it reports ErrAlreadyClosed (match with errors.Is).
+//
+// The recovery waits only for the subscriptions that can receive the
+// event: those that receive the producer and are not bound to other
+// events (WithSpecificEvents). With none it is refused with
+// ErrNoEventReceiver, before any request is sent. One whose last
+// receiving subscription closes while it is in flight, or while it
+// still waits for a channel, ends Failed at that close: for the drop if a
+// subscription dropped it, else because no receiver is left. That is
+// unless a receiving subscription already took the recovery's
+// snapshot_complete and settled through it before closing, in which case
+// the recovery completes instead. The requested event is resolved to its
+// canonical replay key (prefix "od", a competitor as a tournament, the
+// same number), and a specified-events subscription counts only if it is
+// bound literally to that key.
+//
+// A subscription counts as a receiver of every event of the producers it
+// receives, whatever its interest, a priority-only one (high or low priority
+// messages only) included. That is not exact: an odds event recovery
+// replays the open markets as high-priority messages only, a stateful one
+// settlements and cancels as low-priority only, so a subscription bound to
+// the other priority takes the snapshot_complete (it has no priority) but
+// none of the replay, and a Completed recovery does not mean a given
+// subscription held messages of it. Only a subscription bound to specific
+// events (WithSpecificEvents) is narrowed per event, because its events are
+// known up front.
 func (c *Client) RecoverEventOdds(ctx context.Context, producerID int, eventID types.URN) (*RecoveryHandle, error) {
 	rmgr, err := c.readyRecoveryManager()
 	if err != nil {
@@ -2819,7 +2861,8 @@ func (c *Client) RecoverEventOdds(ctx context.Context, producerID int, eventID t
 }
 
 // RecoverEventStateful initiates a stateful-recovery for a single event.
-// Same ctx/admission/lifecycle contract as RecoverEventOdds.
+// Same ctx/admission/lifecycle contract as RecoverEventOdds, and the same
+// rule for which subscriptions count as receivers of the event.
 func (c *Client) RecoverEventStateful(ctx context.Context, producerID int, eventID types.URN) (*RecoveryHandle, error) {
 	rmgr, err := c.readyRecoveryManager()
 	if err != nil {

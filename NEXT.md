@@ -1190,9 +1190,7 @@ trusted to stamp its messages.
 A session's
 end (`OnFeedSessionGone`) is told once both its channel consumer and its loop have
 exited (`sessionGone`): a graceful close stops the consumer first, and a
-snapshot_complete the loop still drains reaches the recovery before the end. An event recovery no session awaits and none saw ends failed with
-`errNotAwaited`, on the API's acceptance or when its last awaited session closes, never
-completed: nothing says its snapshot reached the client.
+snapshot_complete the loop still drains reaches the recovery before the end. An event recovery waits only for the sessions that can receive its event (with a lane of its producer, and not bound to other events when the interest is the specified-events one); with none the call is refused with `ErrNoEventReceiver` before any request is sent, and when its last receiving session closes in flight it ends failed with `errNotAwaited` (with `errDiscarded` instead when a session dropped it and no closed one settled through its `snapshot_complete`), never completed unless a session settled through its `snapshot_complete` first: nothing else says its snapshot reached the client. One still deferred (waiting for a receiver's channel) fails at once with `errNoReceiver` when its last receiver closes, nothing sent. The requested event is resolved to its canonical replay key (prefix `od`, a competitor as a tournament, same number) and matched against the session's bound events taken literally, since the queue is bound to the subscribed URNs as written (`eventKey` carries the prefix; `keyOfEvent` vs `literalEventKey`).
 
 ### Staying quiet for API-only clients
 

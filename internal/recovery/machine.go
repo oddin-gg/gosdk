@@ -239,6 +239,7 @@ type machineCounters struct {
 	unknownProducers   int
 	eventRequested     int
 	eventRefused       int
+	eventNoReceiver    int // of eventRefused, the refusals because no session receives the event
 	eventExpired       int
 	eventAbandoned     int
 	// resets are the resets the transport made; resetRequestsFailed the resets
@@ -291,7 +292,7 @@ type enableReading struct {
 // caller took then too, before the session could drop a delivery of a disabled producer
 // (missedToggle). A producer it has no reading of is judged by the machine's reading alone.
 func (m *machine) sessionOpened(id uuid.UUID, interest types.MessageInterest, openedAt Stamp, registered map[int]enableReading) {
-	m.openSession(id, interest, openedAt, registered, true)
+	m.openSession(id, interest, nil, openedAt, registered, true)
 }
 
 // sessionOpening registers a session whose queue is not bound yet, as
@@ -300,15 +301,23 @@ func (m *machine) sessionOpened(id uuid.UUID, interest types.MessageInterest, op
 // recovery asked for before would send its snapshot to a queue that does not
 // exist, and its snapshot_complete with it.
 func (m *machine) sessionOpening(id uuid.UUID, interest types.MessageInterest, openedAt Stamp, registered map[int]enableReading) {
-	m.openSession(id, interest, openedAt, registered, false)
+	m.openSession(id, interest, nil, openedAt, registered, false)
 }
 
-func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, openedAt Stamp, registered map[int]enableReading, bound bool) {
+// sessionOpeningFor is sessionOpening for a session whose interest is restricted to specific
+// events: events are the ones it is bound to, the only events whose messages it receives.
+// The set is of no concern to a session of any other interest, which receives its producers
+// whole.
+func (m *machine) sessionOpeningFor(id uuid.UUID, interest types.MessageInterest, events map[types.URN]struct{}, openedAt Stamp, registered map[int]enableReading) {
+	m.openSession(id, interest, events, openedAt, registered, false)
+}
+
+func (m *machine) openSession(id uuid.UUID, interest types.MessageInterest, events map[types.URN]struct{}, openedAt Stamp, registered map[int]enableReading, bound bool) {
 	if m.session(id) != nil {
 		m.log.Warnf("Session %s opened twice; the second is ignored", id)
 		return
 	}
-	s := &session{id: id, interest: interest, lost: !bound, openedAt: openedAt, registered: registered}
+	s := &session{id: id, interest: interest, events: events, eventKeys: eventKeysOf(events), lost: !bound, openedAt: openedAt, registered: registered}
 	m.sessions = append(m.sessions, s)
 	if !hasLane(interest) {
 		// a client's alive-only session receives no producer's messages: no
@@ -411,7 +420,9 @@ func (m *machine) missedToggle(t *track, l *lane, registered enableReading, read
 // completions at once, so a recovery that waited only for it completes. Once
 // the feed is closing, which is when the sessions close, it leaves the
 // checkpoints only: a recovery it was waiting for has not completed, and no
-// producer is up for it.
+// producer is up for it. An event recovery a session dropped that nobody is awaited for
+// waits for the API's answer only while a session that dropped it is still open: when the
+// last one has closed, it ends at that close, for the drop.
 func (m *machine) sessionClosed(id uuid.UUID) {
 	s := m.removeSession(id)
 	if s == nil || m.closing {
@@ -448,6 +459,12 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 	m.releaseDeferred()
 	for _, e := range m.sortedEvents() {
 		if !e.awaited[id] {
+			// the last session that dropped it closes, after the others did: nobody is left
+			// that could still be answered, so it ends as the close of the last awaited one
+			// would have ended it
+			if e.discarded[id] && len(e.awaited) == 0 && e.ready() && !m.discardedOpen(e) {
+				m.eventNoneAwaited(e)
+			}
 			continue
 		}
 		// a session that closed with the marker received but not settled through is no
@@ -459,8 +476,11 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		delete(e.seen, id)
 		// as for a recovery: with no snapshot_complete seen, and none left to wait
 		// for, the API's answer decides (a snapshot_complete seen has accepted it);
-		// with none left, eventNoneAwaited says whether it completed
-		if e.ready() && e.accepted {
+		// with none left, eventNoneAwaited says whether it completed; a request none received
+		// and no session dropped does not wait for the API's answer, which no session is
+		// left to make use of (one a session dropped that is still open is ended by its
+		// marker or the answer; one whose session has closed since has no one to wait for)
+		if e.ready() && (e.accepted || (len(e.awaited) == 0 && !m.discardedOpen(e))) {
 			if len(e.awaited) == 0 {
 				m.eventNoneAwaited(e)
 			} else {
@@ -1564,8 +1584,20 @@ func (m *machine) takeOutOfEventRecovery(e *eventActive, s *session) {
 	}
 }
 
-// eventNoneAwaited ends an accepted event recovery that no session is awaited for: as
-// failed for the drop when sessions took it out of it and none that had it closed; as
+// discardedOpen says whether a session that dropped the event recovery is still open: only
+// its marker could still tell the API took the request. e.discarded keeps the ones that have
+// closed, so that how the recovery ended does not depend on the order of the drop and the close.
+func (m *machine) discardedOpen(e *eventActive) bool {
+	for id := range e.discarded {
+		if m.session(id) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// eventNoneAwaited ends an event recovery, accepted or not, that no session is awaited for: as
+// failed for the drop when sessions took it out of it (open or closed since) and none that had it closed; as
 // failed, not completed, when no session that closed had an accepted receipt and settled
 // through it (delivered; eventNotAwaited); else as completed.
 func (m *machine) eventNoneAwaited(e *eventActive) {
@@ -2849,9 +2881,12 @@ var (
 	// because the client had the producer disabled.
 	errDiscarded = errors.New("its messages were dropped because the producer was disabled")
 	// errNotAwaited is why an event recovery ends failed, not completed, when no session
-	// awaits its snapshot_complete and none saw it: no session received the producer when
-	// it was asked for, or the last that did closed before it.
-	errNotAwaited = errors.New("no session awaits its snapshot complete, so nothing says it arrived")
+	// awaits its snapshot_complete and none saw it: the last that received the event closed
+	// before it arrived.
+	errNotAwaited = errors.New("no session that receives the event is left, so nothing says its snapshot complete arrived")
+	// errNoReceiver is why an event recovery that waited for a channel ends failed: the
+	// sessions that received the event closed meanwhile.
+	errNoReceiver = errors.New("no session that receives the event is left")
 )
 
 // recoverEvent asks for one event's messages again, odds or stateful, and
@@ -2891,6 +2926,18 @@ func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool)
 		m.log.Debugf("Event recovery of %s not accepted: the connection is not up", eventID.ToString())
 		return 0, errEventRecoveryConnectionDown
 	}
+	if len(m.eventReceivers(t, eventID)) == 0 {
+		// nobody could receive what it sends, or its snapshot_complete: refused before any
+		// request, and nothing is tracked or counted against the producer's slots
+		m.counters.eventRefused++
+		m.counters.eventNoReceiver++
+		if n := m.counters.eventNoReceiver; n == 1 || n%1000 == 0 {
+			m.log.Warnf("Event recovery of %s of producer %d not accepted: no session receives it, %d refused so far", eventID.ToString(), producerID, n)
+		} else {
+			m.log.Debugf("Event recovery of %s of producer %d not accepted: no session receives it", eventID.ToString(), producerID)
+		}
+		return 0, fmt.Errorf("recovery: producer %d, event %s: %w", producerID, eventID.ToString(), ErrNoEventReceiver)
+	}
 	if n := m.pendingEvents(producerID); n >= maxPendingEventRecoveries {
 		m.counters.eventRefused++
 		m.log.Debugf("Event recovery of %s not accepted: %d in flight for producer %d", eventID.ToString(), n, producerID)
@@ -2898,7 +2945,7 @@ func (m *machine) recoverEvent(producerID int, eventID types.URN, stateful bool)
 			producerID, n, ErrTooManyPendingEventRecoveries)
 	}
 	requestID := m.newRequestID()
-	if m.awaitsChannel(t) {
+	if m.awaitsChannelForEvent(t, eventID) {
 		// a session that receives it has lost its channel: its snapshot could go to
 		// either queue, or to none
 		m.log.Debugf("Event recovery of %s waits for a session's channel", eventID.ToString())
@@ -2942,7 +2989,7 @@ func (m *machine) issueEvent(t *track, requestID int, eventID types.URN, statefu
 		askedMono:   askedMono,
 		seq:         m.nextSeq(),
 		requestedAt: t.producerNow(now),
-		awaited:     m.awaited(t),
+		awaited:     m.awaitedEvent(t, eventID),
 		seen:        make(map[uuid.UUID]bool),
 		heardAt:     now.mono,
 	}
@@ -2969,7 +3016,11 @@ func (m *machine) releaseDeferred() {
 		switch {
 		case m.closing:
 			m.failDeferred(d, errFeedClosing)
-		case m.awaitsChannel(t):
+		case len(m.eventReceivers(t, d.eventID)) == 0:
+			// the sessions that received it are gone: nothing it sends would reach one
+			m.counters.eventAbandoned++
+			m.failDeferred(d, errNoReceiver)
+		case m.awaitsChannelForEvent(t, d.eventID):
 			waiting = append(waiting, d)
 		case !m.connected:
 			m.counters.eventRefused++
@@ -4057,6 +4108,17 @@ func (m *machine) awaitsChannel(t *track) bool {
 	return false
 }
 
+// awaitsChannelForEvent is awaitsChannel for the sessions that receive the event: a session
+// that cannot receive it, whatever its channel, holds nothing of its recovery back.
+func (m *machine) awaitsChannelForEvent(t *track, event types.URN) bool {
+	for _, s := range m.eventReceivers(t, event) {
+		if s.underway != 0 || s.lost {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *machine) aliveRecent(t *track, mono time.Duration) bool {
 	return t.hasAlive && !t.inactive && mono-t.lastAliveAt <= m.settings.maxInactivity
 }
@@ -4086,6 +4148,100 @@ func (m *machine) awaited(t *track) map[uuid.UUID]bool {
 		if s.lane(t.id) != nil {
 			awaited[s.id] = true
 		}
+	}
+	return awaited
+}
+
+// eventKey identifies an event by its prefix, type and number: the key of a queue binding, or
+// the canonical key the recovery API publishes a replay under. The two are not interchangeable:
+// a session's queue is bound to the URN as subscribed, while the API publishes the replay under
+// the canonical "od:" key of the event it resolved.
+type eventKey struct {
+	prefix string
+	typ    string
+	id     int
+}
+
+// keyOfEvent is the canonical replay key of an event URN as the recovery API resolves it: the
+// prefix "od", "competitor" read as "tournament", the same number. The API ignores the prefix
+// and reads a competitor id as a tournament id, and publishes the replay under that key.
+func keyOfEvent(u types.URN) eventKey {
+	typ := u.Type
+	if typ == competitorEventType {
+		typ = string(types.TournamentEventType)
+	}
+	return eventKey{prefix: canonicalEventPrefix, typ: typ, id: u.ID}
+}
+
+const (
+	competitorEventType = "competitor"
+	// canonicalEventPrefix is the prefix the recovery API publishes a replay under.
+	canonicalEventPrefix = "od"
+)
+
+// literalEventKey is the eventKey of an event URN as written: what a session's queue is bound
+// to, since the transport binds each subscribed URN literally.
+func literalEventKey(u types.URN) eventKey {
+	return eventKey{prefix: u.Prefix, typ: u.Type, id: u.ID}
+}
+
+// eventKeysOf is the set of literalEventKeys of the events a session is bound to: the keys its
+// queue is actually bound to.
+func eventKeysOf(events map[types.URN]struct{}) map[eventKey]struct{} {
+	if events == nil {
+		return nil
+	}
+	keys := make(map[eventKey]struct{}, len(events))
+	for u := range events {
+		keys[literalEventKey(u)] = struct{}{}
+	}
+	return keys
+}
+
+// receivesEvent reports whether the session can receive the messages of the event: a
+// session bound to specific events (the specified-events interest) only those of its events;
+// a session of any other interest receives its producers whole, whatever events it carries.
+// That holds for a session bound to one priority only (hi.* or lo.* keys) too. Such a session
+// counts as a receiver of every event of its producers, which is not exact: an odds event
+// recovery replays the open markets as odds_change, high priority, and a stateful one
+// settlements and cancels, low priority, so a session bound to the other priority receives
+// none of its messages. It still takes the snapshot_complete, which has no priority, so a
+// low-priority-only session alone can complete an odds event recovery with nothing delivered,
+// and a lost queue of the one that gets no message fails a recovery the other received whole.
+// Counting a priority-only session as a receiver for the matching kind only is not done here.
+// The specified-events interest differs because its set of events is known up front. The
+// requested event is resolved to its canonical replay key (keyOfEvent: prefix "od", a
+// competitor as a tournament, same number) and compared with the session's events taken
+// literally as its queue is bound (literalEventKey): the replay is published only under that
+// canonical key, so a session bound to another spelling of the event would take its
+// snapshot_complete but never the replay.
+func (s *session) receivesEvent(event types.URN) bool {
+	if s.interest != types.SpecifiedMatchesOnlyMessageInterest {
+		return true
+	}
+	_, ok := s.eventKeys[keyOfEvent(event)]
+	return ok
+}
+
+// eventReceivers are the sessions that can receive the messages of the event of the producer:
+// those with a lane of the producer that receive the event. Every one takes snapshot_complete
+// (an alive-only session has no lane), so they are also the sessions an event recovery waits
+// for.
+func (m *machine) eventReceivers(t *track, event types.URN) []*session {
+	var out []*session
+	for _, s := range m.sessions {
+		if s.lane(t.id) != nil && s.receivesEvent(event) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// awaitedEvent are the sessions an event recovery waits for: the receivers of the event.
+func (m *machine) awaitedEvent(t *track, event types.URN) map[uuid.UUID]bool {
+	awaited := make(map[uuid.UUID]bool)
+	for _, s := range m.eventReceivers(t, event) {
+		awaited[s.id] = true
 	}
 	return awaited
 }
@@ -4582,6 +4738,12 @@ func (t *track) offsetAt(at Stamp) time.Duration {
 type session struct {
 	id       uuid.UUID
 	interest types.MessageInterest
+	// events are the events a session of the specified-events interest is bound to: the only
+	// events whose messages it receives. Of no concern to a session of any other interest.
+	events map[types.URN]struct{}
+	// eventKeys are the same events by literalEventKey, the keys its queue is bound to, what
+	// receivesEvent matches the canonical replay key against.
+	eventKeys map[eventKey]struct{}
 	// openedAt is the reading of the clock the session took as it registered, before its queue
 	// was bound, and registered the reading of each producer's enabled state it took then: what
 	// a lane it gets later, when the machine learns its producer (addTrack), is judged by
