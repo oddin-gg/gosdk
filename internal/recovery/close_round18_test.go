@@ -74,6 +74,67 @@ func TestReachedBy_OnlyARecoveryThatAskedNoLaterStandsForTheEarlierOnes(t *testi
 	}
 }
 
+// A clamped recovery (after later than netAfter) clears from both stores only the timed starts
+// before netAfter: a start at netAfter or between it and after stands, and so does an
+// undelivered full snapshot's zero.
+func TestReachedBy_ClampedRecoveryClearsOnlyStartsBeforeTheWindowEdge(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.aliveOffBy(pre, 90*time.Minute, true)
+	f.complete(f.lastSnapshot(pre), 1)
+	for range 3 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, 90*time.Minute, true)
+		gen := f.now().Add(90 * time.Minute)
+		f.m.processed(sid(1), f.gen(1), pre, gen, f.m.markOf(pre, gen, f.stamp()), f.stamp(), 0)
+	}
+	f.lost(1)
+	f.reopened(1)
+	f.aliveOffBy(pre, 90*time.Minute, true)
+	tr := f.m.byID[pre]
+	a := tr.active
+	if a == nil || a.netAfter.IsZero() || !a.after.After(a.netAfter) {
+		t.Fatalf("setup: no clamped recovery in flight: %+v", a)
+	}
+	expired := a.netAfter.Add(-time.Second)
+	atEdge := a.netAfter
+	between := a.netAfter.Add(a.after.Sub(a.netAfter) / 2)
+	full := time.Time{}
+	id := sid(1)
+	mk := func(requestID int, at time.Time) ended {
+		return ended{requestID: requestID, seq: 1, retry: retryRange{after: at}, undelivered: map[uuid.UUID]bool{id: true}}
+	}
+	tr.ended = []ended{
+		mk(1, expired),
+		mk(2, atEdge),
+		mk(3, between),
+		mk(4, full),
+	}
+	ln := laneOf(f, 1, pre)
+	ln.owed = starts(nil).with(expired).with(atEdge).with(between).with(full)
+	f.m.reachedBy(tr, a, id)
+	cases := []struct {
+		name     string
+		at       time.Time
+		wantKept bool
+		endedIdx int
+	}{
+		{"expired", expired, false, 0},
+		{"at netAfter", atEdge, true, 1},
+		{"between netAfter and after", between, true, 2},
+		{"full snapshot", full, true, 3},
+	}
+	for _, c := range cases {
+		if got := tr.ended[c.endedIdx].undelivered[id]; got != c.wantKept {
+			t.Errorf("%s: ended.undelivered kept = %v, want %v", c.name, got, c.wantKept)
+		}
+		if got := containsTime(ln.owed, c.at); got != c.wantKept {
+			t.Errorf("%s: lane.owed kept = %v, want %v (owed %v)", c.name, got, c.wantKept, ln.owed)
+		}
+	}
+}
+
 // timedRecoveryWaitingOnlyForSession1 is two sessions, session 2 having missed a full snapshot of
 // the prematch producer; a timed recovery of the live producer is in flight, settled for session
 // 2 and waiting only for session 1.

@@ -296,6 +296,25 @@ func TestBreakerWindowLate_HeldLateAliveLostBeforeSettleKeepsTheCheckpoint(t *te
 	if l.gap == nil || !l.gap.from.Equal(c) {
 		t.Errorf("the loss gap starts at %v, want the checkpoint %s (not the completion's start %s)", l.gap, fmtTime(c), fmtTime(x))
 	}
+	if l.gap != nil && !containsTime(l.gap.asked, x) {
+		t.Errorf("the loss gap's asked starts %v do not hold the completion's start %s", l.gap.asked, fmtTime(x))
+	}
+	afterLoss, ok := f.resume(pre)
+	if !ok {
+		t.Errorf("no point is published after the loss")
+	}
+	if afterLoss.After(x) {
+		t.Errorf("the published point %s is later than the start %s the loss gap asks again", fmtTime(afterLoss), fmtTime(x))
+	}
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	next := f.lastSnapshot(pre)
+	if next.requestID == req.requestID {
+		t.Fatalf("no recovery was asked after the loss")
+	}
+	if next.after.After(x) {
+		t.Errorf("the next request asks from %s, later than the completion's start %s", fmtTime(next.after), fmtTime(x))
+	}
 }
 
 // A held late alive, then a full snapshot completes after its take, before the settle: the
@@ -316,6 +335,36 @@ func TestBreakerWindowLate_HeldLateAliveBeforeAFullSnapshotCompletionPublishesZe
 	f.advance(time.Second)
 	f.complete(first, 1)
 	expect(t, len(l.held), 1, "setup: still held after the completion")
+	point, ok := f.resume(pre)
+	expect(t, ok, true, "a point is published")
+	expect(t, point.IsZero(), true, "the published point is the zero time while the held alive may owe the full snapshot")
+}
+
+// A held late alive taken before a full snapshot completes, with the lane's checkpoint already
+// non-zero: the jump the completion gives the lane holds the full snapshot's zero, and the
+// lane still owes it, so the published point is the zero time.
+func TestBreakerWindowLate_HeldLateAliveBeforeAFullSnapshotCompletionWithACheckpointPublishesZero(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	f.alive(live)
+	first := f.lastSnapshot(pre)
+	expect(t, first.after.IsZero(), true, "setup: a full snapshot")
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, 0)
+	l := laneOf(f, 1, pre)
+	if l.checkpoint.IsZero() {
+		t.Fatalf("setup: the lane has no checkpoint")
+	}
+	at := f.now().Add(-25 * time.Second)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, f.stamp(), true, true)
+	expect(t, len(l.held), 1, "setup: held, not judged")
+	f.advance(time.Second)
+	f.complete(first, 1)
+	expect(t, len(l.held), 1, "setup: still held after the completion")
+	tr := f.m.byID[pre]
+	expect(t, f.m.owesFullSnapshot(tr), true, "the lane owes the full snapshot held by the completion's jump")
 	point, ok := f.resume(pre)
 	expect(t, ok, true, "a point is published")
 	expect(t, point.IsZero(), true, "the published point is the zero time while the held alive may owe the full snapshot")
@@ -649,24 +698,32 @@ func TestBreakerWindowLate_OwedStartOutOfTheWindowIsAskedOnceAndClearsWhenTheLan
 	expect(t, containsTime(l.lateAsked, x), true, "setup: the late start owes x")
 	// x leaves the window: a producer whose window is one minute is not this feed's, so the
 	// start is moved back instead
+	before := len(f.snapshots(pre))
 	l.lateAsked = starts{f.now().Add(-61 * time.Minute)}
 	f.runWithAlives(30 * time.Second)
 	f.live(1, pre, 0)
 	f.runWithAlives(30 * time.Second)
 	calls := len(f.snapshots(pre))
+	if calls == before {
+		t.Fatalf("no recovery was asked for the owed start")
+	}
 	next := f.lastSnapshot(pre)
+	if next.requestID == req.requestID {
+		t.Fatalf("the last request is still the completed one %d", req.requestID)
+	}
 	low := lowOf(f, pre)
-	if !next.after.IsZero() && next.after.Before(low) {
-		t.Fatalf("asked from %s, before the window's start %s", fmtTime(next.after), fmtTime(low))
+	if next.after.IsZero() || next.after.Before(low) || next.after.After(low.Add(edgeMargin(f.m.byID[pre]))) {
+		t.Fatalf("asked from %s, want within [%s, %s]", fmtTime(next.after), fmtTime(low), fmtTime(low.Add(edgeMargin(f.m.byID[pre]))))
 	}
 	f.complete(next, 1, 2)
 	f.runWithAlives(2 * time.Minute)
 	expect(t, len(f.snapshots(pre)), calls, "nothing is asked again once it completed")
 	expect(t, f.isDown(pre), false, "the producer is up")
 	expect(t, l.lateSet, false, "the lane is on time again")
+	expect(t, len(l.lateAsked), 0, "no owed start is left")
 	point, _ := f.resume(pre)
-	if point.Before(lowOf(f, pre).Add(-time.Hour)) {
-		t.Errorf("a point of %s is still published, an hour before the window's start: the owed start did not clear", fmtTime(point))
+	if point.Before(lowOf(f, pre)) {
+		t.Errorf("the point %s is before the window's start %s: the owed start did not clear", fmtTime(point), fmtTime(lowOf(f, pre)))
 	}
 }
 

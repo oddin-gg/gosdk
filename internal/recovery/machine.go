@@ -1156,9 +1156,18 @@ func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) start
 	return asked
 }
 
-// laneHeldAsked is heldAsked and the starts a late lane keeps (lane.lateAsked).
+// laneHeldAsked is heldAsked, the starts of the completions that moved the lane's checkpoint
+// after a held late alive's take (a delivery held until the session settled, judged after a
+// completion it did not wait behind), and the starts a late lane keeps (lane.lateAsked).
 func (m *machine) laneHeldAsked(t *track, s *session, l *lane, from time.Time) starts {
 	asked := m.heldAsked(t, s, l, from)
+	for _, h := range l.held {
+		for _, j := range l.jumps {
+			if j.at > h.at {
+				asked = asked.withAll(j.asked)
+			}
+		}
+	}
 	if l.lateSet {
 		asked = asked.withAll(l.lateAsked)
 	}
