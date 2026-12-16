@@ -3,6 +3,7 @@ package recovery
 import (
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,30 +34,40 @@ func lowOf(f *feed, p int) time.Time {
 // A start asked again before the window, a gap's own start inside it, a re-issue after a
 // refusal (track.refused): the request is never before the window's start (the API refuses
 // it), never later than the start inside the window, and an inside start asked again is kept.
+// With an alive delayed in transit the earliest and latest window boundaries differ: the first
+// request keeps an asked start between them, and after a refusal the retry asks from the latest
+// boundary plus the margin, judged at the latest boundary.
 func TestBreakerWindowLate_RefusedReissueKeepsInsideStartsAndStaysInTheWindow(t *testing.T) {
 	for _, refused := range []bool{false, true} {
-		for _, askedAt := range []time.Duration{-61 * time.Minute, -30 * time.Minute} {
-			t.Run(fmt.Sprintf("refused=%v asked=%v", refused, askedAt), func(t *testing.T) {
-				f := windowFeed(t, 60, 1)
-				tr := f.m.byID[live]
-				now := f.now()
-				from := now.Add(-5 * time.Minute)
-				asked := now.Add(askedAt)
-				tr.gap = &gap{from: from, asked: starts(nil).with(asked)}
-				tr.refused = refused
-				low := lowOf(f, live)
-				after, _ := f.m.after(tr, f.m.oldestGap(tr))
-				if after.Before(low) {
-					t.Fatalf("asked from %s, before the window's start %s", fmtTime(after), fmtTime(low))
-				}
-				if after.After(from) {
-					t.Fatalf("asked from %s, later than the gap's own start %s", fmtTime(after), fmtTime(from))
-				}
-				if !asked.Before(low) && after.After(asked) {
-					t.Fatalf("asked from %s, later than the inside start %s", fmtTime(after), fmtTime(asked))
-				}
-			})
-		}
+		t.Run(fmt.Sprintf("refused=%v", refused), func(t *testing.T) {
+			f := windowFeed(t, 60, 1)
+			tr := f.m.byID[live]
+			now := f.now()
+			f.m.alive(live, now.Add(-30*time.Second), now.Add(-30*time.Second), f.stamp(), true) // delayed by 30s
+			from := now.Add(-5 * time.Minute)
+			asked := now.Add(-60*time.Minute - 15*time.Second)
+			earliestLow := tr.earliestNow(f.stamp()).Add(-time.Hour)
+			latestLow := tr.latestNow(f.stamp()).Add(-time.Hour)
+			if !asked.After(earliestLow) || !asked.Before(latestLow) {
+				t.Fatalf("setup: asked %s is not between the earliest window start %s and the latest %s", fmtTime(asked), fmtTime(earliestLow), fmtTime(latestLow))
+			}
+			tr.gap = &gap{from: from, asked: starts(nil).with(asked)}
+			tr.refused = refused
+			after, judged := f.m.after(tr, f.m.oldestGap(tr))
+			if after.Before(earliestLow) {
+				t.Fatalf("asked from %s, before the window's start %s", fmtTime(after), fmtTime(earliestLow))
+			}
+			if after.After(from) {
+				t.Fatalf("asked from %s, later than the gap's own start %s", fmtTime(after), fmtTime(from))
+			}
+			if refused {
+				expectTime(t, after, latestLow.Add(edgeMargin(tr)), "the retry asks from the latest window's start plus the margin")
+				expectTime(t, judged, latestLow, "judged at the latest window's start")
+			} else {
+				expectTime(t, after, asked, "the first request keeps the asked start inside the earliest window")
+				expectTime(t, judged, asked, "judged at the same start")
+			}
+		})
 	}
 }
 
@@ -259,6 +270,155 @@ func TestBreakerWindowLate_HeldLateAliveTakenBeforeACompletionKeepsItsStart(t *t
 	if mid.After(x) {
 		t.Errorf("between the completion and the settle the point is %s, later than the start %s the held alive will owe", fmtTime(mid), fmtTime(x))
 	}
+}
+
+// A held late alive taken before a completion from x (x earlier than the lane's checkpoint c):
+// the published point is no later than x while the alive is held, and a loss of the queue before
+// the settle keeps c as the loss gap's raw start, not x.
+func TestBreakerWindowLate_HeldLateAliveLostBeforeSettleKeepsTheCheckpoint(t *testing.T) {
+	f, x, req := lanePastARecoveryStart(t)
+	l := laneOf(f, 1, pre)
+	c := l.checkpoint
+	if !c.After(x) {
+		t.Fatalf("setup: the checkpoint %s is not after the recovery's start %s", fmtTime(c), fmtTime(x))
+	}
+	taken := f.stamp()
+	at := f.now().Add(-25 * time.Second)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, taken, true, true)
+	expect(t, len(l.held), 1, "setup: held, not judged")
+	f.advance(time.Second)
+	f.complete(req, 1, 2)
+	point, _ := f.resume(pre)
+	if point.After(x) {
+		t.Errorf("the published point %s is later than the start %s the held alive will owe", fmtTime(point), fmtTime(x))
+	}
+	f.lost(1)
+	if l.gap == nil || !l.gap.from.Equal(c) {
+		t.Errorf("the loss gap starts at %v, want the checkpoint %s (not the completion's start %s)", l.gap, fmtTime(c), fmtTime(x))
+	}
+}
+
+// A held late alive, then a full snapshot completes after its take, before the settle: the
+// lane still owes the full snapshot, so the published point is the zero time.
+func TestBreakerWindowLate_HeldLateAliveBeforeAFullSnapshotCompletionPublishesZero(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	f.alive(live)
+	first := f.lastSnapshot(pre)
+	expect(t, first.after.IsZero(), true, "setup: a full snapshot")
+	f.runWithAlives(30 * time.Second)
+	at := f.now().Add(-25 * time.Second)
+	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, f.stamp(), true, true)
+	l := laneOf(f, 1, pre)
+	expect(t, len(l.held), 1, "setup: held, not judged")
+	f.advance(time.Second)
+	f.complete(first, 1)
+	expect(t, len(l.held), 1, "setup: still held after the completion")
+	point, ok := f.resume(pre)
+	expect(t, ok, true, "a point is published")
+	expect(t, point.IsZero(), true, "the published point is the zero time while the held alive may owe the full snapshot")
+}
+
+// A timed recovery fails and its start leaves the window before the retry succeeds: the clamped
+// retry completes and reaches the session, clearing the expired start from the ended records and
+// the lane's owed starts. A later unrelated queue loss then asks from the lane's own start, not
+// the window's edge.
+func TestBreakerWindowLate_ClampedRetryClearsTheExpiredStartOfAFailedTimedRecovery(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	f.runWithAlives(10 * time.Second)
+	f.lost(1)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	first := f.lastSnapshot(live)
+	start := first.after
+	if start.IsZero() {
+		t.Fatalf("setup: a timed recovery was owed but a full snapshot was asked")
+	}
+	f.refuse(first)
+	var clamped snapshotRequest
+	for i := 0; i < 1000; i++ {
+		f.clock.advance(10 * time.Second)
+		f.alive(pre)
+		f.alive(live)
+		f.sessionAlive(1, pre)
+		f.sessionAlive(1, live)
+		f.m.tick()
+		if f.inFlight(live) == 0 {
+			continue
+		}
+		last := f.lastSnapshot(live)
+		low := lowOf(f, live)
+		if last.after.After(low) && start.Before(low) {
+			clamped = last
+			break
+		}
+		f.refuse(last)
+	}
+	if clamped.requestID == 0 {
+		t.Fatalf("no clamped retry was issued after the start %s left the window", fmtTime(start))
+	}
+	l := laneOf(f, 1, live)
+	if len(l.owed) == 0 {
+		t.Fatalf("setup: no expired start was evicted into the lane's owed starts")
+	}
+	undelivered := false
+	for _, e := range f.m.byID[live].ended {
+		if e.undelivered[sid(1)] {
+			undelivered = true
+		}
+	}
+	if !undelivered {
+		t.Fatalf("setup: no ended record holds the session undelivered")
+	}
+	f.complete(clamped, 1)
+	if len(l.owed) != 0 {
+		t.Fatalf("the clamped retry left the expired start owed: %v", l.owed)
+	}
+	for _, e := range f.m.byID[live].ended {
+		if e.undelivered[sid(1)] {
+			t.Fatalf("ended recovery %d still holds session 1 undelivered past the window", e.requestID)
+		}
+	}
+	own := l.checkpoint
+	f.lost(1)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	again := f.lastSnapshot(live)
+	if again.requestID == clamped.requestID {
+		t.Fatalf("the later loss did not ask for a recovery")
+	}
+	expectTime(t, again.after, own, "the later loss asks from the lane's own start, not the window's edge")
+	if low := lowOf(f, live); again.after.Equal(low.Add(edgeMargin(f.m.byID[live]))) {
+		t.Fatalf("the later loss asks from the window's edge %s", fmtTime(again.after))
+	}
+}
+
+// A gap inside the window that asks again for a start before it: the request is clamped to the
+// window's edge, and the warning names the start it asks again for, not the gap's own start.
+func TestBreakerWindowLate_ClampOfAStartAskedAgainIsLogged(t *testing.T) {
+	f := windowFeed(t, 60, 1)
+	tr := f.m.byID[live]
+	now := f.now()
+	from := now.Add(-5 * time.Minute)
+	asked := now.Add(-61 * time.Minute)
+	tr.gap = &gap{from: from, asked: starts(nil).with(asked)}
+	f.m.gapSeq++
+	tr.gap.seq = f.m.gapSeq
+	f.logs.take()
+	f.m.maybeRequest(tr, f.m.mono())
+	r := f.lastSnapshot(live)
+	low := lowOf(f, live)
+	expectTime(t, r.after, low.Add(edgeMargin(tr)), "clamped to the edge")
+	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(r.requestID)+" of producer "+strconv.Itoa(live)+
+		": the gap began at "+asked.UTC().Format(time.RFC3339Nano)+
+		", before the producer's stateful recovery window of 60 minutes; asking from "+r.after.UTC().Format(time.RFC3339Nano)+
+		", no later than the window's start plus a margin, so "+r.after.Sub(asked).String()+
+		" of what the producer sent is not recovered, "+low.Sub(asked).String()+" of it from before the window")
 }
 
 func containsTime(ss starts, at time.Time) bool {
@@ -511,7 +671,8 @@ func TestBreakerWindowLate_OwedStartOutOfTheWindowIsAskedOnceAndClearsWhenTheLan
 }
 
 // Asked again and refused or never completed: the re-issues are never before the window's start
-// as the window moves on (the API refuses that), and the requests are paced.
+// as the window moves on (the API refuses that), and the requests are paced: none before each
+// backoff deadline, exactly one at it, and the slow retry interval after the re-issues are spent.
 func TestBreakerWindowLate_ReissuesOfAnOldAskedStartStayInsideTheWindowAndArePaced(t *testing.T) {
 	f := windowFeed(t, 4, 1)
 	tr := f.m.byID[live]
@@ -520,26 +681,47 @@ func TestBreakerWindowLate_ReissuesOfAnOldAskedStartStayInsideTheWindowAndArePac
 	f.m.gapSeq++
 	tr.gap.seq = f.m.gapSeq
 	f.alive(live)
-	f.advance(10 * time.Millisecond)
-	start := len(f.snapshots(live))
-	for i := 0; i < 40; i++ {
-		calls := f.snapshots(live)
-		last := calls[len(calls)-1]
-		if f.inFlight(live) == last.requestID {
-			if last.after.IsZero() {
-				t.Fatalf("a timed start was owed but a full snapshot was asked")
-			}
-			if low := lowOf(f, live); last.after.Before(low) {
-				t.Fatalf("round %d: asked from %s, before the window's start %s", i, fmtTime(last.after), fmtTime(low))
-			}
-			f.refuse(last)
-		}
-		f.runWithAlives(20 * time.Second)
+	req := f.lastSnapshot(live)
+	if req.after.IsZero() {
+		t.Fatalf("a timed start was owed but a full snapshot was asked")
 	}
-	total := len(f.snapshots(live)) - start
-	t.Logf("requests over 40 refused rounds of 20s: %d", total)
-	if total > 60 {
-		t.Errorf("%d requests in 800 seconds: not paced", total)
+	pauses := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, slowRetryInterval, slowRetryInterval}
+	for i, pause := range pauses {
+		if low := lowOf(f, live); req.after.Before(low) {
+			t.Fatalf("round %d: asked from %s, before the window's start %s", i, fmtTime(req.after), fmtTime(low))
+		}
+		if f.inFlight(live) != req.requestID {
+			t.Fatalf("round %d: the request is not in flight", i)
+		}
+		n := len(f.snapshots(live))
+		f.refuse(req)
+		elapsed := time.Duration(0)
+		for elapsed < pause {
+			step := min(time.Second, pause-elapsed)
+			f.advance(step)
+			elapsed += step
+			if elapsed < pause {
+				if len(f.snapshots(live)) != n {
+					t.Fatalf("round %d: a request went out %s after the failure, before the backoff %s", i, elapsed, pause)
+				}
+				if (elapsed/time.Second)%5 == 0 {
+					f.alive(live)
+				}
+			}
+		}
+		if got := len(f.snapshots(live)); got != n+1 {
+			t.Fatalf("round %d: %d requests at the backoff %s, want exactly one", i, got-n, pause)
+		}
+		req = f.lastSnapshot(live)
+		if f.inFlight(live) != req.requestID {
+			t.Fatalf("round %d: the request at the backoff is not in flight", i)
+		}
+		if req.after.IsZero() {
+			t.Fatalf("round %d: a timed start was owed but a full snapshot was asked", i)
+		}
+	}
+	if low := lowOf(f, live); req.after.Before(low) {
+		t.Fatalf("asked from %s, before the window's start %s", fmtTime(req.after), fmtTime(low))
 	}
 }
 
@@ -660,18 +842,29 @@ func TestBreakerWindowLate_ShortWindowLateLaneOwingAnOldStartAsksInsideTheWindow
 	expect(t, len(l.lateAsked), 0, "no owed start left")
 }
 
-// An alive delayed in transit makes the window's start read early; after a refusal the re-issue
-// reads the latest clock of the minute: the request is then no earlier than the API's window by
-// the on-time alives' reading.
+// An alive delayed in transit makes the window's start read early; the first request keeps an
+// asked start between the earliest and latest boundaries, and after a refusal the re-issue reads
+// the latest clock of the minute: the request is then no earlier than the API's window by the
+// on-time alives' reading, from the latest boundary plus the margin, judged at the latest boundary.
 func TestBreakerWindowLate_RefusedReissueWithADelayedAliveAsksFromInsideTheAPIsWindow(t *testing.T) {
 	f := windowFeed(t, 60, 1)
 	tr := f.m.byID[live]
 	now := f.now()
 	f.m.alive(live, now.Add(-30*time.Second), now.Add(-30*time.Second), f.stamp(), true) // delayed by 30s
-	tr.gap = &gap{from: now.Add(-5 * time.Minute), asked: starts(nil).with(now.Add(-61 * time.Minute))}
-	tr.refused = true
+	asked := now.Add(-60*time.Minute - 15*time.Second)
+	tr.gap = &gap{from: now.Add(-5 * time.Minute), asked: starts(nil).with(asked)}
+	earliestLow := tr.earliestNow(f.stamp()).Add(-time.Hour)
 	apiLow := tr.latestNow(f.stamp()).Add(-time.Hour)
-	after, _ := f.m.after(tr, f.m.oldestGap(tr))
+	if !asked.After(earliestLow) || !asked.Before(apiLow) {
+		t.Fatalf("setup: asked %s is not between the earliest window start %s and the latest %s", fmtTime(asked), fmtTime(earliestLow), fmtTime(apiLow))
+	}
+	after, judged := f.m.after(tr, f.m.oldestGap(tr))
+	expectTime(t, after, asked, "the first request keeps the asked start")
+	expectTime(t, judged, asked, "judged at the same start")
+	tr.refused = true
+	after, judged = f.m.after(tr, f.m.oldestGap(tr))
+	expectTime(t, after, apiLow.Add(edgeMargin(tr)), "the re-issue asks from the latest window's start plus the margin")
+	expectTime(t, judged, apiLow, "judged at the latest window's start")
 	if after.Before(apiLow) {
 		t.Fatalf("the re-issue asks from %s, before the window's start %s as the on-time alives place it", fmtTime(after), fmtTime(apiLow))
 	}

@@ -1656,16 +1656,21 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 // session is no longer among those they did not reach. Only a recovery that asked from no later
 // than the earlier one stands for it: a timed one does not hold what an earlier full snapshot
 // carried (state older than its start), so the session stays among those the full snapshot did
-// not reach.
+// not reach. A recovery clamped to the window's edge also stands for every timed one that
+// asked from before the window it judged (netAfter): what lay before it can no longer be
+// asked for, and keeping it owed would clamp every later recovery of the lane to the edge.
 func (m *machine) reachedBy(t *track, a *active, id uuid.UUID) {
+	clamped := a.after.After(a.netAfter)
 	for _, e := range t.ended {
-		if e.seq < a.seq && !a.after.After(e.retry.after) {
+		if e.seq < a.seq && (!a.after.After(e.retry.after) || clamped && !e.retry.after.IsZero() && e.retry.after.Before(a.netAfter)) {
 			delete(e.undelivered, id)
 		}
 	}
 	if s := m.session(id); s != nil {
 		if l := s.lane(t.id); l != nil {
-			l.owed = slices.DeleteFunc(slices.Clone(l.owed), func(at time.Time) bool { return !a.after.After(at) })
+			l.owed = slices.DeleteFunc(slices.Clone(l.owed), func(at time.Time) bool {
+				return !a.after.After(at) || clamped && !at.IsZero() && at.Before(a.netAfter)
+			})
 		}
 	}
 }
@@ -2111,8 +2116,9 @@ func (m *machine) request(t *track, mono time.Duration) {
 		m.counters.reissued++
 	}
 	m.log.Infof("Recovery %d of producer %d %s", requestID, t.id, fromWhere(after))
-	if after.After(gapStart) {
-		m.clamped(t, requestID, gapStart, judged, after)
+	effective := m.oldestAskedGap(t, gapStart)
+	if after.After(gapStart) || effective.Before(judged) {
+		m.clamped(t, requestID, effective, judged, after)
 	}
 	m.out.request(snapshotRequest{
 		producerID: t.id,
@@ -2600,6 +2606,13 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 		if l := s.lane(t.id); l != nil {
 			if l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() {
 				return true
+			}
+			for _, h := range l.held {
+				for _, j := range l.jumps {
+					if j.at > h.at && j.asked.fullSnapshot() {
+						return true
+					}
+				}
 			}
 			if m.settled {
 				late := l.late || l.lateSet
@@ -3595,6 +3608,15 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 		if l := s.lane(t.id); l != nil {
 			received = true
 			consider(l.start())
+			for _, h := range l.held {
+				for _, j := range l.jumps {
+					if j.at > h.at {
+						if at, ok := j.asked.earliestTimed(); ok {
+							consider(at)
+						}
+					}
+				}
+			}
 			if at, ok := l.lateAsked.earliestTimed(); l.lateSet && ok {
 				// the late start asks for the recoveries its queue may have lost again (lateAsked),
 				// as the delay recovery of the gap it becomes does (after)
@@ -5268,16 +5290,8 @@ func (l *lane) start() time.Time {
 		start = earlierOf(start, l.lateFrom)
 	}
 	for _, h := range l.held {
-		// not judged yet: as far back as it may be, the starts of completions handled
-		// after its take included
+		// not judged yet: as far back as it may be
 		start = earlierOf(start, l.checkpointAt(h.at))
-		for _, j := range l.jumps {
-			if j.at > h.at {
-				if at, ok := j.asked.earliestTimed(); ok {
-					start = earlierOf(start, at)
-				}
-			}
-		}
 	}
 	return start
 }
