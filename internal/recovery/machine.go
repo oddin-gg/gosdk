@@ -75,20 +75,29 @@ import (
 // only or stateful; any number run beside a producer's recovery, and each is
 // its own request. One asked for while another of the same event and kind is
 // in flight is that one; a producer has at most maxPendingEventRecoveries in
-// flight, and one more is refused. Like a recovery, an event recovery waits for
-// the snapshot_complete of every session that receives the producer when it
-// was asked for, and completes once each has seen it; a session that closes
-// stops being waited for. It does not wait for the producer to be up, and a
+// flight, and one more is refused. An event recovery waits for the
+// snapshot_complete of every session that receives the event when it was asked
+// for (a session with a lane of the producer, and for the specified-events
+// interest bound to the event's canonical replay key), and completes once each
+// has seen it and settled through it (every replay message the session handed
+// to its subscription before the marker is admitted to its buffer). A marker
+// says the API took the request, whatever it answers later: the recovery can
+// complete before the API answers, and a later answer changes nothing. A
+// session that closes stops being waited for: one that saw the marker and
+// settled through it before closing is a delivery witness, one that closed
+// before settling is not. It does not wait for the producer to be up, and a
 // producer going down does not end it: only the loss of a queue does, the
-// connection or a session's channel, since that takes its snapshot_complete
-// with it. It fails when the API refuses it and times out at the maximum
-// recovery time, or when nothing of it is heard for the snapshot-complete
-// timeout after the API accepted it. One asked for while a session that
-// receives the producer has no queue bound waits for it, since its snapshot
-// could go to either queue or to none, and is asked for once the queue is
-// back. Whatever is in flight when the feed closes fails, and one asked for once
-// the feed is closing is refused. A producer the catalog has disabled is no reason
-// to refuse one.
+// connection or the channel of a session that has not seen its
+// snapshot_complete, since that takes its snapshot_complete with it. It fails
+// when the API refuses it before a marker is received and times out at the
+// maximum recovery time, or when nothing of it is heard for the
+// snapshot-complete timeout after the API accepted it or a marker was
+// received. One asked for while a session that receives the event has no queue
+// bound waits for it, since its snapshot could go to either queue or to none,
+// and is asked for once the queue is back. Whatever is in flight when the feed
+// closes fails (its handle ends Failed with ErrManagerClosed, which matches the
+// public ErrAlreadyClosed), and one asked for once the feed is closing is
+// refused. A producer the catalog has disabled is no reason to refuse one.
 //
 // The safety net. A session whose live messages of a producer stay older than the
 // stale limit, by the producer's clock, for the stale window is too far behind:
@@ -537,8 +546,10 @@ func (m *machine) setColdStart(t *track) {
 	}
 }
 
-// close is the end of the feed: the event recoveries in flight have failed, and
-// so have the ones that waited for a channel. Nothing is asked for after it.
+// close is the end of the feed: the event recoveries in flight have failed with
+// errFeedClosing, and so have the ones that waited for a channel; the actor
+// reports each handle Failed with ErrManagerClosed (matching the public
+// ErrAlreadyClosed). Nothing is asked for after it.
 func (m *machine) close() {
 	m.closed = true
 	for _, e := range m.sortedEvents() {
@@ -1689,6 +1700,9 @@ func (m *machine) settle(s *session, taken time.Duration) {
 // snapshotComplete says a session has seen a snapshot_complete; an id the
 // machine has not in flight is counted, and ignored. taken is when the session took
 // the marker: a take, which may end the span of a replayed message reported later.
+// For an in-flight request the marker sets accepted (the API took it, whatever it
+// answers later) and can complete it once every awaited session has seen and
+// settled through it.
 func (m *machine) snapshotComplete(id uuid.UUID, producerID, requestID int, taken Stamp) {
 	t := m.known(producerID)
 	s := m.session(id)
@@ -3065,7 +3079,8 @@ func (m *machine) expireDeferred(d deferredEvent) {
 
 // eventAnswered is the API's answer to an event recovery: accepted when err is
 // nil, which puts the deadline for its snapshot_complete off, or refused, which
-// ends it.
+// ends it. An answer after a marker already said the API took the request
+// changes nothing.
 func (m *machine) eventAnswered(e *eventActive, err error, mono time.Duration) {
 	switch {
 	case e.accepted:
@@ -4155,7 +4170,8 @@ func (m *machine) awaited(t *track) map[uuid.UUID]bool {
 // eventKey identifies an event by its prefix, type and number: the key of a queue binding, or
 // the canonical key the recovery API publishes a replay under. The two are not interchangeable:
 // a session's queue is bound to the URN as subscribed, while the API publishes the replay under
-// the canonical "od:" key of the event it resolved.
+// the canonical "od:" key of the event it resolved. Prefix and type are compared as text; the
+// number is compared as an int (types.URN.ID), so od:match:01 and od:match:1 are the same key.
 type eventKey struct {
 	prefix string
 	typ    string
@@ -4163,8 +4179,9 @@ type eventKey struct {
 }
 
 // keyOfEvent is the canonical replay key of an event URN as the recovery API resolves it: the
-// prefix "od", "competitor" read as "tournament", the same number. The API ignores the prefix
-// and reads a competitor id as a tournament id, and publishes the replay under that key.
+// prefix "od", "competitor" read as "tournament", the same number (u.ID, an int). The API
+// ignores the prefix and reads a competitor id as a tournament id, and publishes the replay
+// under that key.
 func keyOfEvent(u types.URN) eventKey {
 	typ := u.Type
 	if typ == competitorEventType {
@@ -4179,8 +4196,9 @@ const (
 	canonicalEventPrefix = "od"
 )
 
-// literalEventKey is the eventKey of an event URN as written: what a session's queue is bound
-// to, since the transport binds each subscribed URN literally.
+// literalEventKey is the eventKey of an event URN as written: prefix and type as subscribed,
+// and the number as the int u.ID (leading zeros in a parsed URN are already gone), what a
+// session's queue is bound to, since the transport binds each subscribed URN literally.
 func literalEventKey(u types.URN) eventKey {
 	return eventKey{prefix: u.Prefix, typ: u.Type, id: u.ID}
 }
@@ -4212,9 +4230,10 @@ func eventKeysOf(events map[types.URN]struct{}) map[eventKey]struct{} {
 // The specified-events interest differs because its set of events is known up front. The
 // requested event is resolved to its canonical replay key (keyOfEvent: prefix "od", a
 // competitor as a tournament, same number) and compared with the session's events taken
-// literally as its queue is bound (literalEventKey): the replay is published only under that
-// canonical key, so a session bound to another spelling of the event would take its
-// snapshot_complete but never the replay.
+// literally as its queue is bound (literalEventKey): prefix and type are compared as text
+// while the number is compared as an int (types.URN.ID), so od:match:01 and od:match:1 are
+// the same key. The replay is published only under that canonical key, so a session bound
+// to another prefix or type would take its snapshot_complete but never the replay.
 func (s *session) receivesEvent(event types.URN) bool {
 	if s.interest != types.SpecifiedMatchesOnlyMessageInterest {
 		return true
