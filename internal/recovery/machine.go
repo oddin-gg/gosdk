@@ -1077,6 +1077,14 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	if t := m.byID[l.producer]; t != nil {
 		asked = m.laneHeldAsked(t, s, l, start)
 	}
+	// a completion the lane has taken nothing after yet (jumps are pruned at the lane's next
+	// take after them) may have a delivery taken before it still waiting among the actor's
+	// samples behind the loss; that sample is of the dead generation and is never judged, so
+	// the loss keeps the completion's starts. A start the lane did not need costs a repeat of
+	// what lies between it and the checkpoint, never a skip.
+	for _, j := range l.jumps {
+		asked = asked.withAll(j.asked)
+	}
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.gap.addAsked(asked)
 	l.lose(start)
@@ -1167,6 +1175,7 @@ func (m *machine) laneHeldAsked(t *track, s *session, l *lane, from time.Time) s
 				asked = asked.withAll(j.asked)
 			}
 		}
+		asked = asked.withAll(h.jumped.asked)
 	}
 	if l.lateSet {
 		asked = asked.withAll(l.lateAsked)
@@ -3634,6 +3643,9 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 						}
 					}
 				}
+				if at, ok := h.jumped.asked.earliestTimed(); ok {
+					consider(at)
+				}
 			}
 			if at, ok := l.lateAsked.earliestTimed(); l.lateSet && ok {
 				// the late start asks for the recoveries its queue may have lost again (lateAsked),
@@ -5308,8 +5320,9 @@ func (l *lane) start() time.Time {
 		start = earlierOf(start, l.lateFrom)
 	}
 	for _, h := range l.held {
-		// not judged yet: as far back as it may be
-		start = earlierOf(start, l.checkpointAt(h.at))
+		// not judged yet: as far back as it may be, with the completions it was the first
+		// take after (h.jumped)
+		start = earlierOf(start, h.jumped.startOf(l.checkpointAt(h.at)))
 	}
 	return start
 }

@@ -396,8 +396,10 @@ func TestBreakerWindowLate_HeldLateAliveTakenAfterATimedCompletionKeepsNoEarlier
 	if l.gap == nil {
 		t.Fatalf("setup: the loss opened no gap")
 	}
-	if containsTime(l.gap.asked, x) {
-		t.Errorf("the loss gap's asked starts %v hold the completion's start %s", l.gap.asked, fmtTime(x))
+	// a loss before the lane took anything after the completion keeps its start whatever the
+	// take: a delivery taken before it may still wait among the samples (a repeat, never a skip)
+	if !containsTime(l.gap.asked, x) {
+		t.Errorf("the loss gap's asked starts %v miss the completion's start %s", l.gap.asked, fmtTime(x))
 	}
 }
 
@@ -429,6 +431,150 @@ func TestBreakerWindowLate_HeldLateAliveTakenAfterAFullSnapshotCompletionOwesNoZ
 	point, ok := f.resume(pre)
 	expect(t, ok, true, "a point is published")
 	expect(t, point.IsZero(), false, "the published point is not the zero time")
+}
+
+// A late processed sample taken before a timed completion, still unhandled when the queue is
+// lost: the sample is of the dead generation and is never judged, so the loss keeps the
+// completion's start x in the gap's asked starts, though the lane's checkpoint c is past x.
+// The gap's raw start stays c, the published point is no later than x, and the next request
+// asks from no later than x. Control: once the lane has taken a sample after the completion
+// (the jump pruned), a loss keeps no start of that completion.
+func TestBreakerWindowLate_LossBeforeAnUnhandledLateSampleKeepsTheCompletionStart(t *testing.T) {
+	for _, control := range []bool{false, true} {
+		t.Run(fmt.Sprintf("control=%v", control), func(t *testing.T) {
+			f, x, req := lanePastARecoveryStart(t)
+			l := laneOf(f, 1, pre)
+			c := l.checkpoint
+			if !c.After(x) {
+				t.Fatalf("setup: the checkpoint %s is not after the recovery's start %s", fmtTime(c), fmtTime(x))
+			}
+			taken := f.stamp()
+			at := f.now().Add(-25 * time.Second)
+			f.advance(time.Second)
+			f.complete(req, 1, 2)
+			wantFrom := c
+			if control {
+				f.advance(time.Second)
+				f.live(1, pre, 0)
+				if len(l.jumps) != 0 {
+					t.Fatalf("setup: the jump is not pruned after a take past the completion: %+v", l.jumps)
+				}
+				wantFrom = l.checkpoint
+			}
+			f.lost(1)
+			if !control {
+				f.m.processed(sid(1), f.gen(1), pre, at, at, taken, 0)
+				expect(t, l.lateSet, false, "the stale sample is of the dead generation and is not judged")
+			}
+			if l.gap == nil {
+				t.Fatalf("setup: the loss opened no gap")
+			}
+			if !l.gap.from.Equal(wantFrom) {
+				t.Errorf("the loss gap starts at %s, want the checkpoint %s", fmtTime(l.gap.from), fmtTime(wantFrom))
+			}
+			if control {
+				if containsTime(l.gap.asked, x) {
+					t.Errorf("the loss gap's asked starts %v hold the completion's start %s", l.gap.asked, fmtTime(x))
+				}
+				return
+			}
+			if !containsTime(l.gap.asked, x) {
+				t.Errorf("the loss gap's asked starts %v do not hold the completion's start %s", l.gap.asked, fmtTime(x))
+			}
+			point, ok := f.resume(pre)
+			if !ok {
+				t.Errorf("no point is published after the loss")
+			}
+			if point.After(x) {
+				t.Errorf("the published point %s is later than the completion's start %s", fmtTime(point), fmtTime(x))
+			}
+			f.reopened(1)
+			f.advance(10 * time.Millisecond)
+			next := f.lastSnapshot(pre)
+			if next.requestID == req.requestID {
+				t.Fatalf("no recovery was asked after the loss")
+			}
+			if next.after.After(x) {
+				t.Errorf("the next request asks from %s, later than the completion's start %s", fmtTime(next.after), fmtTime(x))
+			}
+		})
+	}
+}
+
+// A held late alive taken as the first take after a clamped completion carries the checkpoint
+// and asked start of that completion in h.jumped. When a delivery of the other producer taken
+// after the completion settles through it, the jump is pruned while the alive is still held;
+// the resume point and a loss of the queue before the alive is judged must still keep the
+// saved checkpoint and start.
+func TestBreakerWindowLate_HeldLateAliveKeepsItsSavedClampedJump(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.bothUp(1)
+	for range 540 {
+		f.advance(10 * time.Second)
+		f.alive(pre)
+		f.alive(live)
+		f.sessionAlive(1, pre)
+		f.m.sessionAlive(sid(1), f.gen(1), live, f.now(), f.now(), f.stamp(), false, false)
+	}
+	f.lost(1)
+	f.reopened(1)
+	f.advance(10 * time.Millisecond)
+	lLive := laneOf(f, 1, live)
+	c0 := lLive.checkpoint
+	reqLive := f.lastSnapshot(live)
+	reqPre := f.lastSnapshot(pre)
+	if reqLive.after.IsZero() || !reqLive.after.After(c0) {
+		t.Fatalf("setup: the recovery of live is %s, not clamped past the checkpoint %s", fmtTime(reqLive.after), fmtTime(c0))
+	}
+	f.complete(reqPre, 1)
+	f.complete(reqLive, 1)
+	f.advance(time.Millisecond)
+	t3 := f.stamp()
+	f.advance(time.Millisecond)
+	t2 := f.stamp()
+	at := f.now().Add(-25 * time.Second)
+	f.m.sessionAlive(sid(1), f.gen(1), live, at, at, t2, true, true)
+	if len(lLive.held) != 1 {
+		t.Fatalf("setup: the late alive is not held: %+v", lLive.held)
+	}
+	h := lLive.held[0]
+	if !h.jumped.set || !h.jumped.from.Equal(c0) || !containsTime(h.jumped.asked, reqLive.after) {
+		t.Fatalf("setup: the held alive's jumped is %+v, want from %s and asked %s", h.jumped, fmtTime(c0), fmtTime(reqLive.after))
+	}
+	preAt := t3.wall
+	f.m.processed(sid(1), f.gen(1), pre, preAt, preAt, t3, 0)
+	if len(lLive.jumps) != 0 || len(lLive.held) != 1 {
+		t.Fatalf("setup: the jump is not pruned while the alive stays held: jumps %+v held %+v", lLive.jumps, lLive.held)
+	}
+	point, ok := f.resume(live)
+	if !ok {
+		t.Fatalf("no point is published")
+	}
+	if point.After(c0) {
+		t.Errorf("the published point %s is later than the saved checkpoint %s", fmtTime(point), fmtTime(c0))
+	}
+	if point.After(reqLive.after) {
+		t.Errorf("the published point %s is later than the saved start %s", fmtTime(point), fmtTime(reqLive.after))
+	}
+	f.lost(1)
+	if lLive.gap == nil {
+		t.Fatalf("setup: the loss opened no gap")
+	}
+	if !lLive.gap.from.Equal(c0) {
+		t.Errorf("the loss gap starts at %s, want the saved checkpoint %s", fmtTime(lLive.gap.from), fmtTime(c0))
+	}
+	if !containsTime(lLive.gap.asked, reqLive.after) {
+		t.Errorf("the loss gap's asked starts %v do not hold the saved start %s", lLive.gap.asked, fmtTime(reqLive.after))
+	}
+	afterLoss, ok := f.resume(live)
+	if !ok {
+		t.Errorf("no point is published after the loss")
+	}
+	if afterLoss.After(c0) {
+		t.Errorf("the published point after the loss %s is later than the saved checkpoint %s", fmtTime(afterLoss), fmtTime(c0))
+	}
 }
 
 // A timed recovery fails and its start leaves the window before the retry succeeds: the clamped
@@ -493,6 +639,11 @@ func TestBreakerWindowLate_ClampedRetryClearsTheExpiredStartOfAFailedTimedRecove
 		if e.undelivered[sid(1)] {
 			t.Fatalf("ended recovery %d still holds session 1 undelivered past the window", e.requestID)
 		}
+	}
+	// the lane takes something after the completion before the unrelated later loss
+	f.runWithAlives(10 * time.Second)
+	if len(l.jumps) != 0 {
+		t.Fatalf("setup: the lane's take after the completion left jumps %v", l.jumps)
 	}
 	own := l.checkpoint
 	f.lost(1)
@@ -680,16 +831,27 @@ func TestBreakerWindowLate_OnlyTheCompletionAfterTheTakeIsKeptWhenTwoCompleted(t
 			f.advance(time.Second)
 			if laneTwoFirst {
 				f.live(2, pre, 0)
-				f.runWithAlives(5 * time.Second)
+				f.advance(5 * time.Second)
 				f.live(1, pre, 0)
 			} else {
 				f.live(1, pre, 0)
-				f.runWithAlives(5 * time.Second)
+				f.advance(5 * time.Second)
 				f.live(2, pre, 0)
 			}
-			f.runWithAlives(5 * time.Second)
+			f.advance(5 * time.Second)
 			y := laneOf(f, 2, pre).checkpoint
+			c1 := laneOf(f, 1, pre).checkpoint
+			if laneTwoFirst {
+				if !y.Before(c1) {
+					t.Fatalf("setup: y=%s is not before lane 1's checkpoint %s", fmtTime(y), fmtTime(c1))
+				}
+			} else if !y.After(c1) {
+				t.Fatalf("setup: y=%s is not after lane 1's checkpoint %s", fmtTime(y), fmtTime(c1))
+			}
 			f.complete(req, 1, 2)
+			// session 2 takes a sample after the completion without moving its checkpoint, so
+			// the first completion's jump is pruned there: the loss asks from y alone
+			f.m.sessionAlive(sid(2), f.gen(2), pre, f.now(), f.now(), f.stamp(), false, false)
 			f.advance(time.Second)
 			taken := f.stamp()
 			at := f.now().Add(-25 * time.Second)
