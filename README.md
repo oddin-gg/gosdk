@@ -634,11 +634,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   no message fails a recovery the other received whole (the mirror case for a stateful
   one). Counting such a subscription only for the matching kind is not done; the
   specified-events interest is narrowed per event, since its events are known up front.
-  The event is matched as the recovery API resolves it: by type and number, whatever the
-  prefix of the URN, a `competitor` as a `tournament`. The replay is published under the
-  canonical `od:` key of the resolved event, which a subscription bound under another
-  spelling of it does not receive, though its `snapshot_complete` arrives; give the event
-  as the subscription was given it. When no subscription can receive the
+  The requested event is resolved to its canonical replay key: prefix `od`, a `competitor`
+  as a `tournament`, the same number. The replay is published only under that key, so a
+  specified-events subscription receives it only if it is bound literally to that key
+  (e.g. `od:tournament:7`); a subscription bound under another spelling does not receive
+  the replay and does not count as a receiver, and when no subscription can receive the
   event the call is refused with `ErrNoEventReceiver`, before any request is sent: no
   handle, nothing tracked, no pending slot taken (the refusal is counted with the other
   refused requests and logged, the first and then one in a thousand). One whose last

@@ -151,12 +151,13 @@ func TestEventReceivers_EventIsMatchedByTypeAndId(t *testing.T) {
 	}
 }
 
-// The recovery API resolves the event by type and number: it ignores the prefix and reads a
-// competitor id as a tournament id, and publishes the replay under the canonical "od:" key. The
-// match follows that, so a session bound to a tournament receives the recovery asked for as
-// a competitor or under another prefix, and the other way round.
-func TestEventReceivers_EventIsMatchedAsTheApiResolvesIt(t *testing.T) {
+// The recovery API resolves the requested event to its canonical replay key: prefix "od",
+// "competitor" read as "tournament", the same number. The replay is published only under that
+// key, so a session bound to the canonical key receives it whatever spelling was asked for,
+// while a session bound under any other spelling is no receiver and gets ErrNoEventReceiver.
+func TestEventReceivers_EventIsMatchedByCanonicalKeyAgainstLiteralBinding(t *testing.T) {
 	tournament := types.URN{Prefix: "od", Type: "tournament", ID: 7}
+	// (c) a canonical subscription receives the request under any spelling of the event
 	for _, ask := range []types.URN{
 		{Prefix: "od", Type: "competitor", ID: 7},
 		{Prefix: "xx", Type: "tournament", ID: 7},
@@ -171,25 +172,42 @@ func TestEventReceivers_EventIsMatchedAsTheApiResolvesIt(t *testing.T) {
 		}
 		f.expectAwaited(id, 1)
 	}
-	// bound under the other spelling, the one asked for in the canonical
+	// (a) a subscription bound to another spelling receives no replay: no receiver
 	f := newFeed(t)
 	f.openBound(1, specified, map[types.URN]struct{}{{Prefix: "xx", Type: "competitor", ID: 7}: {}})
 	f.startFeed()
-	id, err := f.m.recoverEvent(live, tournament, false)
-	if err != nil {
-		t.Fatalf("refused: %v", err)
+	if _, err := f.m.recoverEvent(live, tournament, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("bound xx:competitor:7, asked od:tournament:7: err = %v, want ErrNoEventReceiver", err)
 	}
-	f.expectAwaited(id, 1)
+	// (b) the same alias on both sides is still not the canonical key
+	if _, err := f.m.recoverEvent(live, types.URN{Prefix: "xx", Type: "competitor", ID: 7}, false); !errors.Is(err, ErrNoEventReceiver) {
+		t.Fatalf("bound and asked xx:competitor:7: err = %v, want ErrNoEventReceiver", err)
+	}
 	// a different number or another type is still another event
 	for _, other := range []types.URN{
 		{Prefix: "od", Type: "competitor", ID: 8},
 		{Prefix: "od", Type: "match", ID: 7},
 		{Prefix: "od", Type: "player", ID: 7},
 	} {
-		if _, err := f.m.recoverEvent(live, other, false); !errors.Is(err, ErrNoEventReceiver) {
+		f2 := newFeed(t)
+		f2.openBound(1, specified, map[types.URN]struct{}{tournament: {}})
+		f2.startFeed()
+		if _, err := f2.m.recoverEvent(live, other, false); !errors.Is(err, ErrNoEventReceiver) {
 			t.Fatalf("%s: err = %v, want ErrNoEventReceiver", other.ToString(), err)
 		}
 	}
+}
+
+// (d) a match subscription and request under the same canonical key are unchanged.
+func TestEventReceivers_MatchEventUnchanged(t *testing.T) {
+	f := newFeed(t)
+	f.openBound(1, specified, map[types.URN]struct{}{{Prefix: "od", Type: "match", ID: 5}: {}})
+	f.startFeed()
+	id, err := f.m.recoverEvent(live, types.URN{Prefix: "od", Type: "match", ID: 5}, false)
+	if err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+	f.expectAwaited(id, 1)
 }
 
 // With an all-interest session beside, a competitor id asked for as the tournament the other

@@ -4152,36 +4152,48 @@ func (m *machine) awaited(t *track) map[uuid.UUID]bool {
 	return awaited
 }
 
-// eventKey is the identity of an event as the recovery API resolves it: its type and number.
-// The API ignores the URN's prefix, and reads a competitor id as a tournament id (it publishes
-// the replay under the canonical "od:" key of the event it resolved), so the spellings of one
-// event have one key.
+// eventKey identifies an event by its prefix, type and number: the key of a queue binding, or
+// the canonical key the recovery API publishes a replay under. The two are not interchangeable:
+// a session's queue is bound to the URN as subscribed, while the API publishes the replay under
+// the canonical "od:" key of the event it resolved.
 type eventKey struct {
-	typ string
-	id  int
+	prefix string
+	typ    string
+	id     int
 }
 
-// keyOfEvent is the eventKey of an event URN: the prefix is dropped and "competitor" is read as
-// "tournament", the two the API treats as one.
+// keyOfEvent is the canonical replay key of an event URN as the recovery API resolves it: the
+// prefix "od", "competitor" read as "tournament", the same number. The API ignores the prefix
+// and reads a competitor id as a tournament id, and publishes the replay under that key.
 func keyOfEvent(u types.URN) eventKey {
 	typ := u.Type
 	if typ == competitorEventType {
 		typ = string(types.TournamentEventType)
 	}
-	return eventKey{typ: typ, id: u.ID}
+	return eventKey{prefix: canonicalEventPrefix, typ: typ, id: u.ID}
 }
 
-// competitorEventType is the URN type the recovery API resolves as a tournament.
-const competitorEventType = "competitor"
+const (
+	competitorEventType = "competitor"
+	// canonicalEventPrefix is the prefix the recovery API publishes a replay under.
+	canonicalEventPrefix = "od"
+)
 
-// eventKeysOf is the set of eventKeys of the events a session is bound to.
+// literalEventKey is the eventKey of an event URN as written: what a session's queue is bound
+// to, since the transport binds each subscribed URN literally.
+func literalEventKey(u types.URN) eventKey {
+	return eventKey{prefix: u.Prefix, typ: u.Type, id: u.ID}
+}
+
+// eventKeysOf is the set of literalEventKeys of the events a session is bound to: the keys its
+// queue is actually bound to.
 func eventKeysOf(events map[types.URN]struct{}) map[eventKey]struct{} {
 	if events == nil {
 		return nil
 	}
 	keys := make(map[eventKey]struct{}, len(events))
 	for u := range events {
-		keys[keyOfEvent(u)] = struct{}{}
+		keys[literalEventKey(u)] = struct{}{}
 	}
 	return keys
 }
@@ -4197,11 +4209,12 @@ func eventKeysOf(events map[types.URN]struct{}) map[eventKey]struct{} {
 // low-priority-only session alone can complete an odds event recovery with nothing delivered,
 // and a lost queue of the one that gets no message fails a recovery the other received whole.
 // Counting a priority-only session as a receiver for the matching kind only is not done here.
-// The specified-events interest differs because its set of events is known up front. The match
-// is on the event as the recovery API resolves it (eventKey): type and number, whatever prefix
-// the URN is written with, a competitor as a tournament. The replay is published under the
-// canonical key of that event, which a subscription bound under another spelling of it does
-// not receive, though its snapshot_complete arrives.
+// The specified-events interest differs because its set of events is known up front. The
+// requested event is resolved to its canonical replay key (keyOfEvent: prefix "od", a
+// competitor as a tournament, same number) and compared with the session's events taken
+// literally as its queue is bound (literalEventKey): the replay is published only under that
+// canonical key, so a session bound to another spelling of the event would take its
+// snapshot_complete but never the replay.
 func (s *session) receivesEvent(event types.URN) bool {
 	if s.interest != types.SpecifiedMatchesOnlyMessageInterest {
 		return true
@@ -4728,7 +4741,8 @@ type session struct {
 	// events are the events a session of the specified-events interest is bound to: the only
 	// events whose messages it receives. Of no concern to a session of any other interest.
 	events map[types.URN]struct{}
-	// eventKeys are the same events by eventKey, what receivesEvent matches against.
+	// eventKeys are the same events by literalEventKey, the keys its queue is bound to, what
+	// receivesEvent matches the canonical replay key against.
 	eventKeys map[eventKey]struct{}
 	// openedAt is the reading of the clock the session took as it registered, before its queue
 	// was bound, and registered the reading of each producer's enabled state it took then: what
