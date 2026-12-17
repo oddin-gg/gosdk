@@ -512,8 +512,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   replacement-queue samples handled before the loss of the previous queue, when both are
   queued at close. A late delivery taken while a timed recovery is in flight and handled
   after the recovery completed keeps the recovery's start, and so does the first delivery
-  taken after a clamped completion if it is late: the resume point and the recovery that
-  follows ask from no later than it. At `Close` a delivery whose age is unknown because the
+  taken after a clamped completion if it is late, for a start after the subscription's
+  checkpoint at the completion (an earlier one is behind what it already has): the resume
+  point and the recovery that follows ask from no later than it. Not covered: an on-time
+  alive reported while that late delivery still waits for its settlement drops the kept
+  start. At `Close` a delivery whose age is unknown because the
   producer's clock offset is stale is counted late all the same (`lateUnknownAtClose`), but
   it does not keep the start of a recovery completed after its take: the published point
   can still be later than that start.
