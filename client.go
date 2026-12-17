@@ -2861,8 +2861,8 @@ type RecoveryHandle = recovery.Handle
 // od:match:01 and od:match:1 are the same key, while prefix and type are
 // compared as text. The REST request sends the event URN as given, so use a
 // tournament URN for a tournament recovery. A specified-events subscription
-// counts only if it is bound literally to that key (prefix "od", type
-// "tournament", the same number).
+// counts only if it is bound literally to that key (prefix "od", the
+// requested type, "tournament" for a competitor request, the same number).
 //
 // When the client closes, a recovery still in flight (its API call in
 // flight, accepted and waiting for its marker, or waiting for a channel)

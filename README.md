@@ -722,7 +722,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   `od:match:01` and `od:match:1` are the same key. The REST request sends the event URN
   as given, so use a tournament URN for a tournament recovery. The replay is published
   only under that key, so a specified-events subscription receives it only if it is bound
-  literally to that key (prefix `od`, type `tournament`, the same number; e.g.
+  literally to that key (prefix `od`, the requested type, `tournament` for a competitor
+  request, the same number; e.g.
   `od:tournament:7`); a subscription bound under another prefix or type (e.g.
   `od:competitor:7` or `xx:tournament:7`) does not receive the replay and does not
   count as a receiver, and when no subscription can receive the event the call is refused with
@@ -734,8 +735,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   messages were dropped because the producer was disabled) if a subscription dropped it
   and no closed one had taken its `snapshot_complete` and settled through it, else that
   no receiver is left; one that a receiving subscription had taken and settled through
-  before stays completed, even if the API has not answered yet (the handle was still
-  pending). A subscription opened after the
+  before completes at that close instead (or stays completed), even if the API has not
+  answered yet and its handle was still pending. A subscription opened after the
   request went out is not added to it. A producer going down for any other reason (a
   processing delay, an alive interval, an unsubscribed alive) does not end it. One asked for while a subscription
   is waiting for its queue to be bound waits for it. At most 128 per producer are

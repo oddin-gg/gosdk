@@ -88,7 +88,9 @@ import (
 // one that closed before settling is not. It does not wait for the producer to
 // be up, and a producer going down does not end it: only the loss of a queue
 // of a session that has not seen its snapshot_complete does (the connection or
-// the channel), since that takes its snapshot_complete with it. It fails
+// the channel; the transport reports a connection drop per session), since
+// that takes its snapshot_complete with it. connectionDown, which only the
+// tests drive, abandons every event recovery in flight. It fails
 // when the API refuses it before a marker is received and times out at the
 // maximum recovery time, or when it still awaits a marker and nothing of it is
 // heard for the snapshot-complete timeout after the API accepted it or a marker
