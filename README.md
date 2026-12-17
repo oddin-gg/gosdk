@@ -135,7 +135,18 @@ The full option list is in [config.go](config.go).
   `Messages()`, so keep reading until the channel closes (a bounded wait for
   your consumer goroutine after `Close`, as in the example above). What a
   subscription admitted and you did not read before the process ended is
-  lost, and the point does not cover it.
+  lost, and the point does not cover it. During `Close`, an event recovery
+  still in flight when the feed closes (its API call in flight, accepted and
+  waiting for its `snapshot_complete`, or waiting for a channel) ends Failed
+  with an error matching `ErrAlreadyClosed`, and its REST request is
+  cancelled; a marker and settlement already queued before the close are
+  handled first and can still complete it, but only within the shutdown
+  budget (the earlier of the `WithShutdownTimeout` deadline and a
+  two-second finish window) — a settlement not reached in that budget ends
+  Failed with `ErrAlreadyClosed`. A
+  `RecoverEventOdds`/`RecoverEventStateful` call not yet accepted returns a
+  nil handle and `ErrAlreadyClosed`, and one already completed stays
+  completed.
 - Do not close the subscriptions one by one before `client.Close`. A
   subscription closed that way leaves the resume point's minimum, so one that
   is behind at its close (an open gap after a lost queue or a reset, a lagging
@@ -680,9 +691,19 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   (`WithSpecificEvents` narrows a subscription to its events only when the interest is
   the specified-events one; a subscription of another interest that carries events
   receives the producer whole). It ends when every one of them has taken its
-  `snapshot_complete`; it fails when the API refuses it, when the queue it waits for is
-  lost (the connection, or the channel of one of those subscriptions), and when nothing
-  of it is heard for `WithSnapshotCompleteDeadline` after the API accepted it. A
+  `snapshot_complete` and settled through it (every replay message the subscription
+  was handed before the marker is admitted to its `Messages()` buffer); it fails when
+  the API refuses it before a marker is received, when the queue it waits for is
+  lost (the connection, or the channel of one of those subscriptions that has not
+  taken its `snapshot_complete`), when it still awaits a marker and nothing
+  of it is heard for `WithSnapshotCompleteDeadline` after the API accepted it or a
+  session took its `snapshot_complete`, and when it outlives
+  `WithMaxRecoveryExecution` (which also bounds the wait for settlement once every
+  awaited subscription has taken its `snapshot_complete`). A session's
+  `snapshot_complete` says the API took the
+  request, whatever it answers later: once every awaited subscription has taken it
+  and settled through it, the recovery completes even before the API answers, and a
+  later API answer (acceptance or refusal) changes nothing. A
   subscription that cannot receive the event never completes, fails, defers or delays
   it, and what it takes of it counts for nothing. A subscription bound to one priority
   only (high or low) still counts as a receiver of every event of its producers, though
@@ -695,13 +716,17 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   one). Counting such a subscription only for the matching kind is not done; the
   specified-events interest is narrowed per event, since its events are known up front.
   The requested event is resolved to its canonical replay key: prefix `od`, a `competitor`
-  as a `tournament`, the same number. The replay is published only under that key, so a
-  specified-events subscription receives it only if it is bound literally to that key
-  (e.g. `od:tournament:7`); a subscription bound under another spelling does not receive
-  the replay and does not count as a receiver, and when no subscription can receive the
-  event the call is refused with `ErrNoEventReceiver`, before any request is sent: no
-  handle, nothing tracked, no pending slot taken (the refusal is counted with the other
-  refused requests and logged, the first and then one in a thousand). One whose last
+  as a `tournament`, the same number. Prefix and type are compared as text, while the
+  number is compared as an integer (`types.URN.ID`), so `od:match:01` and `od:match:1`
+  are the same key. The replay is published only under that key, so a specified-events
+  subscription receives it only if it is bound literally to that key (prefix `od`, type
+  `tournament` for a competitor request, the same number; e.g. `od:tournament:7`); a
+  subscription bound under another prefix or type (e.g. `od:competitor:7` or
+  `xx:tournament:7`) does not receive the replay and does not count as a receiver, and
+  when no subscription can receive the event the call is refused with
+  `ErrNoEventReceiver`, before any request is sent: no handle, nothing tracked, no
+  pending slot taken (the refusal is counted with the other refused requests and
+  logged, the first and then one in a thousand). One whose last
   receiving subscription closes while it is in flight, or while it still waits for a
   channel (nothing is sent then), fails at that close. The reason is the drop (its
   messages were dropped because the producer was disabled) if a subscription dropped it
@@ -712,7 +737,14 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   processing delay, an alive interval, an unsubscribed alive) does not end it. One asked for while a subscription
   is waiting for its queue to be bound waits for it. At most 128 per producer are
   pending; an identical request while one is in flight is that one, unless no
-  subscription awaits that one any more: then it is a new request.
+  subscription awaits that one any more: then it is a new request. When the client
+  closes, an event recovery still in flight (its API call in flight, accepted and
+  waiting for its marker, or waiting for a channel) ends Failed with an error matching
+  `ErrAlreadyClosed`, and a marker and settlement already queued before the close are
+  handled first and can still complete it, but only within the shutdown budget (the
+  earlier of the `WithShutdownTimeout` deadline and a two-second finish window); a
+  settlement not reached in that budget ends Failed with `ErrAlreadyClosed`; one
+  already completed stays completed.
 - **The safety net.** A subscription whose live messages stay older than
   `WithStaleMessageLimit` (default 2 minutes, by the producer's clock, measured
   against the offset taken from its alives) for `WithStaleMessageWindow` (default

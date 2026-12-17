@@ -1402,6 +1402,16 @@ func (c *Client) Connect(ctx context.Context) error {
 // that is behind (an open gap, a lagging checkpoint, a drain that timed out)
 // can move the point forward past what it missed.
 //
+// During Close, event recoveries still in flight when the feed closes end
+// Failed with an error matching ErrAlreadyClosed, and their REST requests
+// are cancelled; a RecoverEventOdds/RecoverEventStateful call not yet
+// accepted returns a nil handle and ErrAlreadyClosed, and one already
+// completed stays completed. A marker and settlement already queued before
+// the close are handled first and can still complete one, but only within
+// the shutdown budget (the earlier of the WithShutdownTimeout deadline and
+// a two-second finish window); a settlement not reached in that budget ends
+// Failed with ErrAlreadyClosed.
+//
 // Close is ABRUPT for any still-active subscription: it aborts them
 // rather than draining. The in-flight (mid-pipeline) delivery is Nacked
 // / released, and no NEW deliveries are pumped — but messages ALREADY
@@ -2827,16 +2837,41 @@ type RecoveryHandle = recovery.Handle
 // The recovery waits only for the subscriptions that can receive the
 // event: those that receive the producer and are not bound to other
 // events (WithSpecificEvents). With none it is refused with
-// ErrNoEventReceiver, before any request is sent. One whose last
-// receiving subscription closes while it is in flight, or while it
-// still waits for a channel, ends Failed at that close: for the drop if a
-// subscription dropped it, else because no receiver is left. That is
-// unless a receiving subscription already took the recovery's
-// snapshot_complete and settled through it before closing, in which case
-// the recovery completes instead. The requested event is resolved to its
-// canonical replay key (prefix "od", a competitor as a tournament, the
-// same number), and a specified-events subscription counts only if it is
-// bound literally to that key.
+// ErrNoEventReceiver, before any request is sent. It completes once
+// every awaited subscription has taken its snapshot_complete and settled
+// through it (every replay message the subscription was handed before the
+// marker is admitted to its Messages() buffer). A snapshot_complete says
+// the API took the request, whatever it answers later: the recovery can
+// complete before the API answers, and a later API answer (acceptance or
+// refusal) changes nothing.
+//
+// When the last receiving subscription closes while the recovery is in
+// flight, the recovery completes if a receiver had already taken its
+// snapshot_complete and settled through it (even if the handle was still
+// pending), and otherwise ends Failed at that close: for the drop if a
+// subscription dropped it and none that closed had taken its
+// snapshot_complete and settled through it, else because no session that
+// receives the event is left, so nothing says its snapshot complete
+// arrived. One still waiting for a channel (nothing is sent then) ends
+// Failed at that close because no receiver is left. A recovery already
+// completed stays completed. The requested event is resolved to its
+// canonical replay key (prefix "od", a competitor as a tournament); the
+// number is compared as an integer (types.URN.ID), so od:match:01 and
+// od:match:1 are the same key, while prefix and type are compared as
+// text. A specified-events subscription counts only if it is bound
+// literally to that key (prefix "od", type "tournament" for a competitor
+// request, the same number).
+//
+// When the client closes, a recovery still in flight (its API call in
+// flight, accepted and waiting for its marker, or waiting for a channel)
+// ends Failed with an error matching ErrAlreadyClosed (errors.Is), and
+// its REST request is cancelled; a marker and settlement already queued
+// before the close are handled first and can still complete it, but only
+// within the shutdown budget (the earlier of the WithShutdownTimeout
+// deadline and a two-second finish window) — a settlement not reached in
+// that budget ends Failed with ErrAlreadyClosed. A call
+// not yet accepted returns a nil handle and an error matching
+// ErrAlreadyClosed. A recovery already completed stays Completed.
 //
 // A subscription counts as a receiver of every event of the producers it
 // receives, whatever its interest, a priority-only one (high or low priority

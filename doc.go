@@ -62,13 +62,22 @@
 //   - Connect(ctx), Subscribe(ctx, ...) — lazy-open the AMQP feed.
 //   - RecoverEventOdds(ctx, producerID, eventID),
 //     RecoverEventStateful(ctx, producerID, eventID) — require the
-//     recovery manager to be Open (returns ErrManagerNotOpen
-//     otherwise; the recovery manager is Open'd as part of
-//     Connect / Subscribe).
+//     recovery manager to be Open (returns ErrManagerNotOpen before
+//     Connect, ErrAlreadyClosed once Close has begun; the recovery
+//     manager is Open'd as part of Connect / Subscribe).
 //     They are refused with ErrNoEventReceiver, and nothing is sent,
 //     when no subscription can receive the event (none receives the
 //     producer, or those that do are bound to other events with
 //     WithSpecificEvents).
+//     During Close, a recovery still in flight when the feed closes ends
+//     Failed with an error matching ErrAlreadyClosed, and its REST request
+//     is cancelled; a call not yet accepted returns a nil handle and
+//     ErrAlreadyClosed; one already completed stays completed. A marker and
+//     settlement already queued before the close are handled first and can
+//     still complete it, but only within the shutdown budget (the earlier of
+//     the WithShutdownTimeout deadline and a two-second finish window); a
+//     settlement not reached in that budget ends Failed with
+//     ErrAlreadyClosed.
 //   - The ConnectionEvents(), RecoveryEvents() and APIEvents()
 //     channels exist on the Client regardless of mode. APIEvents fire
 //     as soon as the client makes HTTP calls — including the who-am-i
