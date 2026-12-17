@@ -1569,8 +1569,14 @@ func (w *world) shutdown() {
 	m.beginClosing()
 	// as the actor closes: the samples it holds, and the sessions' closures among the last
 	// essential facts
+	// a third of the shutdowns queue every closure, a third none (every session survives to its
+	// samples), a third a random part of them
 	closing := make([]closingFact, 0, len(w.sess))
+	variant := w.rnd.Intn(3)
 	for _, s := range w.sess {
+		if variant == 1 || variant == 2 && w.rnd.Intn(2) == 0 {
+			continue
+		}
 		closing = append(closing, closingFact{sid(s.n), func() { m.sessionClosed(sid(s.n)) }})
 	}
 	closeWithSamplesQueued(m, w.queuedFacts(), closing)

@@ -288,6 +288,7 @@ func TestMachineClose_UnhandledFactsTakeThePointBackToTheLastSubscribedAlive(t *
 	point, _ := f.resume(pre)
 	expectTime(t, point, f.now(), "the point follows the session")
 
+	f.m.byID[pre].fullAsked = false // the rule is the one for a producer with no full snapshot asked
 	f.m.beginClosing()
 	f.m.unhandledAtClose(nil)
 	got, _ := f.out.lastPoint(pre)
@@ -330,6 +331,7 @@ func TestMachineClose_StartTheClientSetAndLeftUnhandledTakesThePointBackToIt(t *
 	point, _ := f.resume(pre)
 	published := len(f.out.pointsOf(pre))
 
+	f.m.byID[pre].fullAsked = false // the rule is the one for a producer with no full snapshot asked
 	f.m.beginClosing()
 	f.m.unhandledAtClose(map[int]time.Time{pre: point.Add(time.Hour)})
 	expect(t, len(f.out.pointsOf(pre)), published, "points published for a start later than the point")
@@ -359,6 +361,7 @@ func TestMachineClose_PointAlreadyBehindTheLastSubscribedAliveIsKept(t *testing.
 	expectTime(t, point, processed, "behind the alive")
 	published := len(f.out.pointsOf(pre))
 
+	f.m.byID[pre].fullAsked = false // the rule is the one for a producer with no full snapshot asked
 	f.m.beginClosing()
 	f.m.unhandledAtClose(nil)
 	expect(t, len(f.out.pointsOf(pre)), published, "points published")
@@ -796,11 +799,22 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	f.lost(1) // the queue is lost at c
 	f.clock.advance(2 * time.Minute)
 	f.m.rewind(pre, c.Add(time.Minute), f.stamp()) // later than the checkpoint, not in the future
+	if g := laneOf(f, 1, pre).gap; g == nil || g.from.After(c) {
+		t.Fatalf("the lane's gap after the later start is %+v, want one no later than the checkpoint %s", g, fmtTime(c))
+	}
+	n := len(f.snapshots(pre))
 	f.reopened(1)
 	f.clock.advance(10 * time.Second)
 	f.alive(pre)
 	f.m.tick()
-	expectTime(t, f.lastSnapshot(pre).after, c, "the recovery starts at the lost queue's checkpoint")
+	if len(f.snapshots(pre)) <= n {
+		t.Fatal("no recovery was asked for after the queue was reopened")
+	}
+	// the refused recovery asked from the hour back may have sent into the queue that is lost, so the
+	// recovery asks from no later than it did; never later than the checkpoint
+	if at := f.lastSnapshot(pre).after; at.After(c) {
+		t.Errorf("the recovery starts at %s, after the lost queue's checkpoint %s", fmtTime(at), fmtTime(c))
+	}
 	// an earlier start still goes earlier than the checkpoint
 	g := newFeed(t)
 	g.cat.from[pre] = g.now().Add(-time.Hour)
@@ -813,11 +827,20 @@ func TestMachineSeed_StartSetLaterThanTheCheckpointOfALostQueueDoesNotMoveTheGap
 	c2, _ := g.checkpoint(1, pre)
 	g.lost(1)
 	g.m.rewind(pre, c2.Add(-30*time.Minute), g.stamp())
+	if gp := laneOf(g, 1, pre).gap; gp == nil || gp.from.After(c2.Add(-30*time.Minute)) {
+		t.Fatalf("the lane's gap after the earlier start is %+v, want one no later than %s", gp, fmtTime(c2.Add(-30*time.Minute)))
+	}
+	n2 := len(g.snapshots(pre))
 	g.reopened(1)
 	g.clock.advance(10 * time.Second)
 	g.alive(pre)
 	g.m.tick()
-	expectTime(t, g.lastSnapshot(pre).after, c2.Add(-30*time.Minute), "an earlier start")
+	if len(g.snapshots(pre)) <= n2 {
+		t.Fatal("an earlier start: no recovery was asked for after the queue was reopened")
+	}
+	if at := g.lastSnapshot(pre).after; at.After(c2.Add(-30 * time.Minute)) {
+		t.Errorf("an earlier start: got %s, want no later than %s", fmtTime(at), fmtTime(c2.Add(-30*time.Minute)))
+	}
 }
 
 // The same start set again once the producer has recovered and a second recovery for it

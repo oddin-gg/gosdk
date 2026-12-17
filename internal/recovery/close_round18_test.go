@@ -1,0 +1,254 @@
+package recovery
+
+import (
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// i1: an unfinished full snapshot is abandoned before session 2 saw its marker, so session 2's
+// zero lives only in the recovery's record of what it did not deliver. A timed recovery after it
+// reaches session 2: its marker does not stand for the full snapshot, so the held late alive that
+// is judged afterwards still finds the zero.
+func TestReachedBy_TimedRecoveryDoesNotClearTheUndeliveredFullSnapshot(t *testing.T) {
+	f, at, taken := secondFullAbandoned(t, false)
+	f.m.sessionAlive(sid(2), f.gen(2), live, at, at, taken, true, true)
+	ln := laneOf(f, 2, live)
+	if len(ln.held) != 1 {
+		t.Fatalf("setup: the late alive is not held: %+v", ln)
+	}
+	f.advance(time.Second)
+	f.unsubscribed(live)
+	f.advance(time.Second)
+	f.unsubscribed(live)
+	f.alive(live)
+	timed := f.m.byID[live].active
+	if timed == nil || timed.after.IsZero() || !timed.awaited[sid(2)] {
+		t.Fatalf("setup: no timed recovery awaited by session 2: %+v", timed)
+	}
+	f.accept(f.lastSnapshot(live))
+	f.snapshotCompleteReceived(2, live, timed.requestID)
+	if !f.m.byID[live].ended[len(f.m.byID[live].ended)-1].undelivered[sid(2)] {
+		t.Fatal("the timed recovery's marker cleared the full snapshot's record for session 2")
+	}
+	// what judges the held alive (judge, by way of lateFound) reads the starts of the recoveries
+	// whose messages the lane's queue may hold: the full snapshot's zero is among them
+	if asked := f.m.heldAsked(f.m.byID[live], f.m.session(sid(2)), ln, ln.start()); !asked.fullSnapshot() {
+		t.Fatalf("the starts the held alive is judged with are %v, want the zero of the full snapshot that was given up", asked)
+	}
+}
+
+// The rule of reachedBy: a recovery that asked from a start stands for the earlier ended ones
+// that asked from the same start or a later one, never for one that asked from an earlier start.
+func TestReachedBy_OnlyARecoveryThatAskedNoLaterStandsForTheEarlierOnes(t *testing.T) {
+	early, late := time.UnixMilli(1000), time.UnixMilli(2000)
+	cases := []struct {
+		name        string
+		earlier     time.Time
+		later       time.Time
+		wantCleared bool
+	}{
+		{"full over timed", early, time.Time{}, true},
+		{"full over full", time.Time{}, time.Time{}, true},
+		{"timed over full", time.Time{}, early, false},
+		{"timed over a timed start no earlier", early, early, true},
+		{"timed from earlier over timed", late, early, true},
+		{"timed from later over timed", early, late, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFeedWith(t, defaultSettings(), 60)
+			f.open(1, all)
+			f.startFeed()
+			tr := f.m.byID[live]
+			id := sid(1)
+			tr.ended = []ended{
+				{requestID: 1, seq: 1, retry: retryRange{after: c.earlier}, undelivered: map[uuid.UUID]bool{id: true}},
+			}
+			f.m.reachedBy(tr, &active{seq: 2, after: c.later}, id)
+			if got := !tr.ended[0].undelivered[id]; got != c.wantCleared {
+				t.Fatalf("cleared %v, want %v", got, c.wantCleared)
+			}
+		})
+	}
+}
+
+// timedRecoveryWaitingOnlyForSession1 is two sessions, session 2 having missed a full snapshot of
+// the prematch producer; a timed recovery of the live producer is in flight, settled for session
+// 2 and waiting only for session 1.
+func timedRecoveryWaitingOnlyForSession1(t *testing.T, moreGaps bool) *feed {
+	t.Helper()
+	f, ln := missedFullQuiet(t)
+	f.advance(time.Second)
+	f.unsubscribed(live)
+	f.advance(time.Second)
+	if moreGaps {
+		// a second unsubscribed alive: a gap the recovery does not cover is left after it
+		f.unsubscribed(live)
+	}
+	f.alive(live)
+	a := f.m.byID[live].active
+	if a == nil || a.after.IsZero() || !a.awaited[sid(1)] || !a.awaited[sid(2)] {
+		t.Fatalf("setup: no timed recovery of the live producer awaited by both sessions: %+v", a)
+	}
+	f.complete(f.lastSnapshot(live), 2)
+	if a := f.m.byID[live].active; a == nil || !a.seen[sid(2)] || !a.settled[sid(2)] || a.seen[sid(1)] || !a.awaited[sid(1)] {
+		t.Fatalf("setup: the recovery does not wait only for session 1: %+v", a)
+	}
+	if !ln.missedFull {
+		t.Fatal("setup: session 2 did not miss the full snapshot")
+	}
+	f.m.settings.staleLimit = 12 * time.Second
+	f.m.settings.staleWindow = time.Second
+	return f
+}
+
+// i5: the closure of the only session a recovery waits for is queued with samples of another
+// producer that make the net reach a reset: the running machine completes the recovery on the
+// closure and the net's reset asks a full snapshot for the lane that missed one; the close does
+// the same bookkeeping, so it owes the full snapshot too, and tells the outside nothing of the
+// completion (no status, no end, no request).
+func TestSettledClose_QueuedClosureOfTheOnlySessionAwaitedCompletesTheRecoveryAsTheRunningMachineDoes(t *testing.T) {
+	sequence := func(f *feed) []fact {
+		deliver := func(age time.Duration) fact {
+			return factProcessed{gen: f.gen(2), session: sid(2), producer: pre, generatedAt: f.now().Add(-age), taken: f.stamp()}
+		}
+		first := deliver(15 * time.Second)
+		f.clock.advance(2 * time.Second)
+		second := deliver(15 * time.Second)
+		f.clock.advance(time.Second)
+		return []fact{first, second, deliver(0)}
+	}
+	control := timedRecoveryWaitingOnlyForSession1(t, false)
+	completed := control.m.counters.completed
+	control.close(1)
+	if control.m.counters.completed != completed+1 {
+		t.Fatalf("setup: the running machine did not complete the recovery on the closure: %+v", control.m.counters)
+	}
+	for _, d := range sequence(control) {
+		runningHandles(control, d)
+	}
+	if control.m.session(sid(2)).pending == nil {
+		t.Fatal("setup: the running net did not start a reset")
+	}
+	if a := control.m.byID[pre].active; a == nil || !a.after.IsZero() {
+		t.Fatalf("setup: the running machine asks %+v, want a full snapshot", a)
+	}
+
+	f := timedRecoveryWaitingOnlyForSession1(t, false)
+	told, finished, asked := len(f.out.statuses), len(f.out.finishes), len(f.out.calls)
+	completed = f.m.counters.completed
+	f.m.beginClosing()
+	f.close(1)
+	if f.m.counters.completed != completed+1 {
+		t.Fatalf("the recovery that waited only for the closed session did not complete at the close: %+v", f.m.counters)
+	}
+	if len(f.out.statuses) != told || len(f.out.finishes) != finished || len(f.out.calls) != asked {
+		t.Fatalf("the close told the outside of the completion: statuses %d->%d, ends %d->%d, requests %d->%d",
+			told, len(f.out.statuses), finished, len(f.out.finishes), asked, len(f.out.calls))
+	}
+	for _, d := range sequence(f) {
+		f.m.sampleAtClose(d)
+	}
+	if !f.m.session(sid(2)).wouldReset {
+		t.Fatal("the close did not note the reset the net would have made")
+	}
+	f.m.quietLanesAtClose()
+	f.m.settleAtClose()
+	f.m.publishResumePoints()
+	point, ok := f.out.lastPoint(pre)
+	if !ok {
+		t.Fatal("no point published")
+	}
+	wantZeroAndFullRestart(t, point)
+}
+
+// i2: the net's reset is awaiting the API's acceptance when the close comes, a fresh sample
+// handled at the close clears the lane's stale mark, and the acceptance is queued. The running
+// machine makes the reset on the acceptance, and the gap it opens for the disabled producer's lane
+// asks the full snapshot that lane holds through a jump; the close remembers what the pending
+// reset's gaps would ask, so the published point of that producer is the zero time.
+func TestSettledClose_ResetAwaitingAcceptanceAtTheCloseKeepsWhatItsGapsWouldAsk(t *testing.T) {
+	setup := func() (*feed, []fact) {
+		f := laneHoldingAFullSnapshotThroughAJump(t)
+		f.cat.setDisabled(live, true)
+		deliver := func(age time.Duration) fact {
+			return factProcessed{gen: f.gen(2), session: sid(2), producer: pre, generatedAt: f.now().Add(-age), taken: f.stamp()}
+		}
+		first := deliver(15 * time.Second)
+		f.clock.advance(2 * time.Second)
+		second := deliver(15 * time.Second)
+		f.clock.advance(time.Second)
+		return f, []fact{first, second, deliver(0)}
+	}
+	control, facts := setup()
+	for _, d := range facts[:2] {
+		runningHandles(control, d)
+	}
+	if control.m.session(sid(2)).pending == nil {
+		t.Fatal("setup: the running net did not start a reset")
+	}
+	runningHandles(control, facts[2])
+	control.accept(control.lastSnapshot(pre))
+	if control.m.session(sid(2)).underway == 0 {
+		t.Fatal("setup: the acceptance did not make the reset")
+	}
+	if g := laneOf(control, 2, live).gap; g == nil || !g.asked.fullSnapshot() {
+		t.Fatalf("setup: the reset's gap of the disabled producer asks %+v, want the zero", g)
+	}
+
+	f, facts := setup()
+	for _, d := range facts[:2] {
+		runningHandles(f, d)
+	}
+	if f.m.session(sid(2)).pending == nil {
+		t.Fatal("setup: the net did not start a reset")
+	}
+	runningHandles(f, facts[2])
+	if laneOf(f, 2, pre).above {
+		t.Fatal("setup: the fresh sample did not clear the lane's stale mark")
+	}
+	f.m.beginClosing()
+	if !f.m.session(sid(2)).wouldReset {
+		t.Fatal("the close did not keep the reset that was awaiting the acceptance")
+	}
+	f.m.quietLanesAtClose()
+	f.m.settleAtClose()
+	f.m.publishResumePoints()
+	point, ok := f.out.lastPoint(live)
+	if !ok {
+		t.Fatal("no point published")
+	}
+	wantZeroAndFullRestart(t, point)
+}
+
+// The completion a queued closure causes goes on as the running machine's does: the gap left
+// asks the next recovery, which is in flight in the state and is not sent.
+func TestSessionClosed_CompletionAtTheCloseAsksTheNextRecoveryInTheStateAndSendsNothing(t *testing.T) {
+	setup := func() *feed {
+		return timedRecoveryWaitingOnlyForSession1(t, true)
+	}
+	control := setup()
+	requested := control.m.counters.requested
+	control.close(1)
+	if control.m.counters.requested != requested+1 || len(control.snapshots(live)) == 0 {
+		t.Fatalf("setup: the running machine asked no next recovery: %+v", control.m.counters)
+	}
+	f := setup()
+	requested, sent := f.m.counters.requested, len(f.out.calls)
+	f.m.beginClosing()
+	f.close(1)
+	if f.m.counters.requested != requested+1 {
+		t.Fatalf("the close left the next recovery out of the state: %+v", f.m.counters)
+	}
+	if len(f.out.calls) != sent {
+		t.Fatalf("the close sent %d requests", len(f.out.calls)-sent)
+	}
+	// only what the closure caused is quiet: what comes after it is told as it is
+	told := len(f.out.statuses)
+	f.connectionDown()
+	if len(f.out.statuses) == told {
+		t.Fatal("the outbox stayed quiet after the closure was handled")
+	}
+}

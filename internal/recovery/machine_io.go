@@ -281,3 +281,13 @@ func (c statusCause) reason() types.ProducerStatusReason {
 		return types.OtherProducerStatusReason
 	}
 }
+
+// quietOutbox is the outbox of the producers' recoveries as the close handles a closure
+// (sessionClosed): the machine's state moves as the running machine's would, and nothing
+// goes out that the client or the API would see of it: no request, no status, no end of a
+// recovery. The rest passes through, the resume points included.
+type quietOutbox struct{ outbox }
+
+func (quietOutbox) request(snapshotRequest) {}
+func (quietOutbox) status(statusChange)     {}
+func (quietOutbox) finished(RequestEnd)     {}

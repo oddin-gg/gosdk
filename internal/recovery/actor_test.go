@@ -97,6 +97,12 @@ func (r *actorRig) drainAll() {
 	r.t.Fatal("the queues did not empty")
 }
 
+// withoutFullAsked clears what the close's fallback reads of the live producer: the producer
+// had a full snapshot asked at its start (the zero time of a cold start), which the fallback
+// answers with the zero time (TestActorClose_FallbackIsTheZeroTime...). The rule the test is of,
+// where the facts left would take a timed point, is the one for a producer that had none.
+func withoutFullAsked(r *actorRig) { r.a.machine.byID[liveID].fullAsked = false }
+
 // closeBeforeRunning has the close in place before the actor's loop starts, so
 // the facts queued are those the close finds.
 func (r *actorRig) closeBeforeRunning() {
@@ -1663,6 +1669,7 @@ func TestActor_StartTheClientSetAndLeftUnhandledAtTheCloseTakesThePointBackToIt(
 		to = r.stamp().Wall().Add(-10 * time.Minute)
 		r.a.finishWait = finishWait
 		r.a.postEssential(factRewind{producer: liveID, to: to, at: r.stamp()})
+		withoutFullAsked(r)
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), to
 	}
@@ -1717,6 +1724,7 @@ func TestActor_ChannelLossLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGapW
 		r.a.handle(factMarkerSettled{session: sid(2), producer: liveID, requestID: second})
 		r.a.finishWait = finishWait
 		r.a.postEssential(factChannelLost{session: sid(1), gen: 1})
+		withoutFullAsked(r) // the producer's per-fact rule, not the zero fallback of one that asked a full snapshot
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), want
 	}
@@ -1769,6 +1777,7 @@ func TestActor_ReplacedResetLeftUnhandledAtTheCloseTakesThePointBackToWhereItsGa
 		r.a.machine.session(sid(1)).underway = number
 		r.a.finishWait = finishWait
 		r.a.postEssential(factResetDone{session: sid(1), number: number, replaced: replaced, ended: 1, gen: 2})
+		withoutFullAsked(r)
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), want
 	}
@@ -1837,6 +1846,7 @@ func TestActor_FreshAliveQueuedAtTheCloseKeepsWhereALaneTurnedQuietWasLateFrom(t
 			r.a.postEssential(factClosed{session: sid(1)})
 		}
 		r.a.finishWait = finishWait
+		withoutFullAsked(r) // the producer's per-fact rule, not the zero fallback of one that asked a full snapshot
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), want
 	}
@@ -2232,6 +2242,7 @@ func TestActor_EarliestOfTheStartsAndAlivesLeftUnhandledTakesThePointBack(t *tes
 		base = r.stamp().Wall()
 		r.a.finishWait = 0
 		left(r, base)
+		withoutFullAsked(r)
 		r.closeBeforeRunning()
 		return r.timestampForRecovery(liveID), base
 	}
@@ -2882,8 +2893,11 @@ func TestActor_LateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(t *te
 	lateSampleAtTheClose(t, true, false, false)
 }
 
-// So does one queued while the session's closure waits among the essential facts the close
-// handles: the closure takes the session's lane, and the samples are read before it.
+// One queued while the session's closure waits among the essential facts the close handles is
+// read before the closure removes the session's lane (readClosingSamples): the running loop, which
+// handles the closure first, drops it, but a restart from a point past what the broker dropped
+// of the session's backlog would skip it (TestActorClose_QueuedClosureRemovingTheOnlyGapLeavesTheSurvivingSessionsSamplesTheZero
+// has the samples of the sessions that stay judged against the state the closure leaves).
 func TestActor_LateSampleQueuedBehindItsSessionsClosureAtTheCloseTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, false)
 }
@@ -2896,14 +2910,13 @@ func TestActor_LateSampleQueuedAheadOfAFreshAliveAtTheCloseTakesTheResumePointBa
 	lateSampleAtTheClose(t, false, false, true)
 }
 
-// The same when the session's closure is queued ahead of the fresh alive: the closure takes
-// the lane before the alive can judge the sample, and the sample, read once more as the
-// closure comes, takes the point back as a late one would.
+// The same when the session's closure is queued ahead of the fresh alive: the sample is read
+// before the closure takes the lane.
 func TestActor_LateSampleWhoseSessionClosesAheadOfTheFreshAliveTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, true)
 }
 
-// The closure behind the fresh alive: the alive judges the sample before the lane goes.
+// The closure behind the fresh alive: the sample is read before the facts, the closure's among them.
 func TestActor_LateSampleWhoseSessionClosesBehindTheFreshAliveTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, true, "alive", "close")
 }
@@ -2913,25 +2926,28 @@ func TestActor_LateSampleQueuedBehindAnotherFactAheadOfTheFreshAliveTakesTheResu
 	lateSampleAtTheClose(t, false, true, true, "other", "alive", "close")
 }
 
-// The closure of another session ahead of the fresh alive leaves the sample for the alive.
+// The closure of another session ahead of the fresh alive: the sample's own session closes behind it.
 func TestActor_LateSampleQueuedBehindAnotherSessionsClosureTakesTheResumePointBack(t *testing.T) {
 	lateSampleAtTheClose(t, false, true, true, "closeOther", "alive", "close")
 }
 
 // A fact behind the fresh alive that makes the sample no sample of the session's current
-// queue: the alive judges it first.
-func TestActor_LateSampleWhoseQueueIsLostBehindTheFreshAliveTakesTheResumePointBack(t *testing.T) {
+// queue: the facts come first, and the sample is dropped, as the running loop drops it.
+func TestActor_LateSampleWhoseQueueIsLostBehindTheFreshAliveIsDropped(t *testing.T) {
 	lateSampleAtTheClose(t, false, false, true, "alive", "lost", "reopen")
 }
 
-// The order that needs the sample read again after each fact handled at the close: a late
-// delivery of session 1, 25 s old, is queued with the offset lapsed; behind it come an on-time
-// alive, the closure of session 2 (not the sample's session, so it judges nothing) and an alive
-// delayed by 10 s. The on-time alive makes the offset fresh, and the sample read then is late:
-// the point goes back. Left to the end, the delayed alive's offset is the one that judges it, and
-// the sample looks 15 s old, on time, and the point stays past the checkpoint.
-func TestActor_LateSampleJudgedByAnOnTimeAliveBeforeADelayedOneTakesThePointBackAtTheClose(t *testing.T) {
-	lateSampleAtTheClose(t, false, false, true, "alive", "closeOther", "aliveDelayed")
+// A late delivery of session 1, 25 s old, is queued; behind it come an on-time alive, the
+// closure of session 2 and an alive delayed by 10 s. The facts are handled first and the delayed
+// alive's offset is the last, which alone would show the delivery 15 s old, on time. The
+// delivery is judged by the larger age of that offset and the one known when it was taken: late,
+// by the running actor and by the close alike.
+func TestActor_LateSampleIsNotHiddenByADelayedAliveQueuedBehindIt(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("running=%v", running), func(t *testing.T) {
+			lateSampleScenario(t, running, false, false, true, "alive", "closeOther", "aliveDelayed")
+		})
+	}
 }
 
 // Every order of up to two essential facts queued behind a late sample at the close: the
@@ -2997,6 +3013,13 @@ func TestActor_StaleLateSampleTakenAsTheCloseIsSignalledTakesTheResumePointBack(
 // session 1 and of session 2); by default the closure of session 1 if sessionCloses, then
 // the alive if offsetLapsed.
 func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, offsetLapsed bool, order ...string) {
+	t.Helper()
+	lateSampleScenario(t, false, takenAsTheCloseComes, sessionCloses, offsetLapsed, order...)
+}
+
+// lateSampleScenario is lateSampleAtTheClose, or with running the same facts handled by the
+// running actor (drain) instead of the close.
+func lateSampleScenario(t *testing.T, running, takenAsTheCloseComes, sessionCloses, offsetLapsed bool, order ...string) {
 	t.Helper()
 	if len(order) == 0 {
 		if sessionCloses {
@@ -3069,7 +3092,7 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 		r.clock.advance(time.Second)
 	}
 	now := r.stamp()
-	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-lateBy), taken: now})
+	r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: preID, generatedAt: now.Wall().Add(-lateBy), taken: r.a.takeWithClock(preID, now)})
 	r.clock.advance(10 * time.Millisecond)
 	complete(tr, r.stamp(), 1, 2)
 	r.a.drainEssential()
@@ -3112,7 +3135,50 @@ func lateSampleAtTheClose(t *testing.T, takenAsTheCloseComes, sessionCloses, off
 			r.a.postEssential(factChannelReopened{session: sid(1), gen: 2})
 		}
 	}
-	r.closeBeforeRunning()
+	if running {
+		r.drainAll()
+	} else {
+		r.closeBeforeRunning()
+	}
+	if slices.Contains(order, "close") || slices.Contains(order, "lost") || slices.Contains(order, "aliveDelayed") {
+		// the running loop handles the facts first: the sample of a session a closure took, or of a
+		// queue a loss replaced, is dropped; one a delayed alive refreshed the offset for is
+		// judged by the offset as of its take as well (the larger age), so the delay cannot hide it
+		got := r.timestampForRecovery(preID)
+		session := m.session(sid(1))
+		var one *lane
+		if session != nil {
+			one = session.lane(preID)
+		}
+		closed, lost := slices.Index(order, "close"), slices.Index(order, "lost")
+		if closed >= 0 && session != nil {
+			t.Errorf("session 1 is still there after its closure %v", order)
+		}
+		if closed >= 0 && (lost < 0 || closed < lost) && running && !got.After(finished) {
+			// the running loop drops the sample of a session it closed: the sample would have
+			// taken the point back to the checkpoint before its take
+			t.Errorf("resume point %s, not past session 1's checkpoint %s: the sample of the closed session was not dropped", fmtTime(got), fmtTime(finished))
+		}
+		if closed >= 0 && !running && got.After(finished) {
+			// the close reads the samples of a session its closure removes first: the point the
+			// restart takes does not pass the backlog the broker may have dropped
+			t.Errorf("resume point %s, past session 1's checkpoint %s: the late sample of the closed session was lost to its closure", fmtTime(got), fmtTime(finished))
+		}
+		if lost >= 0 && (closed < 0 || lost < closed) && !slices.Contains(order, "aliveDelayed") && got.After(finished) {
+			// the loss precedes the closure, or nothing closes: the point is no later than what
+			// session 1 had finished before the loss
+			t.Errorf("resume point %s, past session 1's finished %s after the loss of its queue", fmtTime(got), fmtTime(finished))
+		}
+		if lost >= 0 && one != nil && one.lateSet {
+			t.Errorf("the lane keeps a late start %s of a sample of the queue the loss replaced", fmtTime(one.lateFrom))
+		}
+		if slices.Contains(order, "aliveDelayed") {
+			if one == nil || !one.lateSet || got.After(finished) {
+				t.Errorf("running=%v lane %+v point %s, want a late lane and a point no later than %s: a delayed alive must not hide the late delivery", running, one, fmtTime(got), fmtTime(finished))
+			}
+		}
+		return
+	}
 	if got := r.timestampForRecovery(preID); got.After(finished) {
 		t.Fatalf("resume point %s, past session 1's checkpoint %s before its late message", fmtTime(got), fmtTime(finished))
 	}
@@ -3334,24 +3400,6 @@ func TestActor_ShutdownEndsRecoveryCallsWaitingForARetryAfter(t *testing.T) {
 			}
 		})
 	}
-}
-
-// A session's closure judges the stale samples of that session only: the samples of another
-// session stay for the fresh alive that is still to come.
-func TestActor_ClosureOfASessionJudgesOnlyItsOwnStaleSamples(t *testing.T) {
-	r := newActorRig(t)
-	r.startWith(types.AllMessageInterest, 1, 2)
-	r.a.staleAtClose = []fact{
-		factProcessed{gen: 1, session: sid(1), producer: preID},
-		factSessionAlive{gen: 1, session: sid(2), producer: preID},
-	}
-	r.a.readStaleSamplesBeforeClosure(sid(2))
-	expect(t, len(r.a.staleAtClose), 1, "stale samples left after the closure of session 2")
-	if _, ok := r.a.staleAtClose[0].(factProcessed); !ok {
-		t.Fatalf("the sample of session 1 was judged: %T left", r.a.staleAtClose[0])
-	}
-	r.a.readStaleSamplesBeforeClosure(sid(1))
-	expect(t, len(r.a.staleAtClose), 0, "stale samples left after the closure of session 1")
 }
 
 // A settlement of a request this feed never asked for queues nothing: there is nothing to

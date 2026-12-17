@@ -26,54 +26,26 @@ type closingFact struct {
 	fn      func()
 }
 
-// closeWithSamplesQueued is what the actor does as it closes, once the machine knows: the
-// samples it holds first, then the essential facts handled at the close (closing, the
-// sessions' closures), each followed by a look at the lanes that have turned quiet, with
-// the resume points published after each, as the actor publishes them. A sample that met a
-// stale clock offset is read again after each fact: a closure judges the ones of its session first, and what is left
-// is judged at the end.
+// closeWithSamplesQueued is what the actor does as it closes (recoveryActor.finish), after the
+// machine knows (beginClosing): the enable epochs read, the points published before the first fact,
+// the essential facts handled at the close (closing, the sessions' closures queued) first, each
+// followed by a look at the quiet lanes and the points published, then the samples it holds, as the
+// running loop orders them, a last look at the quiet lanes, the held late alives settled, and the
+// points published. A session with no closure queued survives to its samples.
 func closeWithSamplesQueued(m *machine, facts []fact, closing []closingFact) {
-	var stale []fact
-	for _, f := range facts {
-		if m.sampleAtClose(f) {
-			stale = append(stale, f)
-		}
-	}
+	m.reconcileEnabling()
 	m.publishResumePoints()
 	for _, c := range closing {
-		var rest []fact
-		for _, f := range stale {
-			var id uuid.UUID
-			switch f := f.(type) {
-			case factProcessed:
-				id = f.session
-			case factSessionAlive:
-				id = f.session
-			}
-			if id != c.session {
-				rest = append(rest, f)
-				continue
-			}
-			m.sampleBeforeClosure(f)
-		}
-		stale = rest
-		m.publishResumePoints()
 		c.fn()
-		// the samples that still met a stale clock offset are read again, as the actor does
-		again := stale
-		stale = nil
-		for _, f := range again {
-			if m.sampleAtClose(f) {
-				stale = append(stale, f)
-			}
-		}
-		m.publishResumePoints()
 		m.quietLanesAtClose()
 		m.publishResumePoints()
 	}
-	for _, f := range stale {
-		m.sampleBeforeClosure(f)
+	for _, f := range facts {
+		m.sampleAtClose(f)
 	}
+	m.quietLanesAtClose()
+	m.publishResumePoints()
+	m.settleAtClose()
 	m.publishResumePoints()
 }
 

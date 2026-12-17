@@ -51,7 +51,54 @@ type Producer interface {
 	// A producer disabled before the SDK has had an alive of it, also one disabled
 	// before the feed opened and never enabled since, has the zero time, a full
 	// snapshot, until that alive, whatever start was set: the SDK cannot place the
-	// disable on the producer's clock before the alive shows that clock.
+	// disable on the producer's clock before the alive shows that clock. The zero
+	// time also stands while a gap that needs a full snapshot is outstanding
+	// (one asked and not completed, or one a subscription that opened during it
+	// missed and that has a gap of its own to recover): a time would restart
+	// without it, and the zero time means that nothing older is safe to resume
+	// from, a full snapshot, until one completes. A quiet subscription that
+	// merely opened during a full snapshot, with no gap and not late, keeps a
+	// timed point.
+	//
+	// After Client.Close returns nil the point is safe for a restart: a client
+	// started from it asks no recovery that starts later than the running client
+	// would have asked after handling every fact posted before Close began, and
+	// where the running client could still come to ask a full snapshot for a
+	// subscription that was open at Close, the point is the zero time: a
+	// subscription that missed a full snapshot and is late or whose producer is
+	// disabled, a subscription the safety net could still reset whose gap would ask
+	// one, and a full snapshot in flight with a late subscription. A zero
+	// that was not needed costs one extra full snapshot after the restart. Close
+	// settles the point before it publishes it: it reads the enabled state of the
+	// producers, handles the events it was already given, and judges what is
+	// still waiting; with facts left when the shutdown budget runs out, the point
+	// is the zero time for a producer that has had a full snapshot asked since
+	// the client started or whose first recovery is still to complete. Not
+	// covered: a producer enabled or disabled after Close began, and what the
+	// connection reports once Close has started closing it (the loss of a queue
+	// caused by Close itself); a process that is killed; and a Close that
+	// returns an error, whose point must not be persisted. A Close during the
+	// first full snapshot, or with a subscription idle for longer than
+	// WithMaxInactivity that missed a full snapshot, gives the zero time.
+	// A point that has already fallen out of the producer's recovery window
+	// is not recoverable beyond the window's start: messages older than the
+	// window are lost to any request; none inside it are, with two exceptions.
+	// A gap older than the window is requested from the window's start plus an
+	// edge margin (a minute, at most a quarter of the window), unless a start
+	// still inside the window makes the request earlier, so the messages within
+	// that margin of the window's start can be lost. And
+	// a gap that began inside the window and asks again for a recovery that
+	// began before it, once that earlier start has left the window, is
+	// requested from the earliest start still inside the window (a gap's own
+	// start, or a recovery's start a gap asks again for), not from the
+	// window's start, so the part of that earlier recovery's replay between
+	// the window's start and that start, still inside the window, is skipped.
+	// The client's own
+	// setter, SetProducerRecoveryFromTimestamp, does not accept such a point:
+	// it returns an error and sets nothing (and the same for a producer whose
+	// window is zero and any point in the past). The caller then decides: the
+	// zero time, which asks a full snapshot, or a point inside the window,
+	// accepting the loss of what lies before it.
 	//
 	// The SDK acks a message when it enters the subscription's buffer, and the
 	// point counts it from then on, whether or not the client has read it. After

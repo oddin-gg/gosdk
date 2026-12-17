@@ -1437,6 +1437,19 @@ func (c *Client) Connect(ctx context.Context) error {
 //     duplicates an external side effect. If you assert zero lingering
 //     SDK goroutines immediately after Close (e.g. a leak check), allow
 //     for this bounded post-teardown unwind.
+//   - The resume point of every producer (Producer.TimestampForRecovery) is
+//     settled before Close publishes it, on the recovery actor, within the
+//     shutdown budget: the enabled state of the producers is read, every fact
+//     the actor was already given (a lost queue, an alive, a report of dropped
+//     messages, a completion) is handled as the running client handles it, and
+//     the late alives still held are judged. After Close returns nil the point
+//     is safe to persist: a restart from it asks no recovery that starts later
+//     than the running client would have asked, and it is the zero time (a full
+//     snapshot) where the running client could still come to ask one for a
+//     subscription open at Close. Not covered: SetProducerEnabled calls and
+//     connection events (including the lost queues Close's own broker teardown
+//     causes) after Close began, a process that is killed, and a Close that
+//     returns an error; do not persist the point then.
 //   - If the shutdown budget (WithShutdownTimeout) expires with work still
 //     pending — a wedged subscription, actor, or a custom HTTP transport
 //     ignoring cancellation — shutdown still publishes Done, but Close
@@ -2764,9 +2777,11 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // Before Connect the zero time clears a start set earlier (the first recovery then has
 // no start of its own, see below); after
 // Connect it does nothing. After Connect, until the producer has completed a first
-// recovery, the start replaces the one set before Connect, earlier or later (a
-// recovery already in flight keeps what it asked for and one more is asked for from
-// the new start); once the producer has a point of its own, an earlier start lowers
+// recovery, the start replaces the one set before Connect, earlier or later, for a
+// recovery not asked yet (a recovery already in flight keeps what it asked for and one
+// more is asked for from the new start). A full snapshot already asked and not
+// completed is not cancelled by it: it is asked again until one completes, so a start
+// set after Connect never skips what a session still misses; once the producer has a point of its own, an earlier start lowers
 // where the next recovery starts and opens no recovery by itself, and a later one is
 // ignored, with a warning.
 //
@@ -2787,6 +2802,13 @@ func (c *Client) SetProducerEnabled(ctx context.Context, id int, enabled bool) e
 // subscription may still be missing messages from. It does not cover the
 // messages still in a subscription's buffer when the process ends without
 // draining it.
+//
+// A point older than the producer's stateful recovery window (and any point in the
+// past for a producer whose window is zero) is rejected: the call returns an error
+// and sets nothing; a restart does not clamp it. The caller decides what to do: the
+// zero time asks a full snapshot, a point inside the window accepts the loss of what
+// lies before it. A point more than one minute ahead of the clock is rejected;
+// a smaller skew is tolerated.
 func (c *Client) SetProducerRecoveryFromTimestamp(ctx context.Context, id int, t time.Time) error {
 	if err := c.producerManager.SetProducerRecoveryFromTimestamp(ctx, id, t); err != nil {
 		return fmt.Errorf("gosdk: set producer %d recovery-from %s: %w", id, t.Format(time.RFC3339), err)

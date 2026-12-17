@@ -752,6 +752,13 @@ func (o *oddsFeedSessionImpl) processFeedMessage(ctx context.Context, feedMessag
 	// message counts from the moment the session took it.
 	taken := o.stamp()
 	if reportsProcessing {
+		// The producer's clock as the alive channel knows it now goes with the stamp to the
+		// sample, which is posted when the delivery settles, long after if the client is slow.
+		if c, ok := o.recoveryMessageProcessor.(interface {
+			WithClock(producerID int, taken recovery.Stamp) recovery.Stamp
+		}); ok {
+			taken = c.WithClock(producerID, taken)
+		}
 		o.recoveryMessageProcessor.OnMessageProcessingStarted(o.sessionID, producerID, taken)
 	}
 	requestID, hasRequestID := recoveryRequestID(feedMessage.Message)

@@ -17,9 +17,17 @@ import (
 // Go cannot build a time.Time with an arbitrary monotonic reading, which is
 // why the monotonic side is a separate field and not the one embedded in
 // wall: a test can then move the two apart.
+//
+// A stamp a session reports as the take of a sample may carry the clock offset the alive
+// channel knew when it was taken (known, offset): the lateness evidence that a later alive
+// cannot take back (machine.ageOf).
 type Stamp struct {
 	wall time.Time
 	mono time.Duration
+	// offset is the offset of the producer's last alive received before the take; known says
+	// there was one.
+	offset clockOffset
+	known  bool
 }
 
 // NewStamp builds a stamp from its two readings.

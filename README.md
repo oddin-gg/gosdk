@@ -476,7 +476,43 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   what it could not ask for), and a gap stays open until a recovery that covers
   it completes. `Producer.TimestampForRecovery()` is that oldest point (or the
   oldest checkpoint when nothing is open): the time a client that restarts
-  resumes from. The SDK acks a message when it enters the subscription's buffer
+  resumes from. While a gap that needs a full snapshot is outstanding for the producer
+  (asked and not completed, or missed by a subscription that opened during it and
+  has a gap of its own) it is the zero time, a full snapshot: nothing older is safe
+  to resume from until one completes. A quiet subscription that merely opened during
+  a full snapshot, with no gap and not late, keeps a timed point.
+  After `Close` returns nil the point is safe to persist: `Close` reads the enabled
+  state of the producers, drains what the recovery actor was already given, judges the
+  late alives still held, and only then publishes the point. The drain keeps the running
+  order with one exception: the samples of a subscription whose closure is among the
+  queued facts are read before those facts, so the closure does not erase the late
+  evidence they hold; the queued facts are then handled (within `WithShutdownTimeout`,
+  the deadline moving on with each fact handled), each followed by a look at the lanes
+  that have turned quiet, and the remaining samples (those of subscriptions not closed
+  by a queued fact) are read after them, with the running handlers (`sampleAtClose`), in
+  the order they were taken. Then a recovery still in flight is ended as a given-up one
+  (sending nothing), the held late alives are judged (`settleAtClose`), and the point is
+  published. A restart from it asks no recovery that starts later than the running
+  client would have, and gets a full
+  snapshot (the zero time) where the running client could still come to ask one for a
+  subscription open at `Close`: a subscription that missed a full snapshot and is late or
+  whose producer is disabled, one the safety net could still reset whose gap would ask
+  one, or a full snapshot in flight with a late subscription. A needless zero costs one extra full snapshot. With
+  facts left when the budget runs out the point is the zero time for a producer that had
+  a full snapshot asked since the client started or whose first recovery is still to
+  complete. Not covered: `SetProducerEnabled` calls and connection events after `Close`
+  began (the lost queues `Close`'s own broker teardown causes among them), a process
+  that is killed, and a `Close` that returns an error, whose point must not be persisted.
+  Also not covered at `Close`: interleavings that need several things queued at once (a
+  held late alive plus a recovery in flight, a closure queued behind a late sample, or a
+  queue loss, rebind and replacement delivery all undrained at close): a held late alive
+  judged after the in-flight recovery is given up; held late evidence of a subscription
+  whose closure is queued, removed before the settled close judges it; and
+  replacement-queue samples handled before the loss of the previous queue, when both are
+  queued at close. Also not covered: a late delivery taken while a timed recovery is in
+  flight and handled after the recovery completed (the actor handles the marker before the
+  sample) leaves the resume point at the lane's late start, past the recovery's start.
+  The SDK acks a message when it enters the subscription's buffer
   (`WithSubscriptionBuffer`, default 256), and the point counts it from then on,
   read or not. After a `client.Close` whose consumers read what the subscriptions
   had admitted, resuming from the point misses nothing; subscriptions closed one
@@ -546,7 +582,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   and a value the client sets after `Connect` replaces it, whether it is earlier or
   later (a value the seed already has does nothing; a lane whose queue was lost starts
   from the lost queue's checkpoint if that is earlier; a recovery already in flight
-  keeps what it asked for, and one more is asked for from the new value). A start
+  keeps what it asked for, and one more is asked for from the new value). A full
+  snapshot already asked and not completed is never cancelled by it: it is asked again
+  until one completes, so a start set after `Connect` costs one more full snapshot at
+  most and skips nothing a session still misses. A start
   ahead of the producer's clock is taken as the producer's now, read when a
   subscription takes it, and the producer's first alive lowers what a subscription
   took before its clock was known to it, so a start in the future is never kept as a
@@ -902,8 +941,25 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   then. Every possible start, genuine or not, and such an alive not judged yet lower the
   resume point, and a lost queue, a reset or a closing client starts its recovery, or its
   resume point, before them; a lost queue also before what its deliveries not reported yet
-  could still prove; the samples still queued as the SDK closes, and one taken off the queue
-  just as it closes, are read for a late one that does, before the subscriptions' closures.
+  could still prove; as the SDK closes, the samples of a subscription whose closure is among the
+  queued facts are read before those facts, so the closure does not erase the late evidence they
+  hold; the facts still queued (a subscription's closure among them) are then handled, and after
+  them the remaining samples (those still queued and the one taken off the queue just as it
+  closes) are read with the running handlers (`sampleAtClose`), in the order they were taken, for a
+  late one that takes the point back. A point that has already fallen out of the producer's recovery window
+  stays as it is: what lies before the window cannot be recovered by any request. The setter
+  `SetProducerRecoveryFromTimestamp` does not accept such a point: it returns an error and sets
+  nothing, so the caller decides, the zero time for a full snapshot, or a point inside the window
+  and the loss of what lies before it. That is a limit of a point past the window, not a loss of
+  messages inside it, with two exceptions. A gap older than the window is requested from the
+  window's start plus the edge margin (a minute, at most a quarter of the window; see the
+  producer clock above), unless a start still inside the window makes the request earlier, so
+  the messages within that margin of the window's start can be lost. And a gap that began
+  inside the window and asks again for
+  a recovery that began before it, once that earlier start has left the window, is requested
+  from the earliest start still inside the window (a gap's own start, or a recovery's start a
+  gap asks again for), not from the window's start, so the part of that earlier recovery's
+  replay between the window's start and that start, still inside the window, is skipped.
   A genuine late start that the safety net's gap took in, when the net asks before a reset,
   keeps the producer down, is covered by the net's recovery if that completes, and is the
   subscription's late start again if the reset is not made and nothing covers it, asked for

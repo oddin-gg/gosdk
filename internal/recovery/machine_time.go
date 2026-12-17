@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -273,21 +274,65 @@ func askedBefore(list []ended, requestID int, seq uint64) bool {
 // session had finished before it, and no on-time alive taken meanwhile hides it. jumped is read
 // before the delivery's take and settle (lane.jumpedBy).
 func (m *machine) observeLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp, jumped priorJumps) {
+	age, ok := m.lateAge(t, generatedAt, taken)
+	if ok {
+		m.judge(s, l, t, age, taken.mono, jumped)
+	}
 	if !m.offsetFresh(t, m.mono()) {
+		m.lateUnknownAtClose(s, l, t, taken, jumped)
+	}
+}
+
+// lateAge is the age that shows a delivery late: by ageOf while the current offset is fresh;
+// when it has expired, the offset known at the take alone, which an alive that came after the
+// take can bring back to fresh before the delivery is judged: lateness it showed is evidence
+// all the same. Not ok when neither is known. Whether the lane is caught up, and the safety
+// net, keep reading the freshness of the current offset.
+func (m *machine) lateAge(t *track, generatedAt time.Time, taken Stamp) (time.Duration, bool) {
+	switch {
+	case m.offsetFresh(t, m.mono()):
+		return m.ageOf(t, generatedAt, taken), true
+	case taken.known:
+		return taken.wall.Add(-taken.offset.at(taken)).Sub(generatedAt), true
+	}
+	return 0, false
+}
+
+// ageOf is how old a message generated at generatedAt was when the session took it: by the
+// producer's clock as its alives show it now, and, when the alive channel knew an offset at the
+// take, as that showed it: the larger of the two. Lateness is evidence that only grows: a
+// delayed alive handled between the take and the judgment makes the offset larger and the age
+// smaller, and must not take a late delivery back. With no offset known at the take, only the
+// offset now judges. One rule for the running machine and the close, which share the handler.
+func (m *machine) ageOf(t *track, generatedAt time.Time, taken Stamp) time.Duration {
+	age := t.producerNow(taken).Sub(generatedAt)
+	if taken.known {
+		age = max(age, taken.wall.Add(-taken.offset.at(taken)).Sub(generatedAt))
+	}
+	return age
+}
+
+// lateUnknownAtClose says a delivery the close handles, whose age no fresh clock offset
+// shows, is late: the running machine does not know its age either and does nothing, and
+// the close errs earlier, the point taken back for a delivery that was on time, never kept
+// past a late one. It is the one place the close judges where the running loop does not.
+func (m *machine) lateUnknownAtClose(s *session, l *lane, t *track, taken Stamp, jumped priorJumps) {
+	if !m.closing {
 		return
 	}
-	m.judge(s, l, t, t.producerNow(taken).Sub(generatedAt), taken.mono, jumped)
+	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
+	l.lateAsked = l.lateAsked.withAll(jumped.asked)
 }
 
 // holdLate keeps a late alive held behind a message not reported yet, to be judged once the
 // session reports something taken after it (settle). Beyond maxHeld the oldest is judged at
 // once, with the replay time known then: possibly less than there was.
 func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time, taken Stamp, jumped priorJumps) {
+	age, ok := m.lateAge(t, generatedAt, taken)
 	if !m.offsetFresh(t, m.mono()) {
-		return
+		m.lateUnknownAtClose(s, l, t, taken, jumped)
 	}
-	age := t.producerNow(taken).Sub(generatedAt)
-	if age <= m.settings.maxInactivity {
+	if !ok || age <= m.settings.maxInactivity {
 		return
 	}
 	l.held = append(l.held, heldLate{at: taken.mono, age: age, jumped: jumped})
@@ -312,63 +357,43 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 		return
 	}
 	genuine := age-s.replayed.within(at-age, at) > limit
+	// the replay of a completion at or before the take came off the queue ahead of it, and no
+	// limit of the queue can have dropped it since: only the jumps after the take (a delivery
+	// held until the session settled, judged after a completion it did not wait behind) are
+	// the starts the late start keeps (heldAsked)
+	kept := l.jumps
+	l.jumps = slices.DeleteFunc(slices.Clone(kept), func(j jump) bool { return j.at <= at })
 	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(at)), at, genuine)
+	l.jumps = kept
 	l.lateAsked = l.lateAsked.withAll(jumped.asked)
 }
 
-// sampleAtClose is a sample the actor still held as it closed, not handled: a late live
-// delivery or alive of a session's current queue among them is a start of its lane, judged
-// as though nothing replayed were in its wait, so that the resume point published does not
-// pass what the queue may have dropped before it. The checkpoint the lane had when it was
-// taken accounts for a completion handled ahead of it. It reports whether the sample could
-// not be judged yet, the producer's clock offset being stale: a fresh alive of the producer
-// queued behind it makes the offset fresh once handled, and the actor judges the sample at
-// its session's closure or at the end (sampleBeforeClosure).
-func (m *machine) sampleAtClose(f fact) (stale bool) {
-	return m.readSample(f, false)
-}
-
-// sampleBeforeClosure reads a sample that met a stale offset once more, as its session's
-// closure is about to take the lane: no fresh alive can judge it any more, so it takes the
-// lane's start back as a late one would, erring earlier (the point may be taken back for a
-// sample that was on time, never kept past a late one).
-func (m *machine) sampleBeforeClosure(f fact) {
-	m.readSample(f, true)
-}
-
-func (m *machine) readSample(f fact, final bool) (stale bool) {
-	var (
-		id          uuid.UUID
-		gen         uint64
-		producerID  int
-		generatedAt time.Time
-		taken       Stamp
-	)
+// sampleAtClose handles a sample the actor still held as it closed, as the running loop
+// would have: it is the running handler (processed, sessionAlive) itself, called after the
+// essential facts, against the clock offsets those facts set, the lanes they opened and the
+// checkpoints they moved; a session they closed has no lane for it. A late live delivery or
+// alive of a session's current queue is a start of its lane, so that the resume point
+// published does not pass what the queue may have dropped before it. The machine is closing
+// (m.closing); what differs from the running loop is only this:
+//   - the safety net starts no reset: trigger notes the reset it would have made
+//     (session.wouldReset, with what each lane's gap would have asked), and the lane stays marked
+//     above the stale limit as the running sample marks it;
+//   - a delivery whose age no fresh clock offset shows counts as late (lateUnknownAtClose).
+//
+// The checkpoints move as the running handler moves them (markOf), so the net's checks read the
+// state it would. The published point does not move later while the feed closes: that is the
+// publication rule (publishResumePoints takes only a point that goes back), not a frozen
+// checkpoint.
+func (m *machine) sampleAtClose(f fact) {
 	switch f := f.(type) {
 	case factProcessed:
-		if f.requestID != 0 {
-			return false
-		}
-		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
+		m.processed(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.requestID)
 	case factSessionAlive:
-		id, gen, producerID, generatedAt, taken = f.session, f.gen, f.producer, f.generatedAt, f.taken
-	default:
-		return false
+		m.sessionAlive(f.session, f.gen, f.producer, f.generatedAt, m.markOf(f.producer, f.generatedAt, f.taken), f.taken, f.subscribed, f.held)
+	case factForeignMarker:
+		// ends the time of a replayed message before it, as the running loop's handler does
+		m.foreignMarker(f.session, f.taken)
 	}
-	s, t, l := m.laneOf(id, producerID)
-	if l == nil || !validStamp(generatedAt) || !m.current(s, gen) {
-		return false
-	}
-	fresh := m.offsetFresh(t, m.mono())
-	if !fresh && !final {
-		return true
-	}
-	if !fresh || t.producerNow(taken).Sub(generatedAt) > m.settings.maxInactivity {
-		jumped := l.jumpedBy(taken.mono)
-		m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
-		l.lateAsked = l.lateAsked.withAll(jumped.asked)
-	}
-	return false
 }
 
 // lateFound says the lane is late where its queue may have lost messages to a queue
@@ -524,6 +549,12 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 	// late: the recovery of the gap asks from no later than the earliest still inside the
 	// window
 	l.gap.asked = l.gap.asked.withAll(l.lateAsked)
+	if a := t.active; a != nil {
+		// and the one in flight, asked after the late start was set or last moved: it is in
+		// neither lateAsked nor the gap's asked once the late start is cleared, and the end of
+		// the recovery (lateOverRecovery) finds no late start to keep it in
+		l.gap.addAsked(starts{a.after})
+	}
 	// where the lateness may have dropped messages from, as for a lost queue: a seed the
 	// client sets later does not move it
 	if l.hasLoss {

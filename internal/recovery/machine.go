@@ -209,6 +209,9 @@ type machine struct {
 	// published only when it goes back, so sessions closing one by one at
 	// shutdown cannot carry it past what one of them had left.
 	closing bool
+	// settled says the close has handled and judged everything it was given (settleAtClose):
+	// the resume point is decided over the settled state.
+	settled bool
 	// closed says the feed has closed: nothing is asked for after it.
 	closed bool
 	// startedAt is when the feed opened, on the monotonic clock.
@@ -369,6 +372,8 @@ func (m *machine) addLane(s *session, t *track, openedAt Stamp) *lane {
 	if !m.started {
 		return l
 	}
+	// a session that opens while a full snapshot is in flight is not awaited by it
+	l.missedFull = t.active != nil && t.active.after.IsZero()
 	if !t.everRecovered {
 		l.gap = m.openGap(nil, m.seedAt(t, openedAt), false, causeSessionOpened)
 		l.checkpoint = l.gap.from
@@ -428,18 +433,28 @@ func (m *machine) missedToggle(t *track, l *lane, registered enableReading, read
 }
 
 // sessionClosed removes a session: it leaves the checkpoints and the
-// completions at once, so a recovery that waited only for it completes. Once
-// the feed is closing, which is when the sessions close, it leaves the
-// checkpoints only: a recovery it was waiting for has not completed, and no
-// producer is up for it. An event recovery a session dropped that nobody is awaited for
-// waits for the API's answer only while a session that dropped it is still open: when the
-// last one has closed, it ends at that close, for the drop.
+// completions at once, so a recovery that waited only for it completes. While the
+// feed is closing, which is when the sessions close, it updates the recovery state as
+// the running machine does (a recovery that waited only for it completes or ends, a
+// producer with nothing missing is rearmed and brought up), with the request, status and
+// end notifications suppressed (quietOutbox). The event recoveries are left to close().
+// An event recovery a session dropped that nobody is awaited for waits for the API's
+// answer only while a session that dropped it is still open: when the last one has
+// closed, it ends at that close, for the drop.
 func (m *machine) sessionClosed(id uuid.UUID) {
 	s := m.removeSession(id)
-	if s == nil || m.closing {
+	if s == nil {
 		return
 	}
 	mono := m.mono()
+	out := m.out
+	if m.closing {
+		// the state is the running machine's: a recovery that waited only for this session
+		// completes or ends on the closure, with the jumps and the ends that makes. What the
+		// outside would hear of it is not sent (quietOutbox)
+		m.out = quietOutbox{out}
+		defer func() { m.out = out }()
+	}
 	for _, l := range s.lanes {
 		t := m.byID[l.producer]
 		a := t.active
@@ -468,6 +483,10 @@ func (m *machine) sessionClosed(id uuid.UUID) {
 		}
 	}
 	m.releaseDeferred()
+	if m.closing {
+		// the event recoveries fail as the feed closes (close), the outcome the client hears
+		return
+	}
 	for _, e := range m.sortedEvents() {
 		if !e.awaited[id] {
 			// the last session that dropped it closes, after the others did: nobody is left
@@ -571,7 +590,8 @@ func (m *machine) close() {
 //
 // The resets that wait for the API are cancelled: an acceptance still queued is
 // handled as the recovery's, and drops nothing, since a reset then would take what
-// the shutdown is about to settle.
+// the shutdown is about to settle. The running machine would make it, so it counts as one the
+// closing refused (noteWouldReset).
 //
 // A lane that has turned quiet since the last look at the clock keeps where it was late
 // from, as the next look would have kept it (quietAtClose); the actor looks again after
@@ -582,10 +602,56 @@ func (m *machine) beginClosing() {
 	mono := m.mono()
 	for _, s := range m.sessions {
 		if s.pending != nil {
+			// a reset awaiting the API's acceptance is one the running machine makes when it
+			// comes: what each lane's gap asks is read now, before the cancel closes the gaps
+			m.noteWouldReset(s)
 			m.cancelReset(s, mono)
 		}
 		m.quietAtClose(s, mono)
 	}
+}
+
+// reconcileEnabling reads each producer's enable epoch as a tick does (seeEnabling), at the
+// close: a disable or an enable since the last reading gives the lanes the disabled period's
+// start and gap before the queued facts are handled. A toggle after this is out of scope of the
+// resume point's guarantee.
+func (m *machine) reconcileEnabling() {
+	for _, t := range m.tracks {
+		m.seeEnabling(t)
+	}
+}
+
+// settleAtClose is the last step of the close, after every fact the actor was given is handled:
+// each late alive a lane still holds is judged as the take that settles it would judge it, with
+// the age and the take time it was stored with (settle), so its late start and the starts it
+// keeps (lateAsked) are in the state; and the resume point is from now on decided over this
+// settled state (owesFullSnapshot). A recovery still in flight is ended first, as a given-up one
+// is (giveUp), so the gaps, the late lanes and the jumps hold every start the next request would
+// ask from; it sends nothing (quietOutbox).
+func (m *machine) settleAtClose() {
+	// a recovery still in flight ends as the running machine ends one that is given up, with
+	// nothing sent (quietOutbox): the starts the next request would ask are in the state the
+	// point is read from
+	func() {
+		out := m.out
+		m.out = quietOutbox{out}
+		defer func() { m.out = out }()
+		for _, t := range m.tracks {
+			m.giveUp(t, m.mono(), "the client is closing", false)
+		}
+	}()
+	for _, s := range m.sessions {
+		for _, l := range s.lanes {
+			held := l.held
+			l.held = nil
+			if t := m.byID[l.producer]; t != nil {
+				for _, h := range held {
+					m.judge(s, l, t, h.age, h.at, h.jumped)
+				}
+			}
+		}
+	}
+	m.settled = true
 }
 
 // quietAtClose keeps where each lane of the session that has turned quiet since the last
@@ -643,7 +709,9 @@ func (m *machine) quietStartsWithAlive(producerID int, received time.Duration, e
 // gap starts from the alive's own mark; and where a lost or replaced queue would open
 // its lanes' gaps (lossStart), which a completion that moved a checkpoint past a delivery
 // not reported yet puts before both. Nothing else left can take a point back: a session
-// opened among them starts from the point there is. The rule gives the point the facts would, or an earlier one: it is never
+// opened among them starts from the point there is. A producer that has had a full snapshot
+// asked since the feed started, or whose seed is the zero time with the first recovery not completed, takes the zero time
+// instead: no reasoning about what the facts left would do to its lanes. The rule gives the point the facts would, or an earlier one: it is never
 // later than handling them would have made it, and where it cannot tell it goes
 // earlier, as every point only goes back once the feed is closing. A producer with no
 // point published, because the feed never started or no session received it, keeps the
@@ -659,6 +727,20 @@ func (m *machine) unhandledAtClose(backTo map[int]time.Time) {
 		}
 		if at, ok := backTo[t.id]; ok {
 			floor = earlierOf(floor, at)
+		}
+		unbacked := !t.everRecovered && m.clientStart(t).IsZero()
+		switch {
+		case t.fullAsked || unbacked && m.settings.initialSnapshot == 0:
+			// a full snapshot was asked since the feed started, or the point is not backed by a
+			// completed recovery and its zero seed is a full snapshot (no initial snapshot
+			// interval, the first recovery pending): what the facts left would do to the
+			// lanes is not reasoned about, the point is the zero time
+			floor = time.Time{}
+		case unbacked && !t.coldStart.IsZero():
+			// with an initial snapshot interval the zero time is a cold start, which asks the
+			// interval back from its own now, later than the seed: the start the cold start
+			// asked from is the earliest safe point (publishResumePoints)
+			floor = earlierOf(floor, t.coldStart)
 		}
 		if floor.Equal(*t.published) {
 			continue
@@ -744,6 +826,11 @@ func (m *machine) rewind(producerID int, to time.Time, at Stamp) {
 // becomes the new one, capped at the producer's now as the client set it, at (pointNow),
 // not as the machine handles it. A value the client set already does nothing.
 //
+// A start shapes what has not been asked yet and never removes a full snapshot that is owed:
+// a lane's gap that begins at the zero time after a recovery was asked for keeps the zero among
+// its asked starts (a full snapshot in flight over it keeps it through renumbering), and every
+// loss boundary keeps the earlier of its own and the start.
+//
 // The cap is that early because the session may drop what the producer sends from the
 // reading of its enabled state that rewind took on: a client may disable the producer
 // right after it, before the lanes move. What the producer sent after at the client
@@ -778,7 +865,22 @@ func (m *machine) reseed(t *track, to time.Time, at Stamp) {
 		}
 		// a new number, so a recovery already asked for does not close it: it
 		// covered what the old seed said
+		owed := l.gap.from.IsZero() && t.asked
+		// the start a timed recovery in flight over the gap asked from stays with it for a
+		// retry only: a completion takes it off again (settleDeferredZero)
+		a := t.active
+		seeded := a != nil && !a.after.IsZero() && l.gap.seq <= a.covers
 		m.renumbering(t, l.gap)
+		if seeded {
+			l.gap.reseededBy = a
+		}
+		if owed && l.gap.renumberedFrom == nil {
+			// the zero seed was a full snapshot already asked and not completed (refused, timed
+			// out, discarded, its queue lost): the start never removes it, it only moves
+			// where the gap is said to begin. A full snapshot still in flight over the gap keeps
+			// its zero through renumbering (renumberedFrom)
+			l.gap.asked = l.gap.asked.with(time.Time{})
+		}
 		m.gapSeq++
 		l.gap.from, l.gap.seq = from, m.gapSeq
 	}
@@ -973,13 +1075,10 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	// still inside the window, as for a recovery the session dropped
 	var asked starts
 	if t := m.byID[l.producer]; t != nil {
-		asked = m.heldAsked(t, s, l, start)
-	}
-	if l.lateSet {
-		asked = asked.withAll(l.lateAsked)
+		asked = m.laneHeldAsked(t, s, l, start)
 	}
 	l.gap = m.openGap(l.gap, start, false, cause)
-	l.gap.asked = l.gap.asked.withAll(asked)
+	l.gap.addAsked(asked)
 	l.lose(start)
 	if l.evGen > gen {
 		return
@@ -1046,14 +1145,31 @@ func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) start
 			asked = asked.with(e.retry.after)
 		}
 	}
+	asked = asked.withAll(l.owed)
 	for _, j := range l.jumps {
 		for _, at := range j.asked {
-			if at.After(from) {
+			if at.IsZero() || at.After(from) {
 				asked = asked.with(at)
 			}
 		}
 	}
 	return asked
+}
+
+// laneHeldAsked is heldAsked and the starts a late lane keeps (lane.lateAsked).
+func (m *machine) laneHeldAsked(t *track, s *session, l *lane, from time.Time) starts {
+	asked := m.heldAsked(t, s, l, from)
+	if l.lateSet {
+		asked = asked.withAll(l.lateAsked)
+	}
+	return asked
+}
+
+// holdsFullSnapshot says what a reset of the session would drop of the producer may be a full
+// snapshot's, which any checkpoint is inside: the window holds all of it, so the net may reset
+// whatever the checkpoint, and the recovery that asks again is a full snapshot (after).
+func (m *machine) holdsFullSnapshot(t *track, s *session, l *lane) bool {
+	return l.missedFull || m.laneHeldAsked(t, s, l, m.dropStart(s, l)).fullSnapshot()
 }
 
 // lateOverRecovery says the recovery a has ended, completed or not: a lane late meanwhile may
@@ -1222,7 +1338,14 @@ func (m *machine) aliveOfEpoch(producerID int, generatedAt, markAt time.Time, re
 			// before the gap is opened, which numbers the producer's own gap anew, past what
 			// the recovery covers: it is given up on this alive or at silence, and asks again
 			// from where it asked
-			m.askedAgainFrom(t, a)
+			if a.after.IsZero() {
+				// the producer's gap the full snapshot covers is renumbered by the gap that
+				// follows: it asks the full snapshot again only if this one is given up, not
+				// when it completes (renumbering)
+				m.renumbering(t, t.gap)
+			} else {
+				m.askedAgainFrom(t, a)
+			}
 		}
 		m.openProducerGap(t, markAt, causeUnsubscribed)
 		if a := t.active; a != nil && a.accepted && received.mono >= a.acceptedAt {
@@ -1396,13 +1519,16 @@ func (m *machine) sessionAlive(id uuid.UUID, gen uint64, producerID int, generat
 	}
 	jumped := l.jumpedBy(taken.mono)
 	m.seeEnabling(t)
-	if !held {
-		m.settle(s, taken.mono)
-	}
 	current := m.current(s, gen)
 	if current {
 		l.lastAt, l.taken = max(l.lastAt, taken.mono), true
 		l.evGen = max(l.evGen, gen)
+	}
+	if !held {
+		// after the take moves lastAt, as for a message (processed): a jump of a completion
+		// before this alive is settled by it, not left for the next delivery, which a loss of
+		// the queue in between would read as held (heldAsked)
+		m.settle(s, taken.mono)
 	}
 	m.heard(t, id, generatedAt, 0)
 	switch {
@@ -1445,7 +1571,7 @@ func (m *machine) sample(s *session, l *lane, t *track, generatedAt time.Time, t
 	// one subtraction, against the producer's estimated now: two would wrap a
 	// timestamp so far ahead that the first saturates, and a timestamp after the
 	// producer's now has no age
-	l.age = max(t.producerNow(taken).Sub(generatedAt), 0)
+	l.age = max(m.ageOf(t, generatedAt, taken), 0)
 	l.hasAge = true
 	if l.age > m.settings.maxInactivity {
 		m.seenLate(t, s, l, taken.mono)
@@ -1527,11 +1653,19 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 // reachedBy says the recovery reached the session: it has what the recovery sent, as of a
 // time later than every recovery of the producer that ended before it was asked for. A
 // message of one of those the session drops later says nothing against that, so the
-// session is no longer among those they did not reach.
+// session is no longer among those they did not reach. Only a recovery that asked from no later
+// than the earlier one stands for it: a timed one does not hold what an earlier full snapshot
+// carried (state older than its start), so the session stays among those the full snapshot did
+// not reach.
 func (m *machine) reachedBy(t *track, a *active, id uuid.UUID) {
 	for _, e := range t.ended {
-		if e.seq < a.seq {
+		if e.seq < a.seq && !a.after.After(e.retry.after) {
 			delete(e.undelivered, id)
+		}
+	}
+	if s := m.session(id); s != nil {
+		if l := s.lane(t.id); l != nil {
+			l.owed = slices.DeleteFunc(slices.Clone(l.owed), func(at time.Time) bool { return !a.after.After(at) })
 		}
 	}
 }
@@ -1946,6 +2080,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 	a := &active{
 		requestID:   requestID,
 		after:       after,
+		from:        gapStart,
 		netAfter:    judged,
 		issuedWall:  now.wall,
 		issuedMono:  mono,
@@ -1967,6 +2102,10 @@ func (m *machine) request(t *track, mono time.Duration) {
 	}
 	a.causes = append(a.causes, t.cause)
 	t.active = a
+	t.asked = true
+	if after.IsZero() {
+		t.fullAsked = true
+	}
 	m.counters.requested++
 	if t.failures > 0 {
 		m.counters.reissued++
@@ -2043,6 +2182,14 @@ func (m *machine) uncover(t *track, g *gap, was time.Time) {
 // asked from the window's edge as it is then would skip what lies between.
 func (m *machine) renumbering(t *track, g *gap) {
 	if a := t.active; a != nil && g != nil && g.seq <= a.covers {
+		if a.after.IsZero() {
+			// a full snapshot that completes closes what it covers of the gap, and the rest
+			// asks a timed start: the zero is kept only if the recovery is given up
+			// (askedAgainFrom)
+			g.renumberedFrom = a
+			g.asked = g.asked.withoutFullSnapshot()
+			return
+		}
 		g.asked = g.asked.with(a.after)
 	}
 }
@@ -2335,6 +2482,9 @@ func (m *machine) oldestGap(t *track) time.Time {
 // the safety net judges the recovery's start by (netAfter), so the margin makes none of its
 // checks less cautious.
 func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time) {
+	if m.asksFullSnapshot(t) {
+		return time.Time{}, time.Time{}
+	}
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 || oldestGap.IsZero() {
 		after = m.capped(t, oldestGap)
@@ -2349,6 +2499,12 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		low = earlierOf(t.latestNow(now).Add(-window), low.Add(edgeMargin(t)))
 	}
 	if !oldestGap.Before(low) {
+		// a start a gap asks for again that lies inside the window before the gap's own (never
+		// later than the oldest gap's: earliestInWindow reads those too): the recovery asks from it,
+		// as the resume point does (gap.start)
+		if at, ok := m.earliestInWindow(t, low); ok {
+			oldestGap = at
+		}
 		after = m.capped(t, oldestGap)
 		return after, after
 	}
@@ -2360,6 +2516,105 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		after = earlierOf(after, at)
 	}
 	return after, low
+}
+
+// asksFullSnapshot says a gap of the producer, its own, the rewind's or a lane's, asks for a
+// recovery that was a full snapshot again (gap.asked): a timed start cannot give what the
+// full snapshot carried, state older than the start, so that session would miss it. The gap's
+// own start stays where it is, but the resume point published to the client is the zero time
+// while this holds (publishResumePoints): the same predicate decides the request and the
+// restart, so a client that restarts from the point asks for the full snapshot too.
+func (m *machine) asksFullSnapshot(t *track) bool {
+	if t.gap != nil && t.gap.asked.fullSnapshot() || t.rewind != nil && t.rewind.asked.fullSnapshot() {
+		return true
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.gap != nil && (l.gap.asked.fullSnapshot() || l.missedFull) {
+			return true
+		}
+	}
+	return false
+}
+
+// owesFullSnapshot says the resume point published to the client is the zero time: the
+// producer asks a full snapshot again (asksFullSnapshot), or one is owed that the next request
+// does not ask for yet. A full snapshot in flight that a gap's renumbering took the zero from
+// (gap.renumberedFrom) is no snapshot complete for anyone until it completes: the zero is
+// still owed, and settleDeferredZero puts it back or closes it at the end of the recovery. A
+// late lane's lateAsked holding the zero is what the lane's gap would ask for if the late
+// spell became one, so the point stays the zero too: at worst one needless full snapshot after
+// a restart, never a loss. asksFullSnapshot itself stays as it is, as it decides the request:
+// a request made while the snapshot is in flight asks a timed start for the rest of the gap.
+//
+// Once the close has settled (settleAtClose: every fact handled, every held late alive
+// judged) the point also keeps the zero where the machine, left running, could still come to
+// ask a full snapshot over the state it is in, which no request asks for yet:
+//   - a lane that missed a full snapshot (missedFull) and is late (late, lateSet: a late start
+//     becomes a gap when the lane is on time again), is held for the producer's disabled period
+//     (disabledSet: the enable opens a gap): every gap of such a lane asks a full snapshot. A lane that is none of these,
+//     the session that merely opened while the first full snapshot was in flight, keeps the
+//     timed point;
+//   - the safety net could reset the session (netResetAsksZero: an enabled lane of it is above) and the
+//     gap its reset would open for the producer's lane, disabled producer or not, asks the zero (netGapAsksZero): the lane missed a full snapshot, or
+//     holds one through a completion's jump or a recovery that ended undelivered;
+//
+// A recovery still in flight at the close was ended first, as the running machine ends one it
+// gives up (settleAtClose), so what its gaps and late lanes would ask for again is in the state.
+func (m *machine) owesFullSnapshot(t *track) bool {
+	if m.asksFullSnapshot(t) {
+		return true
+	}
+	if t.gap != nil && t.gap.renumberedFrom != nil || t.rewind != nil && t.rewind.renumberedFrom != nil {
+		return true
+	}
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			if l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() {
+				return true
+			}
+			if m.settled {
+				late := l.late || l.lateSet
+				if l.missedFull && (late || l.disabledSet) || m.netResetAsksZero(s, t, l) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// netResetAsksZero says the safety net could still reset the session, and the gap its reset
+// opens for the lane asks the zero time (netGapAsksZero). The net could reset it when an enabled
+// lane of it is above the stale limit (above): the reset (reset) opens a gap for every lane of
+// the session, a disabled producer's included (loseLane for each), whichever lane was stale, so
+// the session may be reset on an enabled lane's account and then every lane of it counts. Or
+// when the net reached a reset while the feed was closing that only the closing refused
+// (wouldReset): the running machine would have made it then, with the gaps read at that time
+// (lane.resetAsksZero), which a later fresh sample does not undo.
+func (m *machine) netResetAsksZero(s *session, t *track, l *lane) bool {
+	if s.wouldReset && l.resetNoted {
+		return l.resetAsksZero
+	}
+	return m.netMayReset(s) && m.netGapAsksZero(s, t, l)
+}
+
+// netMayReset reports whether the safety net could still reset the session: an enabled lane of
+// it is above the stale limit.
+func (m *machine) netMayReset(s *session) bool {
+	return slices.ContainsFunc(s.lanes, func(o *lane) bool { return o.above && m.catalog.enabled(o.producer) })
+}
+
+// netGapAsksZero says the gap the safety net's reset would open for the lane asks the zero
+// time, as trigger builds it: from the lane's start, with the starts the lane holds
+// (laneHeldAsked), and a lane that missed a full snapshot.
+func (m *machine) netGapAsksZero(s *session, t *track, l *lane) bool {
+	return l.missedFull || m.resetAsked(t, s, l).fullSnapshot()
+}
+
+// resetAsked are the starts the gap of the safety net's reset carries for the lane, besides its
+// own start: what the lane's queue holds the recoveries of (laneHeldAsked) from the lane's start.
+func (m *machine) resetAsked(t *track, s *session, l *lane) starts {
+	return m.laneHeldAsked(t, s, l, l.start())
 }
 
 // earliestInWindow is the earliest time at or after low among the starts of the producer's
@@ -2625,6 +2880,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	// reading is a gap this recovery, asked before it, does not cover
 	m.seeEnabling(t)
 	t.active = nil
+	m.settleDeferredZero(t, a, false)
 	m.lateOverRecovery(t, a)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
@@ -2633,7 +2889,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		// what it sent may still be on its way to a session that dropped it, ahead of the
 		// snapshot_complete of the recovery that replaces it, whatever completed it: it is
 		// remembered as one that ended without reaching that session
-		t.remember(m.endedOf(t, a))
+		m.remember(t, m.endedOf(t, a))
 	}
 	if t.gap != nil && t.gap.seq <= a.covers {
 		t.gap = nil
@@ -2651,6 +2907,11 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			l.hasLoss = false
 		}
 		if a.seen[s.id] {
+			// only the full snapshot gives what the lane missed of it; a timed recovery's
+			// complete, issued for other lanes' gaps, does not
+			if a.after.IsZero() {
+				l.missedFull = false
+			}
 			// the snapshot is as of the request, and what came after was in the queue before it
 			l.jump(mono, a.after, a.after.After(a.netAfter))
 			l.checkpoint = laterOf(l.checkpoint, a.asOf)
@@ -2677,7 +2938,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 // the producer's own gap started when the recovery covered it. It is taken while the
 // recovery is in flight, or as it ends, before what it covers is closed.
 func (m *machine) retryRangeOf(t *track, a *active) retryRange {
-	r := retryRange{after: a.after}
+	r := retryRange{after: a.after, from: a.from}
 	if t.gap != nil && t.gap.seq <= a.covers {
 		r.outage, r.hasOutage = t.gap.from, true
 	}
@@ -2698,6 +2959,11 @@ func (m *machine) retryRangeOf(t *track, a *active) retryRange {
 // a reset not made yet.
 func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 	from := r.after
+	if from.IsZero() {
+		// a full snapshot asked for what the gap's start would not: the gap still starts
+		// where the work it stands for does (the resume point), the zero is in gap.asked
+		from = r.from
+	}
 	if r.hasOutage {
 		from = earlierOf(from, r.outage)
 		// the producer's gap, which a start the client sets never moved, is the lane's now
@@ -2707,7 +2973,7 @@ func (m *machine) retryWhatWasDropped(l *lane, r retryRange) {
 	l.gap = m.openGap(l.gap, from, false, causeRecoveryDiscarded)
 	// clamped to the window again a moment later, the gap's start would ask from past where
 	// the recovery it repeats asked: what lies between would never be asked for
-	l.gap.asked = l.gap.asked.with(r.after)
+	l.gap.addAsked(starts{r.after})
 }
 
 // witnessed reports whether a session still open saw the recovery's
@@ -2727,11 +2993,15 @@ func (m *machine) witnessed(a *active) bool {
 // for again after the backoff. Once it has failed more often in a row than it is
 // re-issued, the producer stays down and it is asked for at a slow, steady pace.
 func (m *machine) failed(t *track, a *active, mono time.Duration, reason, how string) {
-	if how == endedTimedOut {
+	if how == endedTimedOut || a.after.IsZero() {
 		// no snapshot complete in time, nor the maximum recovery time: what it sent may be
 		// on its way, and its start may be inside the window still, so the recovery that asks
 		// again asks from no later than it did, as one given up does (askedAgainFrom). A
-		// refusal keeps its own rule: the start likely lay before the API's window
+		// refusal, or an error of the API that may have applied it, of a full snapshot does
+		// the same: it covered gaps of lanes whose own need was only the zero of the lane
+		// that forced it, which is gone with that lane, and no timed retry makes it up. A
+		// timed request that is refused keeps its own rule: the start likely lay before the
+		// API's window
 		m.askedAgainFrom(t, a)
 	}
 	m.ended(t, a, mono, how, false)
@@ -2813,15 +3083,50 @@ func (m *machine) giveUp(t *track, mono time.Duration, reason string, lost bool)
 // what lies between its start and the edge. Before the recovery is ended, and before an alive
 // or the silence opens the producer's gap anew, past what the recovery covers.
 func (m *machine) askedAgainFrom(t *track, a *active) {
-	if t.gap != nil && t.gap.seq <= a.covers {
-		t.gap.asked = t.gap.asked.with(a.after)
+	again := func(g *gap) {
+		if g != nil && (g.seq <= a.covers || g.renumberedFrom == a) {
+			g.asked = g.asked.with(a.after)
+		}
 	}
-	if t.rewind != nil && t.rewind.seq <= a.covers {
-		t.rewind.asked = t.rewind.asked.with(a.after)
-	}
+	again(t.gap)
+	again(t.rewind)
 	for _, s := range m.sessions {
-		if l := s.lane(t.id); l != nil && l.gap != nil && l.gap.seq <= a.covers {
-			l.gap.asked = l.gap.asked.with(a.after)
+		if l := s.lane(t.id); l != nil {
+			again(l.gap)
+		}
+	}
+}
+
+// settleDeferredZero settles what renumbering (renumbering) deferred for the recovery a: the
+// full snapshot's start it took off the gaps the recovery covered. A recovery that ended without
+// completing (restore: refused, not accepted, timed out, given up, lost with a queue or the
+// connection) never gave the session its snapshot, so the zero is put back and the next recovery
+// asks for it again. A completion closes what the recovery covered and leaves no zero. A timed
+// start a later client start replaced while the recovery was in flight (gap.reseededBy) is kept
+// for a retry when it ends without completing, and goes with a completion. Every end goes
+// through here, by way of ended and complete.
+func (m *machine) settleDeferredZero(t *track, a *active, restore bool) {
+	settle := func(g *gap) {
+		if g != nil && g.renumberedFrom == a {
+			if restore {
+				g.asked = g.asked.with(time.Time{})
+			}
+			g.renumberedFrom = nil
+		}
+	}
+	settle(t.gap)
+	settle(t.rewind)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			settle(l.gap)
+			if g := l.gap; g != nil && g.reseededBy == a {
+				if !restore {
+					// the recovery completed: what it replayed is from its start on, the start
+					// the client replaced included, so no retry needs it
+					g.asked = g.asked.without(a.after)
+				}
+				g.reseededBy = nil
+			}
 		}
 	}
 }
@@ -2834,6 +3139,22 @@ const (
 	endedLost     = "lost with a queue or the connection"
 )
 
+// jumpOverUnfinished gives every lane that saw the marker of a recovery that ends without
+// completing the jump a completion would give it: what the recovery sent into the lane's queue
+// ahead of the marker may be lost to a delivery the lane took meanwhile and has not handled
+// yet (a held late alive, a queued sample), whichever way the recovery ended. The checkpoint
+// stays where it is, since nothing says the replay arrived; the jump keeps the start asked (a
+// zero for a full snapshot) and the time for what judges those deliveries (heldAsked), and the
+// settle forgets it as it forgets a completion's. The lanes that did not see the marker are
+// covered by the recovery's record of what it did not deliver (ended.undelivered).
+func (m *machine) jumpOverUnfinished(t *track, a *active, mono time.Duration) {
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && a.seen[s.id] {
+			l.jump(mono, a.after, a.after.After(a.netAfter))
+		}
+	}
+}
+
 // ended says the recovery is no longer waited for, without completing: what it
 // sent may still be on its way, ahead of the snapshot of the next one asked for.
 // Whichever way a recovery ends, a reset that asked for it is cancelled: the
@@ -2844,11 +3165,13 @@ const (
 // it is what the net's warning says.
 func (m *machine) ended(t *track, a *active, mono time.Duration, how string, lost bool) {
 	t.active = nil
+	m.settleDeferredZero(t, a, true)
 	m.lateOverRecovery(t, a)
+	m.jumpOverUnfinished(t, a, mono)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
 	m.out.finished(m.endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID}, a.awaited, a.takenOut))
-	t.remember(m.endedOf(t, a))
+	m.remember(t, m.endedOf(t, a))
 	m.cancelResetsAskedFor(t, a, mono, how, lost)
 }
 
@@ -3233,21 +3556,29 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 		}
 	}
 	if t.gap != nil {
-		consider(t.gap.from)
+		consider(t.gap.start())
 	}
 	if t.rewind != nil {
-		consider(t.rewind.from)
+		consider(t.rewind.start())
 	}
 	received := false
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil {
 			received = true
 			consider(l.start())
+			if at, ok := l.lateAsked.earliestTimed(); l.lateSet && ok {
+				// the late start asks for the recoveries its queue may have lost again (lateAsked),
+				// as the delay recovery of the gap it becomes does (after)
+				consider(at)
+			}
 			if l.gap != nil {
-				consider(l.gap.from)
+				consider(l.gap.start())
 			}
 			if l.disabledSet {
 				consider(l.disabledFrom)
+			}
+			if s.wouldReset && l.resetNoted {
+				consider(l.resetFrom)
 			}
 		}
 	}
@@ -3286,6 +3617,13 @@ func (m *machine) publishResumePoints() {
 			// the start a cold start asked from at the feed's start is published instead,
 			// or the point itself where that is earlier (coldStart)
 			point = earlierOf(point, t.coldStart)
+		}
+		if m.owesFullSnapshot(t) {
+			// a full snapshot is owed for the producer, the one the next request asks for
+			// (after) or one a gap's renumbering deferred, or a late lane may have lost: a
+			// timed point would restart without it, and a restart from the point would miss
+			// the state older than it. The zero time is the full snapshot.
+			point = time.Time{}
 		}
 		point = m.capped(t, point)
 		moved := t.published == nil || !point.Equal(*t.published)
@@ -3595,7 +3933,7 @@ func (m *machine) enabledAgain(t *track) {
 				// and the one in flight at the enable, asked after the late start was set: it
 				// is in neither lateAsked nor the gap's asked once the late start is cleared
 				// (loseLane takes it through heldAsked)
-				l.gap.asked = l.gap.asked.with(a.after)
+				l.gap.addAsked(starts{a.after})
 			}
 			l.lateSet, l.lateFrom, l.genuine, l.lateAsked = false, time.Time{}, false, nil
 		}
@@ -3653,7 +3991,7 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 		}
 		return
 	}
-	if mono < s.nextResetAt || m.closing || m.closed || s.underway != 0 {
+	if mono < s.nextResetAt || m.closed || s.underway != 0 {
 		return
 	}
 	var asked []*track
@@ -3683,10 +4021,23 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 		}
 		return
 	}
+	if m.closing {
+		// every condition the reset needs holds, and only the closing refuses it: a reset
+		// drops what the shutdown is about to settle. The running machine would have made it,
+		// and a later fresh sample does not take that back (owesFullSnapshot, netMayReset). What
+		// each lane's gap would ask is read now, as the reset reads it: a later delivery may
+		// settle the jump that holds a lane's full snapshot, which the reset would already have
+		// copied into the gap. The first such decision stands.
+		m.noteWouldReset(s)
+		return
+	}
 	for _, other := range asked {
 		l := s.lane(other.id)
 		// from where the lane may have lost messages while it was late, when it was
 		l.gap = m.openGap(l.gap, l.start(), true, causeSafetyNetReset)
+		// what the reset drops carries the recoveries the queue may hold: the one before it
+		// asks for them as the one after does (loseLane)
+		l.gap.asked = l.gap.asked.withAll(m.resetAsked(other, s, l))
 	}
 	m.resetSeq++
 	p := &pendingReset{
@@ -3709,6 +4060,25 @@ func (m *machine) trigger(s *session, t *track, age time.Duration, mono time.Dur
 			return
 		}
 		p.asked[other.id] = other.active
+	}
+}
+
+// noteWouldReset records that the net would reset the session, and what each lane's gap would
+// ask: the first reading stands.
+func (m *machine) noteWouldReset(s *session) {
+	if s.wouldReset {
+		return
+	}
+	s.wouldReset = true
+	for _, l := range s.lanes {
+		l.resetAsksZero = m.netGapAsksZero(s, m.byID[l.producer], l)
+		// where the reset would open the lane's gap: its start is the earliest of where a loss
+		// of the queue starts (it can reach back past the checkpoint through a completion's jump
+		// the lane has not settled) and the start the gap the net opens asks from, which the
+		// timed starts the lane holds move earlier (gap.start)
+		held := gap{from: l.start(), asked: m.resetAsked(m.byID[l.producer], s, l)}
+		l.resetFrom = earlierOf(m.lossStart(s, l), held.start())
+		l.resetNoted = true
 	}
 }
 
@@ -3773,6 +4143,12 @@ func (m *machine) producerOutsideWindow(s *session, enabled func(int) bool) (int
 			continue
 		}
 		t := m.byID[l.producer]
+		if m.holdsFullSnapshot(t, s, l) || m.asksFullSnapshot(t) {
+			// the recovery asked would be a full snapshot whatever the checkpoint: the lane's
+			// held starts, or a full snapshot the producer's gap, the rewind's or a lane's
+			// already requires (a zero a timeout or give-up left, the owning session closed)
+			continue
+		}
 		if start, ok := m.windowStart(t); ok && from.Before(start.Add(resetReserve(t))) {
 			return l.producer, true
 		}
@@ -4022,9 +4398,15 @@ func (m *machine) underwayFor(t *track) bool {
 // lets one from before it count. A recovery that completes is what brings it up
 // otherwise, whatever the alive that asked for it said.
 func (m *machine) upIfNothingMissing(t *track) {
+	if m.closing {
+		// the state moves as the running machine's does (the backoff is cleared, the producer
+		// is up); what the outside would hear of it is not sent
+		out := m.out
+		m.out = quietOutbox{out}
+		defer func() { m.out = out }()
+	}
 	if t.down &&
 		m.connected &&
-		!m.closing &&
 		t.everRecovered &&
 		t.active == nil &&
 		t.cause != causeProcessingDelay &&
@@ -4492,6 +4874,9 @@ type track struct {
 	cause         statusCause
 	delayed       bool
 	everRecovered bool
+	// fullAsked says a full snapshot has been asked for since the feed started: what the
+	// close's fallback (unhandledAtClose) cannot reason about is then zero.
+	fullAsked bool
 	// reportedUp says it has been reported up since the feed opened.
 	reportedUp bool
 
@@ -4586,6 +4971,10 @@ type track struct {
 	// recovery asked for later.
 	endedEvents []ended
 
+	// asked says a recovery of the producer has been asked for: a cold start's full snapshot
+	// that was asked is owed until one completes, whatever start the client sets later (reseed).
+	asked bool
+
 	// failures is how many recoveries failed in a row; retryAt is the monotonic
 	// time before which the next is not asked for.
 	failures int
@@ -4629,8 +5018,28 @@ func (m *machine) endedOf(t *track, a *active) ended {
 }
 
 // remember keeps the recovery among the last that ended without reaching every session.
-func (t *track) remember(e ended) {
-	t.ended = remembered(t.ended, e)
+func (m *machine) remember(t *track, e ended) {
+	list := append([]ended{e}, t.ended...)
+	if len(list) > endedRemembered {
+		// the record that goes is the only one of what it did not deliver to a lane that
+		// never saw its marker: the lane keeps what it owes, a full snapshot as missedFull and a
+		// timed start as owed, until a recovery reaches it
+		for _, gone := range list[endedRemembered:] {
+			for id := range gone.undelivered {
+				if s := m.session(id); s != nil {
+					if l := s.lane(t.id); l != nil {
+						if gone.retry.after.IsZero() {
+							l.missedFull = true
+						} else {
+							l.owed = l.owed.with(gone.retry.after)
+						}
+					}
+				}
+			}
+		}
+		list = list[:endedRemembered]
+	}
+	t.ended = list
 }
 
 // rememberEvent keeps the event recovery among the last that ended without
@@ -4740,7 +5149,11 @@ func recentOffsets(list []measuredOffset, offset clockOffset, at time.Duration) 
 	if slices.Contains(list, m) {
 		return list
 	}
-	list = append(list, m)
+	// by receipt: an alive recorded late (two goroutines stamp and record, in either order) is
+	// placed where it was received, so that a read by the latest receipt and the bound that drops
+	// the oldest see the order of the receipts
+	i, _ := slices.BinarySearchFunc(list, m.at, func(o measuredOffset, at time.Duration) int { return cmp.Compare(o.at, at) })
+	list = slices.Insert(list, i, m)
 	if len(list) > maxRecentOffsets {
 		list = slices.Delete(list, 0, len(list)-maxRecentOffsets)
 	}
@@ -4799,6 +5212,10 @@ type session struct {
 	nextResetAt time.Duration
 	// lagging says the session is too far behind and the net's resets are spent.
 	lagging bool
+	// wouldReset says that, while the feed was closing, the safety net met every condition of a
+	// reset (trigger) and only the closing refused it. The running machine would have reset the
+	// session then, and the later samples the close handles do not take that back.
+	wouldReset bool
 	// replayed is the time the session spent on replayed messages: what excuses a late
 	// delivery for the part of its wait it explains.
 	replayed replayTime
@@ -4898,6 +5315,11 @@ type lane struct {
 	// those that end while it is kept (lateOverRecovery), and those of a gap it takes back.
 	// Every gap the late start goes into takes them (gap.asked); they are cleared with it.
 	lateAsked starts
+	// missedFull says the session opened while a full snapshot of the producer was in flight
+	// that did not wait for it: it never sees that snapshot, and what it misses of it, state
+	// older than any timed start, only a full snapshot gives. Every gap of the lane asks for
+	// one (asksFullSnapshot) until the session has seen the snapshot_complete of a full snapshot.
+	missedFull bool
 	// genuine says a delivery of the spell waited longer than the limit with the time the
 	// session spent on replayed messages taken out (see replayTime), or a quiet spell
 	// outlasted the limit so: the queue was behind on its own, and may have dropped what a
@@ -4917,6 +5339,22 @@ type lane struct {
 	// evGen is the newest generation of a queue the lane took a delivery from as
 	// evidence: what a queue that ends later than that says nothing of it.
 	evGen uint64
+	// resetAsksZero says the gap the reset the closing refused (session.wouldReset) would have
+	// opened for the lane asked the zero time, as read when the net came to it.
+	resetAsksZero bool
+	// resetFrom is where the loseLane of that reset would have opened the lane's gap
+	// (lossStart), read with resetAsksZero: the resume point is no later than it.
+	resetFrom time.Time
+	// resetNoted says the lane was in the session when the would-be reset was recorded, so
+	// resetAsksZero and resetFrom hold a decision (a zero is a valid one); a lane that joined
+	// later has none and follows its own rule.
+	resetNoted bool
+	// owed are the starts of the recoveries that ended without reaching the lane, whose record
+	// (ended.undelivered) was forgotten for the later ones (remembered): the lane's queue may
+	// still hold their replay, so a recovery that asks for it again asks from them too
+	// (heldAsked). A recovery that reaches the lane from no later than one of them clears it
+	// (reachedBy).
+	owed starts
 	// jumps are the checkpoints the completions of the lane's recoveries moved, oldest
 	// first, each with when it moved, on the monotonic clock: a delivery taken before a
 	// completion and handled after it, after several perhaps, started from the checkpoint
@@ -5061,12 +5499,44 @@ type gap struct {
 	// clamped to the window's edge as it is then, it would skip the start of what that
 	// recovery sent.
 	asked starts
+	// renumberedFrom is the full snapshot in flight that covered the gap when it was joined
+	// with another start and renumbered (renumbering): the part it covered is closed when it
+	// completes, and the rest asks a timed start. Asked again as a full snapshot only if it is
+	// given up (askedAgainFrom).
+	renumberedFrom *active
+	// reseededBy is the timed recovery in flight whose start the client's later start replaced
+	// (reseed): the start is in asked for a retry should the recovery fail, and a completion
+	// takes it off (settleDeferredZero).
+	reseededBy *active
+}
+
+// addAsked has the gap ask again for more, on its own account: a loss of a queue, a lateness, a
+// reset, a recovery a session dropped. A start of the recovery in flight that a client start
+// replaced (reseededBy) that is among them is needed whatever the completion does with the
+// reseed, so the marker goes: only a start that nothing but the reseed asked for is taken off
+// when the recovery completes (settleDeferredZero).
+func (g *gap) addAsked(more starts) {
+	g.asked = g.asked.withAll(more)
+	if r := g.reseededBy; r != nil && slices.Contains(more, r.after) {
+		g.reseededBy = nil
+	}
+}
+
+// start is where a recovery of the gap starts before the window clamps it: its own start, or
+// earlier the earliest timed start it asks for again (gap.asked: a recovery given up, one a
+// session dropped, one its queue evicted undelivered). The zero time of a full snapshot is not
+// one: the request and the resume point read it from asked itself.
+func (g *gap) start() time.Time {
+	if at, ok := g.asked.earliestTimed(); ok {
+		return earlierOf(g.from, at)
+	}
+	return g.from
 }
 
 // starts are where recoveries asked from (active.after), each on its own, ascending: a
 // recovery that asks for their messages again asks from no later than the earliest still
 // inside the window, and one that has left the window hides none of the later ones. At
-// most maxStarts: past them the earliest goes, as it leaves the window first. A value is
+// most maxStarts: past them a middle one goes (compacted), the earliest stays as the lower boundary. A value is
 // never changed in place, so gaps and lanes may share one.
 type starts []time.Time
 
@@ -5074,12 +5544,10 @@ type starts []time.Time
 // but for a flood.
 const maxStarts = 8
 
-// with is the starts and at; a full snapshot's start, the zero time, adds nothing: its
-// recovery asked for everything the window holds.
+// with is the starts and at. A full snapshot's start, the zero time, is kept and is the
+// earliest of all: a gap that has it asks for a full snapshot again (fullSnapshot), however
+// many timed starts come after, and the memory never forgets it.
 func (ss starts) with(at time.Time) starts {
-	if at.IsZero() {
-		return ss
-	}
 	i, found := slices.BinarySearchFunc(ss, at, time.Time.Compare)
 	if found {
 		return ss
@@ -5089,9 +5557,50 @@ func (ss starts) with(at time.Time) starts {
 	all = append(all, at)
 	all = append(all, ss[i:]...)
 	if len(all) > maxStarts {
-		all = all[len(all)-maxStarts:]
+		all = all.compacted()
 	}
 	return all
+}
+
+// compacted is the starts with one less: the one in the middle whose removal skips the least,
+// never the zero time, the earliest timed start (the lower boundary: what a recovery that asks
+// again reaches back to, whatever the later ones do) or the latest. Should the earliest leave
+// the window, the next one stands in for it, and what lies between it and the one dropped is
+// what a recovery then skips, so the one dropped is the one closest to the start after it.
+func (ss starts) compacted() starts {
+	lo := 0
+	if ss.fullSnapshot() {
+		lo = 1
+	}
+	drop := lo + 1
+	for i := lo + 2; i < len(ss)-1; i++ {
+		if ss[i+1].Sub(ss[i]) < ss[drop+1].Sub(ss[drop]) {
+			drop = i
+		}
+	}
+	return slices.Delete(slices.Clone(ss), drop, drop+1)
+}
+
+// withoutFullSnapshot is the starts but a full snapshot's.
+func (ss starts) withoutFullSnapshot() starts {
+	if !ss.fullSnapshot() {
+		return ss
+	}
+	return slices.Clone(ss[1:])
+}
+
+// without is the starts but at.
+func (ss starts) without(at time.Time) starts {
+	i, found := slices.BinarySearchFunc(ss, at, time.Time.Compare)
+	if !found {
+		return ss
+	}
+	return slices.Delete(slices.Clone(ss), i, i+1)
+}
+
+// fullSnapshot says one of the starts is a full snapshot's.
+func (ss starts) fullSnapshot() bool {
+	return len(ss) > 0 && ss[0].IsZero()
 }
 
 // withAll is the starts and every one of more.
@@ -5102,10 +5611,20 @@ func (ss starts) withAll(more starts) starts {
 	return ss
 }
 
+// earliestTimed is the earliest start that is no full snapshot's, and whether there is one.
+func (ss starts) earliestTimed() (time.Time, bool) {
+	for _, at := range ss {
+		if !at.IsZero() {
+			return at, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // earliestFrom is the earliest start at or after floor, and whether there is one.
 func (ss starts) earliestFrom(floor time.Time) (time.Time, bool) {
 	for _, at := range ss {
-		if !at.Before(floor) {
+		if !at.IsZero() && !at.Before(floor) {
 			return at, true
 		}
 	}
@@ -5117,6 +5636,9 @@ type active struct {
 	requestID int
 	// after is where it starts, the zero time for a full snapshot.
 	after time.Time
+	// from is where the earliest work it was asked for started (oldestGap), whatever it asks
+	// from: a full snapshot asked again for a timed gap still starts the gap there.
+	from time.Time
 	// netAfter is after without edgeMargin, the window's start where a start before it was
 	// clamped, the gap's start otherwise: what the safety net judges the start by
 	// (earlierThanCheckpoints, askedFromTheWindowEdge), as cautious as without the margin.
@@ -5212,7 +5734,9 @@ type ended struct {
 // the recovery started, and from outage, where the producer's own gap the recovery covered
 // started, when hasOutage.
 type retryRange struct {
-	after     time.Time
+	after time.Time
+	// from is where the gaps the recovery covered started, the earliest of them
+	from      time.Time
 	outage    time.Time
 	hasOutage bool
 }

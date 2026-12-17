@@ -38,6 +38,9 @@ type farClocks struct {
 type farClock struct {
 	offset    clockOffset
 	hasOffset bool
+	// recent is the offsets of the alives taken for the clock in the last offsetWindow, with
+	// their receipts: what a sample's take reads (offsetBefore).
+	recent []measuredOffset
 
 	runAt   time.Time
 	runMono time.Duration
@@ -69,7 +72,8 @@ func (c *farClocks) clock(producerID int, generatedAt time.Time, received Stamp)
 	}
 	if clockSample(generatedAt, received) ||
 		(known.hasOffset && known.offset.producerNow(received).Sub(generatedAt) <= farBehind) {
-		c.clocks[producerID] = farClock{offset: measureOffset(generatedAt, received), hasOffset: true}
+		c.clocks[producerID] = farClock{offset: measureOffset(generatedAt, received), hasOffset: true,
+			recent: recentOffsets(known.recent, measureOffset(generatedAt, received), received.mono)}
 		return true
 	}
 	run := 1
@@ -80,10 +84,27 @@ func (c *farClocks) clock(producerID int, generatedAt time.Time, received Stamp)
 		}
 	}
 	if run >= farRun {
-		c.clocks[producerID] = farClock{offset: measureOffset(generatedAt, received), hasOffset: true}
+		c.clocks[producerID] = farClock{offset: measureOffset(generatedAt, received), hasOffset: true,
+			recent: recentOffsets(nil, measureOffset(generatedAt, received), received.mono)}
 		return true
 	}
 	known.runAt, known.runMono, known.run = generatedAt, received.mono, run
 	c.clocks[producerID] = known
 	return false
+}
+
+// offsetBefore is the offset of the producer's last alive taken for its clock that was received
+// at or before the reading, within offsetWindow of it: what the alive channel knew of the
+// producer's clock when a session took a sample. A later alive, a delayed one, cannot change it.
+// Not known when there was none.
+func (c *farClocks) offsetBefore(producerID int, reading Stamp) (clockOffset, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	recent := c.clocks[producerID].recent
+	for i := len(recent) - 1; i >= 0; i-- {
+		if o := recent[i]; o.at <= reading.mono && reading.mono-o.at <= offsetWindow {
+			return o.offset, true
+		}
+	}
+	return clockOffset{}, false
 }

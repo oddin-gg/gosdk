@@ -2060,9 +2060,9 @@ func TestMachineTime_StartInsideTheWindowOfAProducerAheadByAboutItsWindowIsKept(
 	}
 }
 
-// A sample read once more as its session's closure comes, the offset still stale, takes the
-// lane's start back whatever that offset says: no fresh alive can judge it later.
-func TestMachineTime_SampleBeforeItsSessionsClosureIsLateWhateverAStaleOffsetSays(t *testing.T) {
+// A sample read at the close whose producer's offset is stale takes the lane's start back
+// whatever that offset says: nothing can judge it later.
+func TestMachineTime_SampleAtTheCloseIsLateWhateverAStaleOffsetSays(t *testing.T) {
 	f := withSettings(t, func(s *recoverySettings) { s.maxInactivity = 60 * time.Second })
 	f.open(1, all)
 	f.startFeed()
@@ -2070,8 +2070,8 @@ func TestMachineTime_SampleBeforeItsSessionsClosureIsLateWhateverAStaleOffsetSay
 	f.clock.advance(time.Hour) // the offset is long stale
 	at := f.now()
 	sample := factProcessed{gen: f.gen(1), session: sid(1), producer: pre, generatedAt: at, taken: f.stamp()}
-	expect(t, f.m.sampleAtClose(sample), true, "the sample is left for a fresh alive")
-	expect(t, f.m.session(sid(1)).lane(pre).lateSet, false, "late set by a sample left for an alive")
-	f.m.sampleBeforeClosure(sample)
-	expect(t, f.m.session(sid(1)).lane(pre).lateSet, true, "late set before the closure")
+	expect(t, f.m.session(sid(1)).lane(pre).lateSet, false, "late set before the sample is read")
+	f.m.beginClosing()
+	f.m.sampleAtClose(sample)
+	expect(t, f.m.session(sid(1)).lane(pre).lateSet, true, "late set by the sample read at the close")
 }
