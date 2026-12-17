@@ -511,8 +511,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   whose closure is queued, removed before the settled close judges it; and
   replacement-queue samples handled before the loss of the previous queue, when both are
   queued at close. A late delivery taken while a timed recovery is in flight and handled
-  after the recovery completed keeps the recovery's start: the resume point and the
-  recovery that follows ask from no later than it.
+  after the recovery completed keeps the recovery's start, and so does the first delivery
+  taken after a clamped completion if it is late: the resume point and the recovery that
+  follows ask from no later than it. At `Close` a delivery whose age is unknown because the
+  producer's clock offset is stale is counted late all the same (`lateUnknownAtClose`), but
+  it does not keep the start of a recovery completed after its take: the published point
+  can still be later than that start.
   The SDK acks a message when it enters the subscription's buffer
   (`WithSubscriptionBuffer`, default 256), and the point counts it from then on,
   read or not. After a `client.Close` whose consumers read what the subscriptions
@@ -869,7 +873,15 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   recoveries then finish on the queue as it is, and once they complete the
   timestamp is cleared; a recovery that fails or is given up keeps it, and the next
   try follows the retry path of a failed recovery. The next episode of the
-  subscription is reset as usual. It does not reset a subscription while
+  subscription is reset as usual, unless the lane's late start retains the start of a
+  recovery whose replay may have been lost near the window's edge: the next episode's
+  recovery then starts there or at the window's edge, and the last acceptance makes no
+  reset, logging a WARN that its recovery starts so near the edge of the producer's
+  recovery window (a retained replay start near the edge can delay a reset after the
+  rewind that set it has cleared). The reset can proceed once the subscription's own
+  late start has left the window, so the recovery's start is attributed to the late
+  start and not to the retained one, if its checkpoint still permits a reset. It does
+  not reset a subscription while
   another subscription that receives one of its enabled producers has lost its
   queue or has a reset under way: the recovery of that producer cannot be asked for
   until the other queue is back, and the window may move on meanwhile; the net
@@ -941,7 +953,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   taken from a queue that was lost or replaced is of no use for a new one. Only what each
   subscription took, in the order it took it, decides: a request, its answer, its
   snapshot_complete and its end play no part, so a request that delivered nothing
-  excuses nothing, and a silence is genuine whether or not a request is awaited. An
+  excuses nothing, and a silence is genuine whether or not a request is awaited; but
+  the first delivery taken after a clamped completion keeps that completion's start if
+  it is late (`jumpedBy`). An
   alive the subscription took while a message it handed to the client had not settled is
   judged once that message is reported, and keeps the producer down for the delay until
   then. Every possible start, genuine or not, and such an alive not judged yet lower the

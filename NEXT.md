@@ -1130,7 +1130,8 @@ reaches back past (`jump.asked`). A dropped recovery's gap takes its start
 a late start (`lane.lateAsked`) the starts the lane may hold as it is set or moved back, and
 the start of every recovery that ends while it is kept (`machine.lateOverRecovery`), and gives
 them to the gap it goes into (the delay gap, a lost queue's, the net's, and back from a gap it
-takes back). A start the lane did not need costs a repeat, never a skip.
+takes back). A start the lane did not need costs a repeat, unless the bounded set is full:
+past `maxStarts` a middle start goes (`compacted`), so it can cost a skip.
 A start within the delay of an alive delayed in transit of the window's true start goes
 out unclamped and is refused. A refusal says the start was likely too early, so once a
 recovery of the producer's failures in a row has failed at the request (`track.refused`, set
@@ -1299,7 +1300,9 @@ is achieved structurally instead:
     for the quiet lane's start), at most `maxJumps` (8) of them, the two oldest joined
     beyond (an earlier start, never a later one). A late delivery judged after a
     completion handled after its take keeps every start the jumps after the take asked
-    from, whatever their relation to the late start (`judge`).
+    from, whatever their relation to the late start (`judge`). The first delivery taken
+    after a clamped completion keeps the completion's start too, if it is late
+    (`jumpedBy`).
   - a lane that took nothing while alives flow, on a bound queue, for longer than the limit
     since its last delivery, a request awaited or not: a possible start at the checkpoint
     it had at that last take (`checkpointAt(lastAt)`), genuine when the silence less the

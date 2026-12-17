@@ -349,8 +349,8 @@ func (m *machine) holdLate(s *session, l *lane, t *track, generatedAt time.Time,
 // the wait, less the time the session spent on replayed messages in it, is still longer
 // than the limit: the queue was behind on its own. Every delivery counts, of whichever
 // producer's replay it waited behind; nothing it is judged by is taken back later. A delivery
-// that is the first the lane took after a completion is late from the checkpoint the lane had
-// before it, and keeps where the completion asked from (jumped).
+// that is the first the lane took after a clamped completion is late from the checkpoint the
+// lane had before it, and keeps where the completion asked from (jumped).
 func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, jumped priorJumps) {
 	limit := m.settings.maxInactivity
 	if age <= limit {
@@ -358,19 +358,21 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 	}
 	genuine := age-s.replayed.within(at-age, at) > limit
 	// the replay of a completion at or before the take came off the queue ahead of it, and no
-	// limit of the queue can have dropped it since: only the jumps after the take (a delivery
-	// held until the session settled, judged after a completion it did not wait behind) are
-	// the starts the late start keeps (heldAsked). Their asked starts are kept whatever their
+	// limit of the queue can have dropped it since, unless the completion was clamped: its
+	// replay may have been dropped while the lane was late, and the first delivery taken after
+	// it keeps its start if late (jumpedBy). The jumps after the take (a delivery held until
+	// the session settled, judged after a completion it did not wait behind) are the other
+	// starts the late start keeps (heldAsked). Their asked starts are kept whatever their
 	// relation to the late start: the completion handled after the take may have asked from
-	// before the lane's checkpoint, and the queue may have lost its replay with the rest
+	// before the lane's checkpoint, and the queue may have lost its replay with the rest. They
+	// join the bounded set (lateAsked, maxStarts): a retained pre-take start can fill it and
+	// evict an in-window start (compacted), so a retry can skip what that start covered
 	kept := l.jumps
 	l.jumps = slices.DeleteFunc(slices.Clone(kept), func(j jump) bool { return j.at <= at })
 	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(at)), at, genuine)
-	if l.lateSet {
-		for _, j := range kept {
-			if j.at > at {
-				l.lateAsked = l.lateAsked.withAll(j.asked)
-			}
+	for _, j := range kept {
+		if j.at > at {
+			l.lateAsked = l.lateAsked.withAll(j.asked)
 		}
 	}
 	l.jumps = kept

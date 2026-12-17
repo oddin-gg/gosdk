@@ -1083,7 +1083,8 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	// take after them) may have a delivery taken before it still waiting among the actor's
 	// samples behind the loss; that sample is of the dead generation and is never judged, so
 	// the loss keeps the completion's starts. A start the lane did not need costs a repeat of
-	// what lies between it and the checkpoint, never a skip.
+	// what lies between it and the checkpoint, unless the bounded set is full: past maxStarts
+	// a middle start goes (compacted), so it can cost a skip.
 	for _, j := range l.jumps {
 		asked = asked.withAll(j.asked)
 	}
@@ -1144,7 +1145,8 @@ func (m *machine) dropStart(s *session, l *lane) time.Time {
 // queue length limit or a loss may have dropped. A recovery that asks for them again asks
 // from no later than the earliest still inside the window (after): clamped to the edge as it
 // is then, it would skip the start of what that recovery sent. A start the lane did not need
-// costs a repeat of what lies between it and the edge, never a skip.
+// costs a repeat of what lies between it and the edge, unless the bounded set is full: past
+// maxStarts a middle start goes (compacted), so it can cost a skip.
 func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) starts {
 	var asked starts
 	if a := t.active; a != nil {
@@ -2372,12 +2374,13 @@ func fromWhere(after time.Time) string {
 }
 
 // clamped logs a recovery asked for from after, inside the producer's stateful recovery
-// window, no later than its start plus edgeMargin, not from gapStart, where its oldest gap
-// began, before the window: what the producer sent between them is not recovered. judged is
-// the window's start. A warning the first time for that gap; the re-issues of the same
-// request, with the window moving on, are debug.
+// window, no later than its start plus edgeMargin, not from gapStart, the earliest start the
+// recovery needs (the oldest gap's start, lowered by the starts a gap asks again for), before
+// the window: what the producer sent between them is not recovered. judged is the window's
+// start. A warning the first time for that gap; the re-issues of the same request, with the
+// window moving on, are debug.
 func (m *machine) clamped(t *track, requestID int, gapStart, judged, after time.Time) {
-	msg := fmt.Sprintf("Recovery %d of producer %d: the gap began at %s, before the producer's stateful recovery window of %d minutes;"+
+	msg := fmt.Sprintf("Recovery %d of producer %d: the recovery needs to start at %s, before the producer's stateful recovery window of %d minutes;"+
 		" asking from %s, no later than the window's start plus a margin, so %s of what the producer sent is not recovered, %s of it from before the window",
 		requestID, t.id, gapStart.UTC().Format(time.RFC3339Nano), t.producer.StatefulRecoveryWindowInMinutes(),
 		after.UTC().Format(time.RFC3339Nano), after.Sub(gapStart), judged.Sub(gapStart))
@@ -5476,8 +5479,9 @@ type jump struct {
 
 // maxJumps bounds the jumps a lane keeps while its session settles nothing. Beyond it the
 // two oldest are joined, the earlier checkpoint with the later time and the starts of both:
-// a delivery taken between them starts further back, which repeats what it had finished,
-// and never skips what it had not.
+// a delivery taken between them starts further back, which repeats what it had finished.
+// The starts are the bounded set (starts, maxStarts): joining them can fill it and evict a
+// middle start (compacted), so a retry can skip what the evicted start covered.
 const maxJumps = 8
 
 // jump says a completion at at, of a recovery that asked from asked, moves the lane's
