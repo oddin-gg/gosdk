@@ -919,7 +919,11 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   `SetProducerRecoveryFromTimestamp` does not accept such a point: it returns an error and sets
   nothing, so the caller decides, the zero time for a full snapshot, or a point inside the window
   and the loss of what lies before it. That is a limit of a point past the window, not a loss of
-  messages inside it, with one exception: a gap that began inside the window and asks again for
+  messages inside it, with two exceptions. A gap older than the window is requested from the
+  window's start plus the edge margin (a minute, at most a quarter of the window; see the
+  producer clock above), unless a start still inside the window makes the request earlier, so
+  the messages within that margin of the window's start can be lost. And a gap that began
+  inside the window and asks again for
   a recovery that began before it, once that earlier start has left the window, is requested
   from the earliest start still inside the window (a gap's own start, or a recovery's start a
   gap asks again for), not from the window's start, so the part of that earlier recovery's

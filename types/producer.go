@@ -82,7 +82,11 @@ type Producer interface {
 	// WithMaxInactivity that missed a full snapshot, gives the zero time.
 	// A point that has already fallen out of the producer's recovery window
 	// is not recoverable beyond the window's start: messages older than the
-	// window are lost to any request; none inside it are, with one exception:
+	// window are lost to any request; none inside it are, with two exceptions.
+	// A gap older than the window is requested from the window's start plus an
+	// edge margin (a minute, at most a quarter of the window), unless a start
+	// still inside the window makes the request earlier, so the messages within
+	// that margin of the window's start can be lost. And
 	// a gap that began inside the window and asks again for a recovery that
 	// began before it, once that earlier start has left the window, is
 	// requested from the earliest start still inside the window (a gap's own
