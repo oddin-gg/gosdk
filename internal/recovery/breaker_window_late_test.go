@@ -725,7 +725,7 @@ func TestBreakerWindowLate_ClampOfAStartAskedAgainIsLogged(t *testing.T) {
 	low := lowOf(f, live)
 	expectTime(t, r.after, low.Add(edgeMargin(tr)), "clamped to the edge")
 	expectLine(t, f.logs.take(), "WARN Recovery "+strconv.Itoa(r.requestID)+" of producer "+strconv.Itoa(live)+
-		": the gap began at "+asked.UTC().Format(time.RFC3339Nano)+
+		": the recovery needs to start at "+asked.UTC().Format(time.RFC3339Nano)+
 		", before the producer's stateful recovery window of 60 minutes; asking from "+r.after.UTC().Format(time.RFC3339Nano)+
 		", no later than the window's start plus a margin, so "+r.after.Sub(asked).String()+
 		" of what the producer sent is not recovered, "+low.Sub(asked).String()+" of it from before the window")
@@ -747,6 +747,61 @@ func TestBreakerWindowLate_NoClampWarningWithAZeroWindow(t *testing.T) {
 		if strings.Contains(line, "stateful recovery window of 0") || strings.Contains(line, "WARN Recovery") {
 			t.Errorf("a zero window logged a clamp warning: %s", line)
 		}
+	}
+}
+
+// An unfinished recovery clamped exactly to the window's start (an expired asked start forces
+// the clamp, earliestInWindow == low, so after == netAfter) that one session saw the marker of
+// and that ends without completing leaves a clamped jump: the first delivery taken after it,
+// late, keeps the old checkpoint and the start asked (low), and the published point does not
+// skip past the replay.
+func TestBreakerWindowLate_UnfinishedRecoveryClampedExactlyToTheWindowStartKeepsItsStartForALateDelivery(t *testing.T) {
+	f := windowFeed(t, 60, 1)
+	f.advance(10 * time.Millisecond)
+	tr := f.m.byID[live]
+	low := lowOf(f, live)
+	expired := low.Add(-time.Minute)
+	old := low.Add(-2 * time.Minute)
+	l := laneOf(f, 1, live)
+	l.checkpoint = old
+	tr.gap = &gap{from: low, asked: starts(nil).with(expired)}
+	f.m.gapSeq++
+	tr.gap.seq = f.m.gapSeq
+	f.m.maybeRequest(tr, f.m.mono())
+	a := tr.active
+	if a == nil || !a.after.Equal(a.netAfter) || !a.after.Equal(low) || !a.beforeWindow {
+		t.Fatalf("setup: no clamped recovery at the window's start: %+v", a)
+	}
+	req := f.lastSnapshot(live)
+	f.snapshotCompleteReceived(1, live, req.requestID)
+	if a := tr.active; a == nil || !a.seen[sid(1)] {
+		t.Fatalf("setup: session 1 did not see the marker: %+v", a)
+	}
+	f.m.failed(tr, tr.active, f.m.mono(), "test", endedTimedOut)
+	if len(l.jumps) != 1 || !l.jumps[0].clamped || !l.jumps[0].from.Equal(old) || !containsTime(l.jumps[0].asked, low) {
+		t.Fatalf("the unfinished recovery's jump is %+v, want a clamped one from %s asking %s", l.jumps, fmtTime(old), fmtTime(low))
+	}
+	jumped := l.jumpedBy(f.stamp().mono)
+	if !jumped.set || !jumped.from.Equal(old) || !containsTime(jumped.asked, low) {
+		t.Fatalf("jumpedBy returned %+v, want from %s and asked %s", jumped, fmtTime(old), fmtTime(low))
+	}
+	f.advance(time.Second)
+	f.live(1, live, 25*time.Second)
+	if !l.lateSet {
+		t.Fatalf("setup: the first delivery after the unfinished recovery is not late")
+	}
+	if l.lateFrom.After(low) {
+		t.Errorf("the late start is %s, past the recovery's start %s", fmtTime(l.lateFrom), fmtTime(low))
+	}
+	if !containsTime(l.lateAsked, low) {
+		t.Errorf("the late start's asked starts %v miss the recovery's start %s", l.lateAsked, fmtTime(low))
+	}
+	point, ok := f.resume(live)
+	if !ok {
+		t.Fatalf("no point is published")
+	}
+	if !point.Equal(old) {
+		t.Errorf("the published point is %s, want the checkpoint %s the unfinished recovery jumped from", fmtTime(point), fmtTime(old))
 	}
 }
 
