@@ -36,7 +36,7 @@ type Handle struct {
 }
 
 // NewHandle creates a Pending handle. The Manager registers it before
-// the API request is issued.
+// it processes the API outcome.
 func NewHandle(requestID, producerID int, eventID types.URN, startedAt time.Time) *Handle {
 	return &Handle{
 		requestID:  requestID,

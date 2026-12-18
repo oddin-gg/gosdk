@@ -1405,8 +1405,9 @@ func (c *Client) Connect(ctx context.Context) error {
 // During Close, event recoveries still in flight when the feed closes end
 // Failed with an error matching ErrAlreadyClosed, and their REST requests
 // are cancelled; a RecoverEventOdds/RecoverEventStateful call not yet
-// accepted returns a nil handle and ErrAlreadyClosed, and one already
-// completed stays completed. A marker and settlement already queued before
+// accepted, or still queued for the actor when the close begins, returns a
+// nil handle and ErrAlreadyClosed, and one already completed stays
+// completed. A marker and settlement already queued before
 // the close are handled first and can still complete one, but only within
 // the shutdown budget (the earlier of the WithShutdownTimeout deadline and
 // a two-second finish window); a settlement not reached in that budget ends
@@ -2867,22 +2868,23 @@ type RecoveryHandle = recovery.Handle
 // complete before the API answers, and a later API answer (acceptance or
 // refusal) changes nothing.
 //
-// When the last receiving subscription closes while the recovery is in
-// flight, the recovery completes if a receiver had already taken its
-// snapshot_complete and settled through it (even if the handle was still
-// pending), and otherwise ends Failed at that close: for the drop if a
-// subscription dropped it and none that closed had taken its
+// While the feed is running, when the last receiving subscription closes
+// while the recovery is in flight, the recovery completes if a receiver had
+// already taken its snapshot_complete and settled through it (even if the
+// handle was still pending), and otherwise ends Failed at that close: for the
+// drop if a subscription dropped it and none that closed had taken its
 // snapshot_complete and settled through it, else because no session that
 // receives the event is left, so nothing says its snapshot complete
 // arrived. One still waiting for a channel (nothing is sent then) ends
 // Failed at that close because no receiver is left. A recovery already
-// completed stays completed. The requested event is resolved to its
-// canonical replay key (prefix "od", a competitor as a tournament); the
-// number is compared as an integer (types.URN.ID), so od:match:01 and
-// od:match:1 are the same key, while prefix and type are compared as
-// text. A specified-events subscription counts only if it is bound
-// literally to that key (prefix "od", type "tournament" for a competitor
-// request, the same number).
+// completed stays completed. The SDK matches a specified-events subscription
+// on the event's canonical replay key (prefix "od", a competitor as a
+// tournament); the number is compared as an integer (types.URN.ID), so
+// od:match:01 and od:match:1 are the same key, while prefix and type are
+// compared as text. The REST request sends the event URN as given, so use a
+// tournament URN for a tournament recovery. A specified-events subscription
+// counts only if it is bound literally to that key (prefix "od", the
+// requested type, "tournament" for a competitor request, the same number).
 //
 // When the client closes, a recovery still in flight (its API call in
 // flight, accepted and waiting for its marker, or waiting for a channel)
@@ -2891,9 +2893,10 @@ type RecoveryHandle = recovery.Handle
 // before the close are handled first and can still complete it, but only
 // within the shutdown budget (the earlier of the WithShutdownTimeout
 // deadline and a two-second finish window) — a settlement not reached in
-// that budget ends Failed with ErrAlreadyClosed. A call
-// not yet accepted returns a nil handle and an error matching
-// ErrAlreadyClosed. A recovery already completed stays Completed.
+// that budget ends Failed with ErrAlreadyClosed. A call not yet accepted, or
+// still queued for the actor when the close begins, returns a nil handle
+// and an error matching ErrAlreadyClosed. A recovery already completed stays
+// Completed.
 //
 // A subscription counts as a receiver of every event of the producers it
 // receives, whatever its interest, a priority-only one (high or low priority

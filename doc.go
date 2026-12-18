@@ -71,8 +71,9 @@
 //     WithSpecificEvents).
 //     During Close, a recovery still in flight when the feed closes ends
 //     Failed with an error matching ErrAlreadyClosed, and its REST request
-//     is cancelled; a call not yet accepted returns a nil handle and
-//     ErrAlreadyClosed; one already completed stays completed. A marker and
+//     is cancelled; a call not yet accepted, or still queued for the actor
+//     when the close begins, returns a nil handle and ErrAlreadyClosed; one
+//     already completed stays completed. A marker and
 //     settlement already queued before the close are handled first and can
 //     still complete it, but only within the shutdown budget (the earlier of
 //     the WithShutdownTimeout deadline and a two-second finish window); a

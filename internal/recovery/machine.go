@@ -82,13 +82,15 @@ import (
 // has seen it and settled through it (every replay message the session handed
 // to its subscription before the marker is admitted to its buffer). A marker
 // says the API took the request, whatever it answers later: the recovery can
-// complete before the API answers, and a later answer changes nothing. A
-// session that closes stops being waited for: one that saw the marker and
-// settled through it before closing is a delivery witness, one that closed
-// before settling is not. It does not wait for the producer to be up, and a
-// producer going down does not end it: only the loss of a queue does, the
-// connection or the channel of a session that has not seen its
-// snapshot_complete, since that takes its snapshot_complete with it. It fails
+// complete before the API answers, and a later answer changes nothing. While
+// the feed is running, a session that closes stops being waited for: one that
+// saw the marker and settled through it before closing is a delivery witness,
+// one that closed before settling is not. It does not wait for the producer to
+// be up, and a producer going down does not end it: only the loss of a queue
+// of a session that has not seen its snapshot_complete does (the connection or
+// the channel; the transport reports a connection drop per session), since
+// that takes its snapshot_complete with it. connectionDown, which only the
+// tests drive, abandons every event recovery in flight. It fails
 // when the API refuses it before a marker is received and times out at the
 // maximum recovery time, or when it still awaits a marker and nothing of it is
 // heard for the snapshot-complete timeout after the API accepted it or a marker
@@ -4552,20 +4554,21 @@ func (m *machine) awaited(t *track) map[uuid.UUID]bool {
 }
 
 // eventKey identifies an event by its prefix, type and number: the key of a queue binding, or
-// the canonical key the recovery API publishes a replay under. The two are not interchangeable:
-// a session's queue is bound to the URN as subscribed, while the API publishes the replay under
-// the canonical "od:" key of the event it resolved. Prefix and type are compared as text; the
-// number is compared as an int (types.URN.ID), so od:match:01 and od:match:1 are the same key.
+// the key the SDK matches a specified-events subscription against for an event recovery. The
+// two are not interchangeable: a session's queue is bound to the URN as subscribed, while the
+// SDK matches receivers on the canonical "od:" key of the event (prefix "od", a competitor read
+// as a tournament). Prefix and type are compared as text; the number is compared as an int
+// (types.URN.ID), so od:match:01 and od:match:1 are the same key.
 type eventKey struct {
 	prefix string
 	typ    string
 	id     int
 }
 
-// keyOfEvent is the canonical replay key of an event URN as the recovery API resolves it: the
-// prefix "od", "competitor" read as "tournament", the same number (u.ID, an int). The API
-// ignores the prefix and reads a competitor id as a tournament id, and publishes the replay
-// under that key.
+// keyOfEvent is the key the SDK matches receivers of an event recovery on: prefix "od",
+// "competitor" read as "tournament", the same number (u.ID, an int). The REST request sends
+// the event URN as given, so use a tournament URN for a tournament recovery; the mapping is
+// only for matching a specified-events subscription.
 func keyOfEvent(u types.URN) eventKey {
 	typ := u.Type
 	if typ == competitorEventType {
@@ -4576,7 +4579,7 @@ func keyOfEvent(u types.URN) eventKey {
 
 const (
 	competitorEventType = "competitor"
-	// canonicalEventPrefix is the prefix the recovery API publishes a replay under.
+	// canonicalEventPrefix is the prefix the SDK matches a receiver's event binding on.
 	canonicalEventPrefix = "od"
 )
 
@@ -4612,12 +4615,12 @@ func eventKeysOf(events map[types.URN]struct{}) map[eventKey]struct{} {
 // and a lost queue of the one that gets no message fails a recovery the other received whole.
 // Counting a priority-only session as a receiver for the matching kind only is not done here.
 // The specified-events interest differs because its set of events is known up front. The
-// requested event is resolved to its canonical replay key (keyOfEvent: prefix "od", a
-// competitor as a tournament, same number) and compared with the session's events taken
-// literally as its queue is bound (literalEventKey): prefix and type are compared as text
-// while the number is compared as an int (types.URN.ID), so od:match:01 and od:match:1 are
-// the same key. The replay is published only under that canonical key, so a session bound
-// to another prefix or type would take its snapshot_complete but never the replay.
+// requested event is matched on its canonical replay key (keyOfEvent: prefix "od", a
+// competitor as a tournament, same number) against the session's events taken literally as
+// its queue is bound (literalEventKey): prefix and type are compared as text while the number
+// is compared as an int (types.URN.ID), so od:match:01 and od:match:1 are the same key. The
+// replay is published only under that canonical key, so a session bound to another prefix or
+// type would take its snapshot_complete but never the replay.
 func (s *session) receivesEvent(event types.URN) bool {
 	if s.interest != types.SpecifiedMatchesOnlyMessageInterest {
 		return true

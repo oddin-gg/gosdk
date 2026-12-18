@@ -819,11 +819,12 @@ func (m *Manager) dispatchRecoverEvent(ctx context.Context, producerID int, even
 		return nil, err
 	}
 	// Admission succeeded: from here the reply is GUARANTEED and prompt: the
-	// actor answers a command synchronously, before the REST request goes out,
-	// and its close answers the ones it did not run. Deliberately NO ctx.Done()
-	// arm here: the caller's ctx bounds ADMISSION only. Honoring it in this wait
-	// would make "nil handle + ctx.Err()" a lie, since the actor registers the
-	// recovery and starts the request anyway, and a caller retrying after the
+	// actor registers the handle and queues its reply before it processes the
+	// API outcome, and its close answers the ones it did not run. Deliberately
+	// NO ctx.Done() arm here: the caller's ctx bounds ADMISSION only. Honoring
+	// it in this wait would make "nil handle + ctx.Err()" a lie, since the
+	// actor registers the recovery and starts the request anyway, and a caller
+	// retrying after the
 	// cancellation would start a DUPLICATE recovery, contradicting the documented
 	// "error means the recovery was not accepted" contract.
 	select {

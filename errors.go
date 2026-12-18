@@ -104,12 +104,12 @@ var (
 	// event recovery replays high-priority messages only and a stateful
 	// one low-priority only: a subscription bound to the other priority
 	// takes the snapshot_complete, which has no priority, but none of the
-	// replay. The requested event is resolved to its canonical replay key
-	// (prefix "od", a competitor as a tournament, the same number), and
-	// a specified-events subscription counts only if it is bound literally
-	// to that key: prefix and type are compared as text, while the number
-	// is compared as an integer (types.URN.ID), so od:match:01 and
-	// od:match:1 are the same key.
+	// replay. The SDK matches a specified-events subscription on the
+	// event's canonical replay key (prefix "od", a competitor as a
+	// tournament, the same number), and the subscription counts only if it
+	// is bound literally to that key: prefix and type are compared as text,
+	// while the number is compared as an integer (types.URN.ID), so
+	// od:match:01 and od:match:1 are the same key.
 	ErrNoEventReceiver = recovery.ErrNoEventReceiver
 
 	// ErrItemNotFound is the "definitive absence" sentinel on catalog /

@@ -144,8 +144,9 @@ The full option list is in [config.go](config.go).
   budget (the earlier of the `WithShutdownTimeout` deadline and a
   two-second finish window) — a settlement not reached in that budget ends
   Failed with `ErrAlreadyClosed`. A
-  `RecoverEventOdds`/`RecoverEventStateful` call not yet accepted returns a
-  nil handle and `ErrAlreadyClosed`, and one already completed stays
+  `RecoverEventOdds`/`RecoverEventStateful` call not yet accepted, or still
+  queued for the actor when the close begins, returns a nil handle and
+  `ErrAlreadyClosed`, and one already completed stays
   completed.
 - Do not close the subscriptions one by one before `client.Close`. A
   subscription closed that way leaves the resume point's minimum, so one that
@@ -732,9 +733,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   receives the producer whole). It ends when every one of them has taken its
   `snapshot_complete` and settled through it (every replay message the subscription
   was handed before the marker is admitted to its `Messages()` buffer); it fails when
-  the API refuses it before a marker is received, when the queue it waits for is
-  lost (the connection, or the channel of one of those subscriptions that has not
-  taken its `snapshot_complete`), when it still awaits a marker and nothing
+  the API refuses it before a marker is received, when the queue of one of those
+  subscriptions that has not taken its `snapshot_complete` is lost (the
+  connection or the channel), when it still awaits a marker and nothing
   of it is heard for `WithSnapshotCompleteDeadline` after the API accepted it or a
   session took its `snapshot_complete`, and when it outlives
   `WithMaxRecoveryExecution` (which also bounds the wait for settlement once every
@@ -754,24 +755,27 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   no message fails a recovery the other received whole (the mirror case for a stateful
   one). Counting such a subscription only for the matching kind is not done; the
   specified-events interest is narrowed per event, since its events are known up front.
-  The requested event is resolved to its canonical replay key: prefix `od`, a `competitor`
-  as a `tournament`, the same number. Prefix and type are compared as text, while the
-  number is compared as an integer (`types.URN.ID`), so `od:match:01` and `od:match:1`
-  are the same key. The replay is published only under that key, so a specified-events
-  subscription receives it only if it is bound literally to that key (prefix `od`, type
-  `tournament` for a competitor request, the same number; e.g. `od:tournament:7`); a
-  subscription bound under another prefix or type (e.g. `od:competitor:7` or
-  `xx:tournament:7`) does not receive the replay and does not count as a receiver, and
-  when no subscription can receive the event the call is refused with
+  The SDK matches a specified-events subscription on the event's canonical replay key:
+  prefix `od`, a `competitor` as a `tournament`, the same number. Prefix and type are
+  compared as text, while the number is compared as an integer (`types.URN.ID`), so
+  `od:match:01` and `od:match:1` are the same key. The REST request sends the event URN
+  as given, so use a tournament URN for a tournament recovery. The replay is published
+  only under that key, so a specified-events subscription receives it only if it is bound
+  literally to that key (prefix `od`, the requested type, `tournament` for a competitor
+  request, the same number; e.g.
+  `od:tournament:7`); a subscription bound under another prefix or type (e.g.
+  `od:competitor:7` or `xx:tournament:7`) does not receive the replay and does not
+  count as a receiver, and when no subscription can receive the event the call is refused with
   `ErrNoEventReceiver`, before any request is sent: no handle, nothing tracked, no
   pending slot taken (the refusal is counted with the other refused requests and
-  logged, the first and then one in a thousand). One whose last
-  receiving subscription closes while it is in flight, or while it still waits for a
-  channel (nothing is sent then), fails at that close. The reason is the drop (its
+  logged, the first and then one in a thousand). While the feed is running, one whose
+  last receiving subscription closes while it is in flight, or while it still waits for
+  a channel (nothing is sent then), fails at that close. The reason is the drop (its
   messages were dropped because the producer was disabled) if a subscription dropped it
-  and no closed one had taken its `snapshot_complete` and settled through it, else that no
-  receiver is left; one that a receiving subscription had taken and settled through
-  before stays completed. A subscription opened after the
+  and no closed one had taken its `snapshot_complete` and settled through it, else that
+  no receiver is left; one that a receiving subscription had taken and settled through
+  before completes at that close instead (or stays completed), even if the API has not
+  answered yet and its handle was still pending. A subscription opened after the
   request went out is not added to it. A producer going down for any other reason (a
   processing delay, an alive interval, an unsubscribed alive) does not end it. One asked for while a subscription
   is waiting for its queue to be bound waits for it. At most 128 per producer are
