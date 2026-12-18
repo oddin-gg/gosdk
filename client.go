@@ -1405,13 +1405,15 @@ func (c *Client) Connect(ctx context.Context) error {
 // During Close, event recoveries still in flight when the feed closes end
 // Failed with an error matching ErrAlreadyClosed, and their REST requests
 // are cancelled; a RecoverEventOdds/RecoverEventStateful call not yet
-// accepted, or still queued for the actor when the close begins, returns a
-// nil handle and ErrAlreadyClosed, and one already completed stays
+// accepted, or still queued when the recovery actor stops, returns a nil
+// handle and an error matching ErrAlreadyClosed (a call the actor takes
+// between the start of Close and its stop still gets a handle, and that
+// recovery ends as one in flight), and one already completed stays
 // completed. A marker and settlement already queued before
 // the close are handled first and can still complete one, but only within
-// the shutdown budget (the earlier of the WithShutdownTimeout deadline and
-// a two-second finish window); a settlement not reached in that budget ends
-// Failed with ErrAlreadyClosed.
+// the shutdown budget (two seconds after the last queued fact handled, at
+// most until the WithShutdownTimeout deadline); a settlement not reached in
+// that budget ends Failed with ErrAlreadyClosed.
 //
 // Close is ABRUPT for any still-active subscription: it aborts them
 // rather than draining. The in-flight (mid-pipeline) delivery is Nacked
@@ -2891,11 +2893,13 @@ type RecoveryHandle = recovery.Handle
 // ends Failed with an error matching ErrAlreadyClosed (errors.Is), and
 // its REST request is cancelled; a marker and settlement already queued
 // before the close are handled first and can still complete it, but only
-// within the shutdown budget (the earlier of the WithShutdownTimeout
-// deadline and a two-second finish window) — a settlement not reached in
-// that budget ends Failed with ErrAlreadyClosed. A call not yet accepted, or
-// still queued for the actor when the close begins, returns a nil handle
-// and an error matching ErrAlreadyClosed. A recovery already completed stays
+// within the shutdown budget (two seconds after the last queued fact
+// handled, at most until the WithShutdownTimeout deadline) — a settlement
+// not reached in that budget ends Failed with ErrAlreadyClosed. A call not
+// yet accepted, or still queued when the recovery actor stops, returns a nil
+// handle and an error matching ErrAlreadyClosed; a call the actor takes
+// between the start of Close and its stop still gets a handle, and that
+// recovery ends as one in flight. A recovery already completed stays
 // Completed.
 //
 // A subscription counts as a receiver of every event of the producers it

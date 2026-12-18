@@ -141,13 +141,14 @@ The full option list is in [config.go](config.go).
   with an error matching `ErrAlreadyClosed`, and its REST request is
   cancelled; a marker and settlement already queued before the close are
   handled first and can still complete it, but only within the shutdown
-  budget (the earlier of the `WithShutdownTimeout` deadline and a
-  two-second finish window) — a settlement not reached in that budget ends
-  Failed with `ErrAlreadyClosed`. A
+  budget (two seconds after the last queued fact handled, at most until the
+  `WithShutdownTimeout` deadline) — a settlement not reached in that budget
+  ends Failed with `ErrAlreadyClosed`. A
   `RecoverEventOdds`/`RecoverEventStateful` call not yet accepted, or still
-  queued for the actor when the close begins, returns a nil handle and
-  `ErrAlreadyClosed`, and one already completed stays
-  completed.
+  queued when the recovery actor stops, returns a nil handle and an error
+  matching `ErrAlreadyClosed`; a call the actor takes between the start of
+  `Close` and its stop still gets a handle, and that recovery ends as one in
+  flight. One already completed stays completed.
 - Do not close the subscriptions one by one before `client.Close`. A
   subscription closed that way leaves the resume point's minimum, so one that
   is behind at its close (an open gap after a lost queue or a reset, a lagging
@@ -784,9 +785,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   closes, an event recovery still in flight (its API call in flight, accepted and
   waiting for its marker, or waiting for a channel) ends Failed with an error matching
   `ErrAlreadyClosed`, and a marker and settlement already queued before the close are
-  handled first and can still complete it, but only within the shutdown budget (the
-  earlier of the `WithShutdownTimeout` deadline and a two-second finish window); a
-  settlement not reached in that budget ends Failed with `ErrAlreadyClosed`; one
+  handled first and can still complete it, but only within the shutdown budget (two
+  seconds after the last queued fact handled, at most until the `WithShutdownTimeout`
+  deadline); a settlement not reached in that budget ends Failed with
+  `ErrAlreadyClosed`; one
   already completed stays completed.
 - **The safety net.** A subscription whose live messages stay older than
   `WithStaleMessageLimit` (default 2 minutes, by the producer's clock, measured
