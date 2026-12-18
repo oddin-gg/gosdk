@@ -74,6 +74,170 @@ func TestReachedBy_OnlyARecoveryThatAskedNoLaterStandsForTheEarlierOnes(t *testi
 	}
 }
 
+// A clamped recovery (after later than netAfter) clears from both stores only the timed starts
+// before netAfter: a start at netAfter or between it and after stands, and so does an
+// undelivered full snapshot's zero.
+func TestReachedBy_ClampedRecoveryClearsOnlyStartsBeforeTheWindowEdge(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	f.aliveOffBy(pre, 90*time.Minute, true)
+	f.complete(f.lastSnapshot(pre), 1)
+	for range 3 {
+		f.clock.advance(10 * time.Second)
+		f.aliveOffBy(pre, 90*time.Minute, true)
+		gen := f.now().Add(90 * time.Minute)
+		f.m.processed(sid(1), f.gen(1), pre, gen, f.m.markOf(pre, gen, f.stamp()), f.stamp(), 0)
+	}
+	f.lost(1)
+	f.reopened(1)
+	f.aliveOffBy(pre, 90*time.Minute, true)
+	tr := f.m.byID[pre]
+	a := tr.active
+	if a == nil || a.netAfter.IsZero() || !a.after.After(a.netAfter) {
+		t.Fatalf("setup: no clamped recovery in flight: %+v", a)
+	}
+	expired := a.netAfter.Add(-time.Second)
+	atEdge := a.netAfter
+	between := a.netAfter.Add(a.after.Sub(a.netAfter) / 2)
+	full := time.Time{}
+	id := sid(1)
+	mk := func(requestID int, at time.Time) ended {
+		return ended{requestID: requestID, seq: 1, retry: retryRange{after: at}, undelivered: map[uuid.UUID]bool{id: true}}
+	}
+	tr.ended = []ended{
+		mk(1, expired),
+		mk(2, atEdge),
+		mk(3, between),
+		mk(4, full),
+	}
+	ln := laneOf(f, 1, pre)
+	ln.owed = starts(nil).with(expired).with(atEdge).with(between).with(full)
+	f.m.reachedBy(tr, a, id)
+	cases := []struct {
+		name     string
+		at       time.Time
+		wantKept bool
+		endedIdx int
+	}{
+		{"expired", expired, false, 0},
+		{"at netAfter", atEdge, true, 1},
+		{"between netAfter and after", between, true, 2},
+		{"full snapshot", full, true, 3},
+	}
+	for _, c := range cases {
+		if got := tr.ended[c.endedIdx].undelivered[id]; got != c.wantKept {
+			t.Errorf("%s: ended.undelivered kept = %v, want %v", c.name, got, c.wantKept)
+		}
+		if got := containsTime(ln.owed, c.at); got != c.wantKept {
+			t.Errorf("%s: lane.owed kept = %v, want %v (owed %v)", c.name, got, c.wantKept, ln.owed)
+		}
+	}
+}
+
+// A clamped recovery whose earliest inside start equals the window's start asks from that
+// start (after == netAfter): its effective start still lay before the window, so reachedBy
+// retires the expired timed starts from both stores.
+func TestReachedBy_ClampToAnInsideStartAtTheWindowStartRetiresExpiredStarts(t *testing.T) {
+	f := windowFeed(t, 60, 1)
+	tr := f.m.byID[live]
+	low := lowOf(f, live)
+	expired := low.Add(-time.Minute)
+	tr.gap = &gap{from: low, asked: starts(nil).with(expired)}
+	f.m.gapSeq++
+	tr.gap.seq = f.m.gapSeq
+	f.m.maybeRequest(tr, f.m.mono())
+	a := tr.active
+	if a == nil || !a.after.Equal(a.netAfter) || !a.after.Equal(low) || !a.beforeWindow {
+		t.Fatalf("setup: no clamped recovery at the window's start: %+v", a)
+	}
+	id := sid(1)
+	tr.ended = []ended{{requestID: 1, seq: 1, retry: retryRange{after: expired}, undelivered: map[uuid.UUID]bool{id: true}}}
+	ln := laneOf(f, 1, live)
+	ln.owed = starts(nil).with(expired)
+	f.m.reachedBy(tr, a, id)
+	if tr.ended[0].undelivered[id] {
+		t.Errorf("the expired start is still undelivered after a recovery clamped to the window's start")
+	}
+	if containsTime(ln.owed, expired) {
+		t.Errorf("the expired start is still owed after a recovery clamped to the window's start: %v", ln.owed)
+	}
+}
+
+// A recovery clamped exactly to the window's start (an expired asked start forces the clamp,
+// earliestInWindow == low, so after == netAfter) completes for a lane whose previous checkpoint
+// predates low: its completion's jump is clamped, so the lane's first delivery after it, late,
+// keeps the old checkpoint and the start asked (low), and the published point does not skip
+// past the replay.
+func TestBreakerWindowLate_CompletionClampedExactlyToTheWindowStartKeepsItsStartForALateDelivery(t *testing.T) {
+	f := windowFeed(t, 60, 1)
+	f.advance(10 * time.Millisecond)
+	tr := f.m.byID[live]
+	low := lowOf(f, live)
+	expired := low.Add(-time.Minute)
+	old := low.Add(-2 * time.Minute)
+	l := laneOf(f, 1, live)
+	l.checkpoint = old
+	tr.gap = &gap{from: low, asked: starts(nil).with(expired)}
+	f.m.gapSeq++
+	tr.gap.seq = f.m.gapSeq
+	f.m.maybeRequest(tr, f.m.mono())
+	a := tr.active
+	if a == nil || !a.after.Equal(a.netAfter) || !a.after.Equal(low) || !a.beforeWindow {
+		t.Fatalf("setup: no clamped recovery at the window's start: %+v", a)
+	}
+	req := f.lastSnapshot(live)
+	f.complete(req, 1)
+	if len(l.jumps) != 1 || !l.jumps[0].clamped || !l.jumps[0].from.Equal(old) || !containsTime(l.jumps[0].asked, low) {
+		t.Fatalf("the completion's jump is %+v, want a clamped one from %s asking %s", l.jumps, fmtTime(old), fmtTime(low))
+	}
+	jumped := l.jumpedBy(f.stamp().mono)
+	if !jumped.set || !jumped.from.Equal(old) || !containsTime(jumped.asked, low) {
+		t.Fatalf("jumpedBy returned %+v, want from %s and asked %s", jumped, fmtTime(old), fmtTime(low))
+	}
+	f.advance(time.Second)
+	f.live(1, live, 25*time.Second)
+	if !l.lateSet {
+		t.Fatalf("setup: the first delivery after the completion is not late")
+	}
+	if l.lateFrom.After(low) {
+		t.Errorf("the late start is %s, past the completion's start %s", fmtTime(l.lateFrom), fmtTime(low))
+	}
+	if !containsTime(l.lateAsked, low) {
+		t.Errorf("the late start's asked starts %v miss the completion's start %s", l.lateAsked, fmtTime(low))
+	}
+	point, ok := f.resume(live)
+	if !ok {
+		t.Fatalf("no point is published")
+	}
+	if point.After(low) {
+		t.Errorf("the published point %s is past the completion's start %s", fmtTime(point), fmtTime(low))
+	}
+}
+
+// Control: an unclamped recovery with a real netAfter equal to after keeps an earlier timed
+// start in ended.undelivered and lane.owed: only a recovery clamped to the window retires
+// starts before netAfter.
+func TestReachedBy_UnclampedRecoveryKeepsEarlierTimedStarts(t *testing.T) {
+	f := newFeedWith(t, defaultSettings(), 60)
+	f.open(1, all)
+	f.startFeed()
+	tr := f.m.byID[live]
+	id := sid(1)
+	after := time.UnixMilli(2000)
+	earlier := after.Add(-time.Minute)
+	tr.ended = []ended{{requestID: 1, seq: 1, retry: retryRange{after: earlier}, undelivered: map[uuid.UUID]bool{id: true}}}
+	ln := laneOf(f, 1, live)
+	ln.owed = starts(nil).with(earlier)
+	f.m.reachedBy(tr, &active{seq: 2, after: after, netAfter: after}, id)
+	if !tr.ended[0].undelivered[id] {
+		t.Errorf("an unclamped recovery cleared the earlier timed start from ended.undelivered")
+	}
+	if !containsTime(ln.owed, earlier) {
+		t.Errorf("an unclamped recovery cleared the earlier timed start from lane.owed: %v", ln.owed)
+	}
+}
+
 // timedRecoveryWaitingOnlyForSession1 is two sessions, session 2 having missed a full snapshot of
 // the prematch producer; a timed recovery of the live producer is in flight, settled for session
 // 2 and waiting only for session 1.

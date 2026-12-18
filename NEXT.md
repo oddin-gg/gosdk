@@ -1120,8 +1120,9 @@ clamp takes, of the producer's gap, the client's rewind and the lanes' gaps, and
 recoveries a lane's gap asks for again (`machine.earliestInWindow`). A gap that asks again
 for the messages of recoveries a lane may have held keeps where each of them asked from
 (`gap.asked`, a set of `starts`, at most `maxStarts`, 8; a lane's gap alone has them): the
-edge, a moment on, would skip the start of what that recovery sent, and an earlier start
-that has left the window hides none of the later ones. The starts a lane may hold (`machine.heldAsked`) are those of the
+edge, a moment on, would skip the start of what that recovery sent; once one of the starts
+it asks again for has left the window, the gap is clamped to the edge as any start before
+the window is (`oldestAskedGap`), lowered by the earliest start still inside it. The starts a lane may hold (`machine.heldAsked`) are those of the
 recovery in flight, of the recoveries that ended without reaching the session
 (`ended.undelivered`), and of the completions whose jump the lane keeps and that the start
 reaches back past (`jump.asked`). A dropped recovery's gap takes its start
@@ -1296,7 +1297,9 @@ is achieved structurally instead:
     handled after starts from the checkpoint the earliest of them moved; a jump is kept
     until `session.settled` passes it and the lane has taken something after it (`lastAt`,
     for the quiet lane's start), at most `maxJumps` (8) of them, the two oldest joined
-    beyond (an earlier start, never a later one).
+    beyond (an earlier start, never a later one). A late delivery judged after a
+    completion handled after its take keeps every start the jumps after the take asked
+    from, whatever their relation to the late start (`judge`).
   - a lane that took nothing while alives flow, on a bound queue, for longer than the limit
     since its last delivery, a request awaited or not: a possible start at the checkpoint
     it had at that last take (`checkpointAt(lastAt)`), genuine when the silence less the

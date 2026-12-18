@@ -360,10 +360,19 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 	// the replay of a completion at or before the take came off the queue ahead of it, and no
 	// limit of the queue can have dropped it since: only the jumps after the take (a delivery
 	// held until the session settled, judged after a completion it did not wait behind) are
-	// the starts the late start keeps (heldAsked)
+	// the starts the late start keeps (heldAsked). Their asked starts are kept whatever their
+	// relation to the late start: the completion handled after the take may have asked from
+	// before the lane's checkpoint, and the queue may have lost its replay with the rest
 	kept := l.jumps
 	l.jumps = slices.DeleteFunc(slices.Clone(kept), func(j jump) bool { return j.at <= at })
 	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(at)), at, genuine)
+	if l.lateSet {
+		for _, j := range kept {
+			if j.at > at {
+				l.lateAsked = l.lateAsked.withAll(j.asked)
+			}
+		}
+	}
 	l.jumps = kept
 	l.lateAsked = l.lateAsked.withAll(jumped.asked)
 }

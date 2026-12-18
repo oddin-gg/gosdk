@@ -82,17 +82,14 @@ type Producer interface {
 	// WithMaxInactivity that missed a full snapshot, gives the zero time.
 	// A point that has already fallen out of the producer's recovery window
 	// is not recoverable beyond the window's start: messages older than the
-	// window are lost to any request; none inside it are, with two exceptions.
-	// A gap older than the window is requested from the window's start plus an
-	// edge margin (a minute, at most a quarter of the window), unless a start
-	// still inside the window makes the request earlier, so the messages within
-	// that margin of the window's start can be lost. And
-	// a gap that began inside the window and asks again for a recovery that
-	// began before it, once that earlier start has left the window, is
-	// requested from the earliest start still inside the window (a gap's own
-	// start, or a recovery's start a gap asks again for), not from the
-	// window's start, so the part of that earlier recovery's replay between
-	// the window's start and that start, still inside the window, is skipped.
+	// window are lost to any request; of the messages inside it, a request
+	// clamped to the window's start skips those in the edge margin after it
+	// (one minute, at most a quarter of the window). A gap that began
+	// inside the window and asks again for a recovery that began before it,
+	// once that earlier start has left the window, is requested from the
+	// window's start plus the edge margin (or the earliest start still inside
+	// the window, if earlier), as any start before the window is, so what the
+	// window still holds of that earlier recovery past the margin is repeated.
 	// The client's own
 	// setter, SetProducerRecoveryFromTimestamp, does not accept such a point:
 	// it returns an error and sets nothing (and the same for a producer whose

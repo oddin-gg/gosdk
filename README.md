@@ -510,9 +510,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   judged after the in-flight recovery is given up; held late evidence of a subscription
   whose closure is queued, removed before the settled close judges it; and
   replacement-queue samples handled before the loss of the previous queue, when both are
-  queued at close. Also not covered: a late delivery taken while a timed recovery is in
-  flight and handled after the recovery completed (the actor handles the marker before the
-  sample) leaves the resume point at the lane's late start, past the recovery's start.
+  queued at close. A late delivery taken while a timed recovery is in flight and handled
+  after the recovery completed keeps the recovery's start: the resume point and the
+  recovery that follows ask from no later than it.
   The SDK acks a message when it enters the subscription's buffer
   (`WithSubscriptionBuffer`, default 256), and the point counts it from then on,
   read or not. After a `client.Close` whose consumers read what the subscriptions
@@ -542,8 +542,10 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   later than that gap's start, and a gap that asks again for what a subscription dropped
   while the producer was disabled, lost with its queue, or may have lost to a queue length
   limit while it was late, recoveries' messages among it, asks from no later than the
-  earliest start of those recoveries still inside the window (one that has left the window
-  hides none of the later ones); that repeats what lies between that start and the margin.
+  earliest start of those recoveries still inside the window, and once one of them has left
+  the window, from the window's start plus the margin (or that earliest start inside it, if
+  earlier), as any start before the window is; that repeats what lies between that start
+  and the margin.
   A start within such a delay of the window's start can be refused once: once a recovery
   has failed (any failure of the request counts, a 503 or a lost connection among them),
   its re-issues read the window's start on the latest clock those alives show, which an
@@ -955,15 +957,12 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   `SetProducerRecoveryFromTimestamp` does not accept such a point: it returns an error and sets
   nothing, so the caller decides, the zero time for a full snapshot, or a point inside the window
   and the loss of what lies before it. That is a limit of a point past the window, not a loss of
-  messages inside it, with two exceptions. A gap older than the window is requested from the
-  window's start plus the edge margin (a minute, at most a quarter of the window; see the
-  producer clock above), unless a start still inside the window makes the request earlier, so
-  the messages within that margin of the window's start can be lost. And a gap that began
-  inside the window and asks again for
-  a recovery that began before it, once that earlier start has left the window, is requested
-  from the earliest start still inside the window (a gap's own start, or a recovery's start a
-  gap asks again for), not from the window's start, so the part of that earlier recovery's
-  replay between the window's start and that start, still inside the window, is skipped.
+  messages inside it, but for the edge margin: a request clamped to the window's start skips the
+  messages in the margin after it (one minute, at most a quarter of the window). A gap that began
+  inside the window and asks again for a recovery that began before it, once that earlier start
+  has left the window, is requested from the window's start plus the edge margin (or the earliest
+  start still inside the window, if earlier), as any start before the window is, so what the
+  window still holds of that earlier recovery past the margin is repeated.
   A genuine late start that the safety net's gap took in, when the net asks before a reset,
   keeps the producer down, is covered by the net's recovery if that completes, and is the
   subscription's late start again if the reset is not made and nothing covers it, asked for

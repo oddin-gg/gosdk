@@ -1079,6 +1079,14 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	if t := m.byID[l.producer]; t != nil {
 		asked = m.laneHeldAsked(t, s, l, start)
 	}
+	// a completion the lane has taken nothing after yet (jumps are pruned at the lane's next
+	// take after them) may have a delivery taken before it still waiting among the actor's
+	// samples behind the loss; that sample is of the dead generation and is never judged, so
+	// the loss keeps the completion's starts. A start the lane did not need costs a repeat of
+	// what lies between it and the checkpoint, never a skip.
+	for _, j := range l.jumps {
+		asked = asked.withAll(j.asked)
+	}
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.gap.addAsked(asked)
 	l.lose(start)
@@ -1158,9 +1166,19 @@ func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) start
 	return asked
 }
 
-// laneHeldAsked is heldAsked and the starts a late lane keeps (lane.lateAsked).
+// laneHeldAsked is heldAsked, the starts of the completions that moved the lane's checkpoint
+// after a held late alive's take (a delivery held until the session settled, judged after a
+// completion it did not wait behind), and the starts a late lane keeps (lane.lateAsked).
 func (m *machine) laneHeldAsked(t *track, s *session, l *lane, from time.Time) starts {
 	asked := m.heldAsked(t, s, l, from)
+	for _, h := range l.held {
+		for _, j := range l.jumps {
+			if j.at > h.at {
+				asked = asked.withAll(j.asked)
+			}
+		}
+		asked = asked.withAll(h.jumped.asked)
+	}
 	if l.lateSet {
 		asked = asked.withAll(l.lateAsked)
 	}
@@ -1658,16 +1676,21 @@ func (m *machine) recoveryDiscarded(id uuid.UUID, producerID, requestID int) {
 // session is no longer among those they did not reach. Only a recovery that asked from no later
 // than the earlier one stands for it: a timed one does not hold what an earlier full snapshot
 // carried (state older than its start), so the session stays among those the full snapshot did
-// not reach.
+// not reach. A recovery clamped to the window's edge also stands for every timed one that
+// asked from before the window it judged (netAfter): what lay before it can no longer be
+// asked for, and keeping it owed would clamp every later recovery of the lane to the edge.
 func (m *machine) reachedBy(t *track, a *active, id uuid.UUID) {
+	clamped := a.beforeWindow
 	for _, e := range t.ended {
-		if e.seq < a.seq && !a.after.After(e.retry.after) {
+		if e.seq < a.seq && (!a.after.After(e.retry.after) || clamped && !e.retry.after.IsZero() && e.retry.after.Before(a.netAfter)) {
 			delete(e.undelivered, id)
 		}
 	}
 	if s := m.session(id); s != nil {
 		if l := s.lane(t.id); l != nil {
-			l.owed = slices.DeleteFunc(slices.Clone(l.owed), func(at time.Time) bool { return !a.after.After(at) })
+			l.owed = slices.DeleteFunc(slices.Clone(l.owed), func(at time.Time) bool {
+				return !a.after.After(at) || clamped && !at.IsZero() && at.Before(a.netAfter)
+			})
 		}
 	}
 }
@@ -2077,22 +2100,23 @@ func (m *machine) request(t *track, mono time.Duration) {
 	}
 	now := m.clock.Now()
 	gapStart := m.oldestGap(t)
-	after, judged := m.after(t, gapStart)
+	after, judged, beforeWindow := m.afterClamp(t, gapStart)
 	requestID := m.newRequestID()
 	a := &active{
-		requestID:   requestID,
-		after:       after,
-		from:        gapStart,
-		netAfter:    judged,
-		issuedWall:  now.wall,
-		issuedMono:  mono,
-		seq:         m.nextSeq(),
-		requestedAt: t.producerNow(now),
-		asOf:        t.pointNow(now),
-		covers:      m.gapSeq,
-		awaited:     m.awaited(t),
-		seen:        make(map[uuid.UUID]bool),
-		heardAt:     mono,
+		requestID:    requestID,
+		after:        after,
+		from:         gapStart,
+		netAfter:     judged,
+		beforeWindow: beforeWindow,
+		issuedWall:   now.wall,
+		issuedMono:   mono,
+		seq:          m.nextSeq(),
+		requestedAt:  t.producerNow(now),
+		asOf:         t.pointNow(now),
+		covers:       m.gapSeq,
+		awaited:      m.awaited(t),
+		seen:         make(map[uuid.UUID]bool),
+		heardAt:      mono,
 	}
 	a.earlier = m.earlierThanCheckpoints(t, a)
 	for _, s := range m.sessions {
@@ -2113,8 +2137,9 @@ func (m *machine) request(t *track, mono time.Duration) {
 		m.counters.reissued++
 	}
 	m.log.Infof("Recovery %d of producer %d %s", requestID, t.id, fromWhere(after))
-	if after.After(gapStart) {
-		m.clamped(t, requestID, gapStart, judged, after)
+	effective := m.oldestAskedGap(t, gapStart)
+	if after.After(gapStart) || beforeWindow {
+		m.clamped(t, requestID, effective, judged, after)
 	}
 	m.out.request(snapshotRequest{
 		producerID: t.id,
@@ -2451,6 +2476,29 @@ func (m *machine) oldestGap(t *track) time.Time {
 	return oldest
 }
 
+// oldestAskedGap is oldestGap lowered by the earliest timed start the gaps it reads ask for
+// again (gap.asked): the start a recovery of them must reach back to, as gap.start reads it,
+// as far as the producer's window still holds it.
+func (m *machine) oldestAskedGap(t *track, oldestGap time.Time) time.Time {
+	oldest := oldestGap
+	consider := func(g *gap) {
+		if g == nil {
+			return
+		}
+		if at, ok := g.asked.earliestTimed(); ok {
+			oldest = earlierOf(oldest, at)
+		}
+	}
+	consider(t.gap)
+	consider(t.rewind)
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil {
+			consider(l.gap)
+		}
+	}
+	return oldest
+}
+
 // after is where a recovery starts: the oldest open gap, clamped to the producer's stateful
 // recovery window and capped at the producer's now; the zero time asks for a full snapshot.
 // The window's start is read on the earliest clock the alives of the last minute show
@@ -2461,7 +2509,11 @@ func (m *machine) oldestGap(t *track) time.Time {
 //
 // A start before the window's start goes edgeMargin after it, but never past the earliest
 // start inside the window of another gap of the producer, or of a recovery that a gap asks for
-// again (earliestInWindow): the margin is the cost of a gap older than the window alone. That
+// again (earliestInWindow): the margin is the cost of a gap older than the window alone. A
+// gap whose own start is inside the window, but that asks again for a recovery that began
+// before it, is clamped the same once that earlier start has left the window (oldestAskedGap):
+// the request goes before the window's edge, not from the gap's own start, or it would skip
+// what the window still holds of that earlier recovery. That
 // start is not capped: it lies before the producer's now as the cap places it, but for a
 // producer whose clock every alive of the minute shows ahead of the SDK's by about its window
 // or more, where the cap at the SDK's clock would ask from before the window, which the API
@@ -2484,13 +2536,21 @@ func (m *machine) oldestGap(t *track) time.Time {
 // the safety net judges the recovery's start by (netAfter), so the margin makes none of its
 // checks less cautious.
 func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time) {
+	after, judged, _ = m.afterClamp(t, oldestGap)
+	return after, judged
+}
+
+// afterClamp is after, and beforeWindow says the effective start (oldestAskedGap) lay before
+// the window the request was clamped to (judged, netAfter), even when the start selected
+// equals the window's start (earliestInWindow).
+func (m *machine) afterClamp(t *track, oldestGap time.Time) (after, judged time.Time, beforeWindow bool) {
 	if m.asksFullSnapshot(t) {
-		return time.Time{}, time.Time{}
+		return time.Time{}, time.Time{}, false
 	}
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 || oldestGap.IsZero() {
 		after = m.capped(t, oldestGap)
-		return after, after
+		return after, after, false
 	}
 	now := m.clock.Now()
 	low := t.earliestNow(now).Add(-window)
@@ -2500,7 +2560,7 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 		// errs toward where the API places it, but no more than the margin past the earliest
 		low = earlierOf(t.latestNow(now).Add(-window), low.Add(edgeMargin(t)))
 	}
-	if !oldestGap.Before(low) {
+	if !m.oldestAskedGap(t, oldestGap).Before(low) {
 		// a start a gap asks for again that lies inside the window before the gap's own (never
 		// later than the oldest gap's: earliestInWindow reads those too): the recovery asks from it,
 		// as the resume point does (gap.start)
@@ -2508,16 +2568,18 @@ func (m *machine) after(t *track, oldestGap time.Time) (after, judged time.Time)
 			oldestGap = at
 		}
 		after = m.capped(t, oldestGap)
-		return after, after
+		return after, after, false
 	}
 	after = low.Add(edgeMargin(t))
 	if at, ok := m.earliestInWindow(t, low); ok {
 		// a gap that began inside the window, or a recovery a gap asks for again whose start
 		// is still inside it, what a session dropped or may have lost: the edge would skip
-		// its start; one that has left the window hides none of the later ones
+		// its start. A gap whose own start is inside the window but that asks again for a
+		// recovery that began before it is clamped to the edge once that start has left the
+		// window (oldestAskedGap), and to the earliest start still inside it otherwise
 		after = earlierOf(after, at)
 	}
-	return after, low
+	return after, low, true
 }
 
 // asksFullSnapshot says a gap of the producer, its own, the rewind's or a lane's, asks for a
@@ -2573,6 +2635,13 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 		if l := s.lane(t.id); l != nil {
 			if l.gap != nil && l.gap.renumberedFrom != nil || l.lateSet && l.lateAsked.fullSnapshot() {
 				return true
+			}
+			for _, h := range l.held {
+				for _, j := range l.jumps {
+					if j.at > h.at && j.asked.fullSnapshot() {
+						return true
+					}
+				}
 			}
 			if m.settled {
 				late := l.late || l.lateSet
@@ -2915,7 +2984,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 				l.missedFull = false
 			}
 			// the snapshot is as of the request, and what came after was in the queue before it
-			l.jump(mono, a.after, a.after.After(a.netAfter))
+			l.jump(mono, a.after, a.beforeWindow || a.after.After(a.netAfter))
 			l.checkpoint = laterOf(l.checkpoint, a.asOf)
 		}
 	}
@@ -3152,7 +3221,7 @@ const (
 func (m *machine) jumpOverUnfinished(t *track, a *active, mono time.Duration) {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && a.seen[s.id] {
-			l.jump(mono, a.after, a.after.After(a.netAfter))
+			l.jump(mono, a.after, a.beforeWindow || a.after.After(a.netAfter))
 		}
 	}
 }
@@ -3568,6 +3637,18 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 		if l := s.lane(t.id); l != nil {
 			received = true
 			consider(l.start())
+			for _, h := range l.held {
+				for _, j := range l.jumps {
+					if j.at > h.at {
+						if at, ok := j.asked.earliestTimed(); ok {
+							consider(at)
+						}
+					}
+				}
+				if at, ok := h.jumped.asked.earliestTimed(); ok {
+					consider(at)
+				}
+			}
 			if at, ok := l.lateAsked.earliestTimed(); l.lateSet && ok {
 				// the late start asks for the recoveries its queue may have lost again (lateAsked),
 				// as the delay recovery of the gap it becomes does (after)
@@ -5242,8 +5323,9 @@ func (l *lane) start() time.Time {
 		start = earlierOf(start, l.lateFrom)
 	}
 	for _, h := range l.held {
-		// not judged yet: as far back as it may be
-		start = earlierOf(start, l.checkpointAt(h.at))
+		// not judged yet: as far back as it may be, with the completions it was the first
+		// take after (h.jumped)
+		start = earlierOf(start, h.jumped.startOf(l.checkpointAt(h.at)))
 	}
 	return start
 }
@@ -5498,9 +5580,9 @@ type gap struct {
 	// (retryWhatWasDropped, heldAsked, lane.lateAsked, askedAgainFrom), each on its own: a
 	// lane's gap has them, and the producer's gap has those of the recoveries it covered that
 	// were given up (askedAgainFrom). A recovery of the gap asks from no later than the earliest of them still
-	// inside the window (after, earliestInWindow):
-	// clamped to the window's edge as it is then, it would skip the start of what that
-	// recovery sent.
+	// inside the window, and once one has left the window, from the window's edge as any
+	// start before the window is (after, oldestAskedGap, earliestInWindow): clamped to the
+	// window's edge as it is then, it would skip the start of what that recovery sent.
 	asked starts
 	// renumberedFrom is the full snapshot in flight that covered the gap when it was joined
 	// with another start and renumbered (renumbering): the part it covered is closed when it
@@ -5538,7 +5620,8 @@ func (g *gap) start() time.Time {
 
 // starts are where recoveries asked from (active.after), each on its own, ascending: a
 // recovery that asks for their messages again asks from no later than the earliest still
-// inside the window, and one that has left the window hides none of the later ones. At
+// inside the window, and once one has left the window it is clamped to the edge as any
+// start before the window is; one that has left the window hides none of the later ones. At
 // most maxStarts: past them a middle one goes (compacted), the earliest stays as the lower boundary. A value is
 // never changed in place, so gaps and lanes may share one.
 type starts []time.Time
@@ -5646,6 +5729,11 @@ type active struct {
 	// clamped, the gap's start otherwise: what the safety net judges the start by
 	// (earlierThanCheckpoints, askedFromTheWindowEdge), as cautious as without the margin.
 	netAfter time.Time
+	// beforeWindow says the recovery's effective start (oldestAskedGap) lay before the
+	// producer's stateful recovery window when it was issued, so the request was clamped to
+	// the window's edge (netAfter), even when the start it asks from equals the window's
+	// start (earliestInWindow): reachedBy retires the timed starts before netAfter then.
+	beforeWindow bool
 	// issuedWall is when it was asked for by the SDK's wall clock: what the
 	// recovery info publishes; issuedMono, on the monotonic clock: what its
 	// deadlines count from.
