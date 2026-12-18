@@ -800,8 +800,8 @@ func TestBreakerWindowLate_UnfinishedRecoveryClampedExactlyToTheWindowStartKeeps
 	if !ok {
 		t.Fatalf("no point is published")
 	}
-	if point.After(low) {
-		t.Errorf("the published point %s is past the recovery's start %s", fmtTime(point), fmtTime(low))
+	if !point.Equal(old) {
+		t.Errorf("the published point is %s, want the checkpoint %s the unfinished recovery jumped from", fmtTime(point), fmtTime(old))
 	}
 }
 

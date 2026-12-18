@@ -514,7 +514,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   after the recovery completed keeps the recovery's start, and so does the first delivery
   taken after a clamped completion if it is late, for a start after the subscription's
   checkpoint at the completion (an earlier one is behind what it already has): the resume
-  point and the recovery that follows ask from no later than it. Not covered: an on-time
+  point and the recovery that follows ask from no later than it, unless the bounded set of
+  retained starts is full: compaction can then evict a start still inside the window, and
+  the retry can start later, within the edge margin. Not covered: an on-time
   alive reported while that late delivery still waits for its settlement drops the kept
   start. At `Close` a delivery whose age is unknown because the
   producer's clock offset is stale is counted late all the same (`lateUnknownAtClose`), but
