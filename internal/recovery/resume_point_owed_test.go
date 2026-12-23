@@ -99,26 +99,25 @@ func TestResumePointZeroWhenClientStartSetDuringFirstFullSnapshot(t *testing.T) 
 }
 
 // Session 2 is genuinely late while a full snapshot of the producer is in flight; the full snapshot
-// completes while it is still late (its queue may have dropped the snapshot's messages: lateAsked
-// keeps the zero), and the client closes cleanly in that state. The machine itself would ask a full
-// snapshot for the lane the moment the late spell turned into a gap; the published point is a time.
-func TestResumePointZeroWhileLateLaneKeepsFullSnapshot(t *testing.T) {
+// completes while it is still late (the completion settles the zero the late start held), and the
+// client closes cleanly in that state. The published point is a time, and a restart asks a timed
+// start.
+func TestResumePointTimedWhileLateLaneDoesNotKeepFullSnapshot(t *testing.T) {
 	f, p := lateOverAFullInFlight(t)
 	l := f.m.session(sid(2)).lane(pre)
 	f.complete(p, 1, 2)
 	f.m.publishResumePoints()
-	if !l.lateSet || !l.lateAsked.fullSnapshot() {
+	if !l.lateSet || l.lateAsked.fullSnapshot() {
 		t.Fatalf("setup: lane late=%v lateAsked=%v gap=%+v", l.lateSet, l.lateAsked, l.gap)
 	}
-	// the late lane's lateAsked is the only holder of the zero
 	if l.gap != nil || l.missedFull || len(l.held) != 0 {
 		t.Fatalf("setup: another holder of the zero: gap=%+v missedFull=%v held=%d", l.gap, l.missedFull, len(l.held))
 	}
-	if tr := f.m.byID[pre]; tr.gap != nil || tr.rewind != nil || f.m.asksFullSnapshot(tr) || !f.m.owesFullSnapshot(tr) {
-		t.Fatalf("setup: owes=%v asks=%v, want lateAsked alone to owe", f.m.owesFullSnapshot(tr), f.m.asksFullSnapshot(tr))
+	if tr := f.m.byID[pre]; tr.gap != nil || tr.rewind != nil || f.m.asksFullSnapshot(tr) || f.m.owesFullSnapshot(tr) {
+		t.Fatalf("setup: owes=%v asks=%v, want no full snapshot owed", f.m.owesFullSnapshot(tr), f.m.asksFullSnapshot(tr))
 	}
-	if got, ok := f.out.lastPoint(pre); !ok || !got.IsZero() {
-		t.Fatalf("published point %s (%v) while lateAsked holds the zero, want the zero time", fmtTime(got), ok)
+	if got, ok := f.out.lastPoint(pre); !ok || got.IsZero() {
+		t.Fatalf("published point %s (%v) while the lane is late, want a timed start", fmtTime(got), ok)
 	}
 	f.m.beginClosing()
 	f.m.publishResumePoints()
@@ -128,8 +127,11 @@ func TestResumePointZeroWhileLateLaneKeepsFullSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatal("no point")
 	}
-	if first := restartFirstRequest(t, point); !first.after.IsZero() {
-		t.Errorf("late lane (queue may have dropped a completed full snapshot) closes cleanly; point %s, restart asks a timed start %s, not a full snapshot", fmtTime(point), fmtTime(first.after))
+	if point.IsZero() {
+		t.Errorf("late lane closes cleanly; point is the zero time, want a timed start")
+	}
+	if first := restartFirstRequest(t, point); first.after.IsZero() {
+		t.Errorf("late lane closes cleanly; point %s, restart asks a full snapshot, want a timed start", fmtTime(point))
 	}
 }
 

@@ -170,7 +170,7 @@ func laneHoldingATimedJump(t *testing.T) *feed {
 	f.advance(time.Second)
 	f.complete(l, 1, 2)
 	ln := laneOf(f, 2, live)
-	if len(ln.jumps) == 0 || ln.jumps[len(ln.jumps)-1].asked.fullSnapshot() {
+	if len(ln.jumps) == 0 || ln.jumps[len(ln.jumps)-1].lost.fullSnapshot() {
 		t.Fatalf("setup: the lane holds no timed jump: %+v", ln)
 	}
 	f.advance(2 * time.Second)

@@ -133,7 +133,7 @@ func laneHoldingAFullSnapshotThroughAJump(t *testing.T) *feed {
 	f.complete(p, 1, 2)
 	f.complete(l, 1, 2)
 	ln := laneOf(f, 2, live)
-	if len(ln.jumps) == 0 || ln.missedFull || !ln.jumps[len(ln.jumps)-1].asked.fullSnapshot() {
+	if len(ln.jumps) == 0 || ln.missedFull || !ln.jumps[len(ln.jumps)-1].lost.fullSnapshot() {
 		t.Fatalf("setup: the lane holds no full snapshot through a jump: %+v", ln)
 	}
 	f.advance(10 * time.Second)
@@ -329,7 +329,7 @@ func TestEnded_JumpOnlyForTheLanesThatSawTheMarker(t *testing.T) {
 		if !ln.checkpoint.Equal(original) {
 			t.Errorf("the checkpoint is %s after the abandonment, want the original %s", fmtTime(ln.checkpoint), fmtTime(original))
 		}
-		if len(ln.jumps) != 1 || !ln.jumps[0].asked.fullSnapshot() || !ln.jumps[0].from.Equal(original) {
+		if len(ln.jumps) != 1 || !ln.jumps[0].lost.fullSnapshot() || !ln.jumps[0].from.Equal(original) {
 			t.Errorf("the lane that saw the marker keeps %+v, want one jump asking the zero from the original checkpoint %s", ln.jumps, fmtTime(original))
 		}
 	}
@@ -367,7 +367,7 @@ func TestEnded_JumpKeepsWhetherTheRecoveryWasClamped(t *testing.T) {
 	if a := f.m.byID[live].active; a != nil && a.requestID == clamped.requestID || len(l.jumps) != 1 {
 		t.Fatalf("setup: the recovery is still in flight, or the lane's jumps are %+v", l.jumps)
 	}
-	if j := l.jumps[0]; !j.clamped || len(j.asked) != 1 || !j.asked[0].Equal(clamped.after) {
+	if j := l.jumps[0]; !j.clamped || len(j.lost) != 1 || !j.lost[0].Equal(clamped.after) {
 		t.Fatalf("the jump is %+v, want a clamped one that keeps the start %s", j, fmtTime(clamped.after))
 	}
 }

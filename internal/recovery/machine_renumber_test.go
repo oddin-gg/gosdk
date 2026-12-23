@@ -112,8 +112,8 @@ func TestMachine_AQueueLostWhileAClampedRecoveryOfALaneGapAloneIsInFlightAsksAga
 }
 
 // A lane that was late when the clamped recovery of its gap went out (after a refusal), and
-// is on time while it is in flight, joins the gap the recovery covers with the late start: the
-// recovery asked for again starts no later than where the one in flight asked.
+// is on time while it is in flight, keeps its late start: the recovery still covers the gap, and
+// once it is given up the recovery asked for again starts no later than where it asked.
 func TestDelay_ALaneLateBeforeAClampedRecoveryIsOnTimeWhileItIsInFlightAsksAgainNoLaterThanItAsked(t *testing.T) {
 	f := newFeedWith(t, defaultSettings(), 60)
 	f.cat.from[live] = f.now().Add(-5 * time.Second)
@@ -141,7 +141,7 @@ func TestDelay_ALaneLateBeforeAClampedRecoveryIsOnTimeWhileItIsInFlightAsksAgain
 	f.clock.advance(time.Second)
 	f.live(1, live, 0)
 	f.advance(10 * time.Millisecond)
-	expect(t, covered(f, 1), false, "the late start renumbered the gap")
+	expect(t, covered(f, 1), true, "the late start keeps the gap the recovery covers")
 	f.advance(25 * time.Second)
 	expect(t, f.m.byID[live].active == nil, true, "given up")
 	f.alive(live)

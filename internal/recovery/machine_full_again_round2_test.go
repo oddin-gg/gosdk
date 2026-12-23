@@ -63,8 +63,8 @@ func catchUp(t *testing.T, f *feed, p snapshotRequest) {
 }
 
 // A lane late while a full snapshot is asked, on time again before it completes: the gap it opens
-// asks the full snapshot again (its queue may have dropped the replay), whatever ends the one
-// in flight, and whichever of the tick and the completion comes first.
+// asks the full snapshot again while it is in flight. A completion settles that zero and the
+// request after is timed; a refusal or a loss leaves the zero and asks a full snapshot again.
 func TestFullAgain_LateLaneCatchesUpDuringAFullSnapshot(t *testing.T) {
 	for _, end := range []string{"complete", "refused", "lost"} {
 		f, p := lateOverAFullInFlight(t)
@@ -85,7 +85,11 @@ func TestFullAgain_LateLaneCatchesUpDuringAFullSnapshot(t *testing.T) {
 			f.alive(pre)
 		}
 		n := askedAfter(t, f, pre, p)
-		if !n.after.IsZero() {
+		if end == "complete" {
+			if n.after.IsZero() {
+				t.Errorf("complete: the request after is a full snapshot, want a timed start")
+			}
+		} else if !n.after.IsZero() {
 			t.Errorf("%s: the request after is a start %s, want a full snapshot", end, fmtTime(n.after))
 		}
 		checkResume(t, f, pre, end)
@@ -112,7 +116,7 @@ func TestFullAgain_AliveAfterTheCompleteSettlesTheJump(t *testing.T) {
 	f.complete(p, 1)
 	f.complete(f.lastSnapshot(live), 1)
 	l := f.m.session(sid(1)).lane(pre)
-	if len(l.jumps) == 0 || !l.jumps[0].asked.fullSnapshot() {
+	if len(l.jumps) == 0 || !l.jumps[0].lost.fullSnapshot() {
 		t.Fatalf("setup: the lane keeps no jump of the full snapshot: %v", l.jumps)
 	}
 	f.advance(time.Second)
@@ -207,9 +211,8 @@ func heldLateOldAlive(f *feed, n int) {
 }
 
 // A late alive held until the session settles is judged against the completions of the full
-// snapshot as of its take: one that completed before it came off the queue ahead of it, and the
-// late start asks no zero (held-late settle); one that completed after it left its replay
-// behind the alive, which the queue's limit may have dropped, so the late start keeps the zero.
+// snapshot as of its take: a completed full snapshot keeps no zero in the late start, whether it
+// completed before the take or after it.
 func TestFullAgain_HeldLateAliveIsJudgedAgainstTheJumpsAfterItsTake(t *testing.T) {
 	for _, order := range []string{"complete first", "alive first"} {
 		f := newFeedWith(t, defaultSettings(), statefulWindow)
@@ -243,8 +246,8 @@ func TestFullAgain_HeldLateAliveIsJudgedAgainstTheJumpsAfterItsTake(t *testing.T
 		if !l.lateSet || len(l.held) != 0 {
 			t.Fatalf("%s: the held alive was not judged (late %v, held %d)", order, l.lateSet, len(l.held))
 		}
-		if got, want := l.lateAsked.fullSnapshot(), order == "alive first"; got != want {
-			t.Errorf("%s: the late start asks %v, zero %v, want %v", order, l.lateAsked, got, want)
+		if l.lateAsked.fullSnapshot() {
+			t.Errorf("%s: the late start asks the full snapshot: %v", order, l.lateAsked)
 		}
 	}
 }
@@ -255,15 +258,15 @@ func TestFullAgain_HeldLateAliveIsJudgedAgainstTheJumpsAfterItsTake(t *testing.T
 func TestFullAgain_JoinedJumpsKeepTheZero(t *testing.T) {
 	var l lane
 	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
-	l.jump(time.Second, time.Time{}, false)
+	l.jump(time.Second, starts(nil).with(time.Time{}), starts(nil).with(time.Time{}), repeatStart{}, l.checkpoint, l.checkpoint, false)
 	for i := range maxJumps {
-		l.jump(time.Duration(i+2)*time.Second, base.Add(time.Duration(i)*time.Minute), false)
+		l.jump(time.Duration(i+2)*time.Second, starts(nil).with(base.Add(time.Duration(i)*time.Minute)), starts(nil).with(base.Add(time.Duration(i)*time.Minute)), repeatStart{}, l.checkpoint, l.checkpoint, false)
 	}
 	if len(l.jumps) != maxJumps {
 		t.Fatalf("%d jumps, want %d", len(l.jumps), maxJumps)
 	}
-	if !l.jumps[0].asked.fullSnapshot() {
-		t.Errorf("the joined jump asks %v, want the zero of the oldest", l.jumps[0].asked)
+	if !l.jumps[0].lost.fullSnapshot() || !l.jumps[0].judged.fullSnapshot() {
+		t.Errorf("the joined jump asks %v and %v, want the zero of the oldest", l.jumps[0].lost, l.jumps[0].judged)
 	}
 }
 
@@ -287,10 +290,10 @@ func TestFullAgain_CancelledResetGivesTheLateStartItsStartsBack(t *testing.T) {
 	}
 }
 
-// The full snapshot a late lane's gap asked again (the gap opened by the request, covered by it)
-// completes for the lane: the completion closes the gap and its zero, nothing asks a full
-// snapshot after it, and the next loss of the session is timed (complete).
-func TestFullAgain_CompletionClosesTheLateLanesZero(t *testing.T) {
+// The gap a late lane opened while a full snapshot was in flight completes for the lane: the
+// completion closes the gap and its zero, nothing asks a full snapshot after it, and the next
+// loss of the session is timed (complete).
+func TestFullAgain_CompletionClosesTheLateLanesGap(t *testing.T) {
 	f, p := lateThroughAFullSnapshot(t)
 	l := f.m.session(sid(2)).lane(pre)
 	n := len(f.snapshots(pre))
@@ -298,7 +301,7 @@ func TestFullAgain_CompletionClosesTheLateLanesZero(t *testing.T) {
 		t.Fatalf("no request once the lane is on time again")
 	}
 	next := f.lastSnapshot(pre)
-	if next.requestID == p.requestID || !next.after.IsZero() || l.gap == nil || !l.gap.asked.fullSnapshot() {
+	if next.requestID == p.requestID || next.after.IsZero() || l.gap == nil || l.gap.asked.fullSnapshot() {
 		t.Fatalf("setup: the request after is %d, start %s, gap %+v", next.requestID, fmtTime(next.after), l.gap)
 	}
 	f.accept(next)

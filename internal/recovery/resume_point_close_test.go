@@ -259,8 +259,8 @@ func TestSettledClose_TimedRecoveryInFlightOverALateLaneKeepsTheTimedPoint(t *te
 }
 
 // A late alive held while a full snapshot completes, taken before the completion: judging it
-// keeps the completion's jump (the zero) in lateAsked, as the settle that judges it later would.
-func TestSettledClose_HeldLateAliveOverACompletedFullSnapshotIsTheZeroPoint(t *testing.T) {
+// keeps the late start timed, as the settle that judges it later would, and the point is timed.
+func TestSettledClose_HeldLateAliveOverACompletedFullSnapshotIsTimed(t *testing.T) {
 	f, p, l := secondFullInFlight(t)
 	f.close(2) // session 2's missedFull is no holder here
 	f.accept(p)
@@ -280,7 +280,13 @@ func TestSettledClose_HeldLateAliveOverACompletedFullSnapshotIsTheZeroPoint(t *t
 	if tr := f.m.byID[pre]; tr.active != nil || f.m.asksFullSnapshot(tr) {
 		t.Fatal("setup: the full snapshot is not complete or still asked")
 	}
-	wantZeroAndFullRestart(t, closeSettled(t, f, 1))
+	point := closeSettled(t, f, 1)
+	if point.IsZero() {
+		t.Errorf("the point is the zero time, want a timed start")
+	}
+	if first := restartFirstRequest(t, point); first.after.IsZero() {
+		t.Errorf("the restart asks a full snapshot, want a timed start")
+	}
 }
 
 // A full snapshot that ended without reaching a lane (ended.undelivered) next to a late alive the

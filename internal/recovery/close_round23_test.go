@@ -60,7 +60,7 @@ func twoLanesLostUnderAFull(t *testing.T) *feed {
 	f.live(2, live, 0)
 	one := laneOf(f, 1, live)
 	f.advance(time.Second)
-	one.jump(f.m.mono(), time.Time{}, false)
+	one.jump(f.m.mono(), starts(nil).with(time.Time{}), nil, repeatStart{}, one.checkpoint, one.checkpoint, false)
 	f.advance(time.Second)
 	one.checkpoint = f.now()
 	f.lost(1)
