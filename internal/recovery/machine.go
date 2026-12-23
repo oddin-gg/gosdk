@@ -1226,8 +1226,8 @@ func (m *machine) holdsFullSnapshot(t *track, s *session, l *lane) bool {
 
 // lateOverRecovery says the recovery a has ended without completing: a lane late meanwhile may
 // have lost what it sent to the queue's limit, with the rest of its backlog, so the late
-// start keeps where it asked from (lane.lateAsked). A completion keeps the start only for the
-// lanes that did not see its marker (complete).
+// start keeps where it asked from (lane.lateAsked). A completion keeps it there only for the
+// lanes that did not see its marker (complete); the others get a start to repeat (lane.repeat).
 func (m *machine) lateOverRecovery(t *track, a *active) {
 	for _, s := range m.sessions {
 		if l := s.lane(t.id); l != nil && l.lateSet {
@@ -5796,8 +5796,8 @@ type gap struct {
 	// window's edge as it is then, it would skip the start of what that recovery sent.
 	asked starts
 	// repeat is where a recovery that completed while the lane was late closed a gap from, for
-	// one more recovery to ask from; never merged into from or asked. A gap's repeat hands on
-	// nothing.
+	// one more recovery to ask from; never merged into from or asked. The completion that closes
+	// the gap drops it, so it is asked from once.
 	repeat repeatStart
 	// lateOver is the recovery in flight whose start was added to asked only because a lane was
 	// late while it was in flight (lateAgain, enabledAgain): a completion for a lane that saw
@@ -5847,8 +5847,9 @@ func (g *gap) start() time.Time {
 	return start
 }
 
-// repeatStart is a start a recovery that completed while its lane was late closed a gap from:
-// one more recovery asks from there, and then the starts move on. Unset for none, since the
+// repeatStart is where a recovery that completed closed a gap from. For a lane that was late then,
+// or is found late by what it took before, one more recovery asks from there, and then the starts
+// move on. Unset for none, since the
 // zero time is a full snapshot's start.
 type repeatStart struct {
 	at  time.Time

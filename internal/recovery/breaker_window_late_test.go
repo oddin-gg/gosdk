@@ -1002,7 +1002,7 @@ func TestBreakerWindowLate_OnlyTheCompletionAfterTheTakeIsKeptWhenTwoCompleted(t
 
 // ---- the safety net and a start that stays owed
 
-// A lane that owes a start that has left the window (the rewind's, kept in lateAsked while the
+// A lane that owes a start that has left the window (the rewind's, kept to repeat while the
 // lane stays late) must not keep the net off for good: a queue that stays stale for a long time
 // is reset eventually, or at least the producer is not held down by it. Several episodes of
 // staleness are run after the rewind's recovery completed; every one is checked for a reset,
