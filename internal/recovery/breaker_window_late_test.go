@@ -745,7 +745,7 @@ func TestBreakerWindowLate_NoClampWarningWithAZeroWindow(t *testing.T) {
 	tr.gap.seq = f.m.gapSeq
 	f.logs.take()
 	f.m.maybeRequest(tr, f.m.mono())
-	expectTime(t, f.lastSnapshot(live).after, now.Add(-5*time.Minute), "asked from the gap's own start")
+	expectTime(t, f.lastSnapshot(live).after, now.Add(-10*time.Minute), "asked from the start the gap asks for again")
 	for _, line := range f.logs.take() {
 		if strings.Contains(line, "stateful recovery window of 0") || strings.Contains(line, "WARN Recovery") {
 			t.Errorf("a zero window logged a clamp warning: %s", line)

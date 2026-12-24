@@ -1831,6 +1831,56 @@ func TestLateCompleted_RepeatOfALaneOnTimeDuringTheRepeatIsSettled(t *testing.T)
 	}
 }
 
+// TestLateCompleted_RepeatOfAProducerWithNoRecoveryWindow: a start to repeat, and one of a
+// recovery that did not reach the session, are asked from for a producer with no stateful
+// recovery window too, where the published resume point is.
+func TestLateCompleted_RepeatOfAProducerWithNoRecoveryWindow(t *testing.T) {
+	for _, undelivered := range []bool{false, true} {
+		t.Run(map[bool]string{false: "completed late", true: "undelivered"}[undelivered], func(t *testing.T) {
+			f := newFeedWith(t, defaultSettings(), 0)
+			x := f.now().Add(-time.Hour)
+			f.cat.from[pre] = x
+			f.open(1, types.PrematchOnlyMessageInterest)
+			f.startFeed()
+			f.alive(pre)
+			req := f.lastSnapshot(pre)
+			expectTime(t, req.after, x, "setup: the first recovery's start")
+			// the session finishes a message: its own late start lies after x
+			f.live(1, pre, 0)
+			f.advance(10 * time.Millisecond)
+			f.live(1, pre, 40*time.Second)
+			f.complete(req, 1)
+			l := laneOf(f, 1, pre)
+			if !l.lateSet || !l.lateFrom.After(x) || !l.repeat.set || !l.repeat.at.Equal(x) {
+				t.Fatalf("setup: late %v from %s, the completion did not hand on %s: %+v", l.lateSet, fmtTime(l.lateFrom), fmtTime(x), l.repeat)
+			}
+			if undelivered {
+				l.repeat, l.lateAsked = repeatStart{}, starts(nil).with(x)
+			}
+			for range 300 {
+				if f.lastSnapshot(pre).requestID != req.requestID {
+					break
+				}
+				f.advance(time.Second)
+				f.alive(pre)
+				f.live(1, pre, 0)
+			}
+			next := f.lastSnapshot(pre)
+			if next.requestID == req.requestID {
+				t.Fatal("no request once the lane is on time again")
+			}
+			expectTime(t, next.after, x, "the next recovery's start")
+			at, ok := f.m.resumePoint(f.m.byID[pre])
+			expect(t, ok, true, "a resume point")
+			expectTime(t, at, x, "the resume point while the repeat is in flight")
+			f.complete(next, 1)
+			if at, ok = f.m.resumePoint(f.m.byID[pre]); !ok || !at.After(x) {
+				t.Fatalf("the resume point after the repeat is %s (%v), want one after %s", fmtTime(at), ok, fmtTime(x))
+			}
+		})
+	}
+}
+
 // TestLateCompleted_FullSnapshotClosesAGapWithTheStartItRepeats: the lane is on time again, its
 // start to repeat is in the gap that asks for it, and the request is a full snapshot, as the lane
 // missed one. It closes the gap as it closes any other, and nothing is asked from the start again.

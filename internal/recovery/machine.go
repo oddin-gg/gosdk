@@ -2610,7 +2610,8 @@ func (m *machine) afterClamp(t *track, oldestGap time.Time) (after, judged time.
 	}
 	window := time.Duration(t.producer.StatefulRecoveryWindowInMinutes()) * time.Minute
 	if window <= 0 || oldestGap.IsZero() {
-		after = m.capped(t, oldestGap)
+		// with no window to count from, every start asked for again is asked from
+		after = m.capped(t, m.oldestAskedGap(t, oldestGap))
 		return after, after, false
 	}
 	now := m.clock.Now()
@@ -3149,7 +3150,9 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 // else the earliest of the starts of the gaps it closed, the producer's, the client's rewind
 // and the lanes', that it covered and that lateness alone did not open. A gap's start is its
 // own, or earlier the earliest timed start it asks for again (gap.asked); its repeat hands on
-// nothing. A gap the recovery was clamped for is repeated from where the recovery asked from
+// nothing. The gap that lateness opened is left out on purpose, also the first time: each
+// longer replay makes a slow session late again, and in a simulation of one, repeating that
+// start once lost more messages than it saved with a queue of 5,000. A gap the recovery was clamped for is repeated from where the recovery asked from
 // when that lies after the gap's start, as what the gap began at was outside the window. A gap
 // that a later client start renumbered while the recovery was in flight (gap.reseededBy) is
 // repeated from where the recovery asked from too. It is read before settleDeferredZero takes
