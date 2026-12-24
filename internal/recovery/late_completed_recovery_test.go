@@ -1714,13 +1714,16 @@ func TestLateCompleted_CompletionSettlesTheRepeatItAskedFrom(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		offset   time.Duration
+		edge     time.Duration // the start of the window it judged, from x; 0 for a recovery not clamped to it
 		complete bool
 		kept     bool
 	}{
-		{"asked from before it", -10 * time.Second, true, false},
-		{"asked from it", 0, true, false},
-		{"asked from after it", 10 * time.Second, true, true},
-		{"given up", 0, false, true},
+		{"asked from before it", -10 * time.Second, 0, true, false},
+		{"asked from it", 0, 0, true, false},
+		{"asked from after it", 10 * time.Second, 0, true, true},
+		{"asked from the edge of a window it was before", 10 * time.Second, 5 * time.Second, true, false},
+		{"asked from the edge of a window it was in", 10 * time.Second, -5 * time.Second, true, true},
+		{"given up", 0, 0, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, x, req := lanePastARecoveryStart(t)
@@ -1741,6 +1744,9 @@ func TestLateCompleted_CompletionSettlesTheRepeatItAskedFrom(t *testing.T) {
 				t.Fatal("setup: the producer's own gap is not asked for")
 			}
 			a.after = x.Add(tc.offset)
+			if tc.edge != 0 {
+				a.beforeWindow, a.netAfter = true, x.Add(tc.edge)
+			}
 			if tc.complete {
 				f.complete(next, 1, 2)
 			} else {
@@ -1749,6 +1755,36 @@ func TestLateCompleted_CompletionSettlesTheRepeatItAskedFrom(t *testing.T) {
 			expect(t, l.repeat.set && l.repeat.at.Equal(x), tc.kept, "the lane still has the start to repeat")
 			expect(t, l.jumps[0].repeat.set, tc.kept, "the jump still has the start to repeat")
 		})
+	}
+}
+
+// TestLateCompleted_StartToRepeatWaitsForTheLaneThroughAnotherRecovery: a recovery of the
+// producer's own gap goes out while the lane is still late, from its own later start: a repeat
+// sent into the backlog could be lost with it. The start to repeat is not settled by it, and is
+// asked for once the lane is on time again.
+func TestLateCompleted_StartToRepeatWaitsForTheLaneThroughAnotherRecovery(t *testing.T) {
+	f, x, req := lanePastARecoveryStart(t)
+	l := laneOf(f, 1, pre)
+	f.live(1, pre, 40*time.Second)
+	f.complete(req, 1, 2)
+	if !l.lateSet || !l.repeat.set || !l.repeat.at.Equal(x) {
+		t.Fatalf("setup: late %v, the completion did not hand on %s: %+v", l.lateSet, fmtTime(x), l.repeat)
+	}
+	f.unsubscribed(pre)
+	f.advance(10 * time.Millisecond)
+	own := f.lastSnapshot(pre)
+	if own.requestID == req.requestID || !own.after.After(x) {
+		t.Fatalf("setup: the request of the producer's own gap is %d, a start %s", own.requestID, fmtTime(own.after))
+	}
+	f.complete(own, 1, 2)
+	if !l.lateSet || !l.repeat.set || !l.repeat.at.Equal(x) {
+		t.Fatalf("late %v, the start to repeat is %+v, want %s", l.lateSet, l.repeat, fmtTime(x))
+	}
+	if !f.bothTake(300, -1, func() bool { return f.lastSnapshot(pre).requestID != own.requestID }) {
+		t.Fatal("no request once the lane is on time again")
+	}
+	if next := f.lastSnapshot(pre); !next.after.Equal(x) {
+		t.Fatalf("the next request starts %s, want %s", fmtTime(next.after), fmtTime(x))
 	}
 }
 
