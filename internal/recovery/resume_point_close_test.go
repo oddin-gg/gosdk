@@ -271,6 +271,7 @@ func TestSettledClose_HeldLateAliveOverACompletedFullSnapshotIsTimed(t *testing.
 	at := f.now().Add(-time.Minute)
 	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, f.stamp(), true, true)
 	f.clock.advance(time.Millisecond) // the completion comes after the take
+	asOf := f.m.byID[pre].active.asOf
 	f.markerSettled(1, pre, p.requestID)
 	f.snapshotComplete(1, live, l.requestID)
 	ln := f.m.session(sid(1)).lane(pre)
@@ -281,8 +282,8 @@ func TestSettledClose_HeldLateAliveOverACompletedFullSnapshotIsTimed(t *testing.
 		t.Fatal("setup: the full snapshot is not complete or still asked")
 	}
 	point := closeSettled(t, f, 1)
-	if point.IsZero() {
-		t.Errorf("the point is the zero time, want a timed start")
+	if point.IsZero() || point.After(asOf) {
+		t.Errorf("the point is %s, want a timed start no later than the snapshot's own time %s", fmtTime(point), fmtTime(asOf))
 	}
 	if first := restartFirstRequest(t, point); first.after.IsZero() {
 		t.Errorf("the restart asks a full snapshot, want a timed start")

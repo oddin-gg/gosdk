@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -147,6 +148,46 @@ func TestRound25_ACompletionKeepsTheReseededStartALateLaneNeedsOnItsOwn(t *testi
 	}
 	if p, ok := f.resume(pre); !ok || p.After(seed) {
 		t.Errorf("the resume point is %s (%v), after the seed %s", fmtTime(p), ok, fmtTime(seed))
+	}
+}
+
+// The completion comes before the late lane, on time again, is judged so: its marker is handled
+// ahead of a tick. The start the reseed replaced is the lane's to repeat then, also when the late
+// delivery was taken before the completion and is handled after it.
+func TestRound25_ACompletionHandsTheReseededStartToALateLane(t *testing.T) {
+	for _, handledAfter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("handled after %v", handledAfter), func(t *testing.T) {
+			f := newFeed(t)
+			seed := f.now().Add(-30 * time.Minute)
+			f.cat.from[pre] = seed
+			f.open(1, all)
+			f.startFeed()
+			f.alive(pre)
+			first := f.lastSnapshot(pre)
+			f.m.rewind(pre, f.now().Add(-10*time.Minute), f.stamp())
+			l := laneOf(f, 1, pre)
+			if l.gap == nil || l.gap.reseededBy == nil {
+				t.Fatalf("setup: the gap is not reseeded: %+v", l.gap)
+			}
+			f.advance(time.Second)
+			behind, taken := f.now().Add(-40*time.Second), f.stamp()
+			late := func() { f.m.processed(sid(1), f.gen(1), pre, behind, behind, taken, 0) }
+			f.accept(first)
+			if handledAfter {
+				f.advance(10 * time.Millisecond)
+				f.snapshotComplete(1, pre, first.requestID)
+				late()
+			} else {
+				late()
+				f.snapshotComplete(1, pre, first.requestID)
+			}
+			if !l.lateSet || !l.repeat.set || !l.repeat.at.Equal(seed) {
+				t.Fatalf("late %v, the start to repeat is %+v, want %s", l.lateSet, l.repeat, fmtTime(seed))
+			}
+			if p, ok := f.resume(pre); !ok || p.After(seed) {
+				t.Errorf("the resume point is %s (%v), after %s", fmtTime(p), ok, fmtTime(seed))
+			}
+		})
 	}
 }
 

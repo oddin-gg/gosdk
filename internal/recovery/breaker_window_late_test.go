@@ -333,11 +333,13 @@ func TestBreakerWindowLate_HeldLateAliveBeforeAFullSnapshotCompletionPublishesTi
 	l := laneOf(f, 1, pre)
 	expect(t, len(l.held), 1, "setup: held, not judged")
 	f.advance(time.Second)
+	checkpoint := l.checkpoint
 	f.complete(first, 1)
 	expect(t, len(l.held), 1, "setup: still held after the completion")
 	point, ok := f.resume(pre)
 	expect(t, ok, true, "a point is published")
 	expect(t, point.IsZero(), false, "the published point is timed, not the zero time")
+	expect(t, point.After(checkpoint), false, "the published point is after the checkpoint before the completion")
 }
 
 // A held late alive taken before a full snapshot completes, with the lane's checkpoint already
@@ -360,6 +362,7 @@ func TestBreakerWindowLate_HeldLateAliveBeforeAFullSnapshotCompletionWithACheckp
 	f.m.sessionAlive(sid(1), f.gen(1), pre, at, at, f.stamp(), true, true)
 	expect(t, len(l.held), 1, "setup: held, not judged")
 	f.advance(time.Second)
+	checkpoint := l.checkpoint
 	f.complete(first, 1)
 	expect(t, len(l.held), 1, "setup: still held after the completion")
 	tr := f.m.byID[pre]
@@ -367,6 +370,7 @@ func TestBreakerWindowLate_HeldLateAliveBeforeAFullSnapshotCompletionWithACheckp
 	point, ok := f.resume(pre)
 	expect(t, ok, true, "a point is published")
 	expect(t, point.IsZero(), false, "the published point is timed, not the zero time")
+	expect(t, point.After(checkpoint), false, "the published point is after the checkpoint before the completion")
 }
 
 // Control: a held late alive taken AFTER a timed completion (x before the lane's checkpoint):
@@ -900,6 +904,7 @@ func TestBreakerWindowLate_FullSnapshotCompletionIsNotKeptAsZeroBeforeOrAfterThe
 			first := f.lastSnapshot(pre)
 			expect(t, first.after.IsZero(), true, "setup: a full snapshot")
 			f.runWithAlives(30 * time.Second)
+			checkpoint := laneOf(f, 1, pre).checkpoint
 			at := f.now().Add(-25 * time.Second)
 			deliver := func() {
 				taken := f.stamp()
@@ -923,6 +928,7 @@ func TestBreakerWindowLate_FullSnapshotCompletionIsNotKeptAsZeroBeforeOrAfterThe
 			expect(t, l.lateAsked.fullSnapshot(), false, "no zero is kept in the late start")
 			point, _ := f.resume(pre)
 			expect(t, point.IsZero(), false, "the published point is timed")
+			expect(t, point.After(checkpoint), false, "the published point is after the checkpoint before the completion")
 		})
 	}
 }

@@ -1167,11 +1167,12 @@ func TestLateCompleted_RepeatPathsAndReaders(t *testing.T) {
 		if len(l.jumps) != 1 || !l.jumps[0].judged.fullSnapshot() {
 			t.Fatalf("setup: the unfinished recovery's jump is %+v, want the judged zero", l.jumps)
 		}
-		for range 12 {
-			f.advance(10 * time.Second)
-			f.alive(pre)
-			f.alive(live)
-			f.m.tick()
+		// the lane is judged without a tick, which could ask for a full snapshot again first: one
+		// in flight would be a source of the zero of its own
+		f.clock.advance(2 * time.Minute)
+		f.m.lateFound(f.m.byID[pre], f.m.session(sid(1)), l, l.checkpointAt(l.lastAt), f.m.mono(), true)
+		if f.m.byID[pre].active != nil {
+			t.Fatal("setup: another recovery is in flight")
 		}
 		if !l.lateSet || !l.lateAsked.fullSnapshot() {
 			t.Fatalf("the late start is %v, starts %v, want the judged zero kept", l.lateSet, l.lateAsked)
@@ -1711,6 +1712,7 @@ func TestLateCompleted_LossOfNewQueueKeepsRepeatOfOldQueue(t *testing.T) {
 // recovery that completes for it settles the start when it asked from no later than it, and
 // leaves it when it asked from after it or did not complete.
 func TestLateCompleted_CompletionSettlesTheRepeatItAskedFrom(t *testing.T) {
+	const fullSnapshotInstead = time.Duration(-1)
 	for _, tc := range []struct {
 		name     string
 		offset   time.Duration
@@ -1723,6 +1725,7 @@ func TestLateCompleted_CompletionSettlesTheRepeatItAskedFrom(t *testing.T) {
 		{"asked from after it", 10 * time.Second, 0, true, true},
 		{"asked from the edge of a window it was before", 10 * time.Second, 5 * time.Second, true, false},
 		{"asked from the edge of a window it was in", 10 * time.Second, -5 * time.Second, true, true},
+		{"a full snapshot", fullSnapshotInstead, 0, true, true},
 		{"given up", 0, 0, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1744,6 +1747,9 @@ func TestLateCompleted_CompletionSettlesTheRepeatItAskedFrom(t *testing.T) {
 				t.Fatal("setup: the producer's own gap is not asked for")
 			}
 			a.after = x.Add(tc.offset)
+			if tc.offset == fullSnapshotInstead {
+				a.after = time.Time{}
+			}
 			if tc.edge != 0 {
 				a.beforeWindow, a.netAfter = true, x.Add(tc.edge)
 			}
@@ -1754,6 +1760,63 @@ func TestLateCompleted_CompletionSettlesTheRepeatItAskedFrom(t *testing.T) {
 			}
 			expect(t, l.repeat.set && l.repeat.at.Equal(x), tc.kept, "the lane still has the start to repeat")
 			expect(t, l.jumps[0].repeat.set, tc.kept, "the jump still has the start to repeat")
+		})
+	}
+}
+
+// TestLateCompleted_RepeatOfALaneOnTimeDuringTheRepeatIsSettled: two late lanes hold the same
+// start to repeat, the queue of one is lost, and its recovery repeats the start. The other lane
+// is on time again while that recovery is in flight, so its copy is in a gap of its own when the
+// recovery completes: settled there as in the lane. A queue lost meanwhile keeps the copy.
+func TestLateCompleted_RepeatOfALaneOnTimeDuringTheRepeatIsSettled(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration // of where the recovery asks from, from the start to repeat
+		lost   bool
+		kept   bool
+	}{
+		{"asked from it", 0, false, false},
+		{"asked from after it", time.Millisecond, false, true},
+		{"its queue lost too", 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, x, req := lanePastARecoveryStart(t)
+			f.live(2, pre, 0)
+			f.advance(10 * time.Millisecond)
+			f.live(1, pre, 40*time.Second)
+			f.live(2, pre, 40*time.Second)
+			f.complete(req, 1, 2)
+			l := laneOf(f, 2, pre)
+			if !l.repeat.set || !l.repeat.at.Equal(x) || !laneOf(f, 1, pre).repeat.set {
+				t.Fatalf("setup: the completion did not hand on %s: %+v", fmtTime(x), l.repeat)
+			}
+			// a delivery taken after the completion, still late: the loss does not reach back over it
+			f.advance(10 * time.Millisecond)
+			f.live(1, pre, 40*time.Second)
+			f.lost(1)
+			f.reopened(1)
+			f.alive(pre)
+			f.advance(10 * time.Millisecond)
+			repeat := f.lastSnapshot(pre)
+			if repeat.requestID == req.requestID || !repeat.after.Equal(x) {
+				t.Fatalf("setup: the request is %d, a start %s, want one from %s", repeat.requestID, fmtTime(repeat.after), fmtTime(x))
+			}
+			f.m.byID[pre].active.after = x.Add(tc.offset)
+			f.advance(time.Second)
+			f.live(2, pre, 0)
+			f.m.tick()
+			if l.gap == nil || !l.gap.repeat.set || !l.gap.repeat.at.Equal(x) || f.lastSnapshot(pre).requestID != repeat.requestID {
+				t.Fatalf("setup: the lane's gap is %+v, want one that repeats %s", l.gap, fmtTime(x))
+			}
+			if tc.lost {
+				f.lost(2)
+				f.reopened(2)
+			}
+			f.complete(repeat, 1, 2)
+			if l.gap == nil {
+				t.Fatal("the completion closed a gap it does not cover")
+			}
+			expect(t, l.gap.repeat.set && l.gap.repeat.at.Equal(x), tc.kept, "the gap still has the start to repeat")
 		})
 	}
 }

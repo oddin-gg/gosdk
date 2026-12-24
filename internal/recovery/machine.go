@@ -1734,9 +1734,10 @@ func (a *active) standsFor(at time.Time) bool {
 
 // repeats reports whether the recovery repeated the start r for a lane that saw its marker: every
 // start to repeat a lane holds before the completion comes from a recovery that completed
-// before this one was asked for.
+// before this one was asked for. A full snapshot repeats none: it gives the state as it is, not
+// the messages since r.
 func (a *active) repeats(r repeatStart) bool {
-	return r.set && a.standsFor(r.at)
+	return r.set && !a.after.IsZero() && a.standsFor(r.at)
 }
 
 // droppedAfterTheEnd leaves the session the gap a drop of the recovery would have left
@@ -3021,7 +3022,8 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 	// reading is a gap this recovery, asked before it, does not cover
 	m.seeEnabling(t)
 	t.active = nil
-	m.settleDeferredZero(t, a, false)
+	repeat := m.repeatFor(t, a)
+	m.settleDeferredZero(t, a, false, repeat)
 	t.pausedUntil = mono
 	m.out.requestEnded(a.requestID)
 	m.out.finished(m.endOfRecovery(RequestEnd{ProducerID: t.id, RequestID: a.requestID, Completed: true}, a.awaited, a.takenOut))
@@ -3031,7 +3033,6 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		// remembered as one that ended without reaching that session
 		m.remember(t, m.endedOf(t, a))
 	}
-	repeat := m.repeatFor(t, a)
 	for _, s := range m.sessions {
 		l := s.lane(t.id)
 		if l == nil {
@@ -3146,7 +3147,10 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 // and the lanes', that it covered and that lateness alone did not open. A gap's start is its
 // own, or earlier the earliest timed start it asks for again (gap.asked); its repeat hands on
 // nothing. A gap the recovery was clamped for is repeated from where the recovery asked from
-// when that lies after the gap's start, as what the gap began at was outside the window.
+// when that lies after the gap's start, as what the gap began at was outside the window. A gap
+// that a later client start renumbered while the recovery was in flight (gap.reseededBy) is
+// repeated from where the recovery asked from too. It is read before settleDeferredZero takes
+// that mark off.
 func (m *machine) repeatFor(t *track, a *active) repeatStart {
 	if a.after.IsZero() {
 		return repeatStart{}
@@ -3154,6 +3158,10 @@ func (m *machine) repeatFor(t *track, a *active) repeatStart {
 	clamped := a.beforeWindow || a.after.After(a.netAfter)
 	var repeat repeatStart
 	consider := func(g *gap) {
+		if g != nil && g.reseededBy == a {
+			repeat = repeat.earlier(repeatStart{at: a.after, set: true})
+			return
+		}
 		if g == nil || g.seq > a.covers || g.onlyLate || g.from.IsZero() {
 			return
 		}
@@ -3348,10 +3356,10 @@ func (m *machine) askedAgainFrom(t *track, a *active) {
 // start a later client start replaced while the recovery was in flight (gap.reseededBy) is kept
 // for a retry when it ends without completing, and goes with a completion. A start a gap took
 // only because a lane was late while the recovery was in flight (gap.lateOver) is taken off
-// when the recovery completes for a lane that saw its marker, and a timed recovery hands the
-// gap its start to repeat; otherwise the mark alone goes and the start stays. Every end goes
+// when the recovery completes for a lane that saw its marker, and the gap takes the start to
+// repeat that the recovery hands on; otherwise the mark alone goes and the start stays. Every end goes
 // through here, by way of ended and complete.
-func (m *machine) settleDeferredZero(t *track, a *active, restore bool) {
+func (m *machine) settleDeferredZero(t *track, a *active, restore bool, repeat repeatStart) {
 	settle := func(g *gap) {
 		if g != nil && g.renumberedFrom == a {
 			if restore {
@@ -3379,9 +3387,12 @@ func (m *machine) settleDeferredZero(t *track, a *active, restore bool) {
 		if g := l.gap; g != nil && g.lateOver == a {
 			if !restore && a.seen[s.id] {
 				g.asked = g.asked.without(a.after)
-				if !a.after.IsZero() {
-					g.repeat = g.repeat.earlier(m.repeatFor(t, a))
+				// a start to repeat that the lane brought into the gap has been repeated, as one the
+				// lane still holds (complete); a queue lost since has taken the mark off
+				if a.repeats(g.repeat) {
+					g.repeat = repeatStart{}
 				}
+				g.repeat = g.repeat.earlier(repeat)
 			}
 			g.lateOver = nil
 		}
@@ -3423,7 +3434,7 @@ func (m *machine) jumpOverUnfinished(t *track, a *active, mono time.Duration) {
 // it is what the net's warning says.
 func (m *machine) ended(t *track, a *active, mono time.Duration, how string, lost bool) {
 	t.active = nil
-	m.settleDeferredZero(t, a, true)
+	m.settleDeferredZero(t, a, true, repeatStart{})
 	m.lateOverRecovery(t, a)
 	m.jumpOverUnfinished(t, a, mono)
 	t.pausedUntil = mono

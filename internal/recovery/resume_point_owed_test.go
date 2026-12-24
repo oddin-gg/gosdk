@@ -105,6 +105,10 @@ func TestResumePointZeroWhenClientStartSetDuringFirstFullSnapshot(t *testing.T) 
 func TestResumePointTimedWhileLateLaneDoesNotKeepFullSnapshot(t *testing.T) {
 	f, p := lateOverAFullInFlight(t)
 	l := f.m.session(sid(2)).lane(pre)
+	late := l.lateFrom
+	if late.IsZero() {
+		late = f.m.byID[pre].active.asOf
+	}
 	f.complete(p, 1, 2)
 	f.m.publishResumePoints()
 	if !l.lateSet || l.lateAsked.fullSnapshot() {
@@ -129,6 +133,9 @@ func TestResumePointTimedWhileLateLaneDoesNotKeepFullSnapshot(t *testing.T) {
 	}
 	if point.IsZero() {
 		t.Errorf("late lane closes cleanly; point is the zero time, want a timed start")
+	}
+	if point.After(late) {
+		t.Errorf("late lane closes cleanly; point %s is after its late start %s", fmtTime(point), fmtTime(late))
 	}
 	if first := restartFirstRequest(t, point); first.after.IsZero() {
 		t.Errorf("late lane closes cleanly; point %s, restart asks a full snapshot, want a timed start", fmtTime(point))
