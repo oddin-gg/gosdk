@@ -1379,7 +1379,7 @@ func TestLateCompleted_RepeatPathsAndReaders(t *testing.T) {
 		got, ok := f.m.resumePoint(tr)
 		expect(t, ok, true, "a resume point")
 		expectTime(t, got, judged, "the resume point lowered by the held alive's judged start")
-		expect(t, f.m.owesFullSnapshot(tr), true, "the held alive's judged zero owes a full snapshot")
+		expect(t, f.m.owesFullSnapshot(tr), true, "the judged zero of the completion after the held alive owes a full snapshot")
 
 		f2 := upWith(t, all)
 		l2 := laneOf(f2, 1, pre)
@@ -1404,7 +1404,7 @@ func TestLateCompleted_RepeatPathsAndReaders(t *testing.T) {
 		got3, ok3 := f3.m.resumePoint(tr3)
 		expect(t, ok3, true, "a resume point")
 		expectTime(t, got3, heldJudged, "the resume point lowered by the held alive's prior judged start")
-		expect(t, f3.m.owesFullSnapshot(tr3), true, "the held alive's prior judged zero owes a full snapshot")
+		expect(t, f3.m.owesFullSnapshot(tr3), true, "the judged zero of the completion after the held alive owes a full snapshot")
 
 		f4 := upWith(t, all)
 		l4 := laneOf(f4, 1, pre)
@@ -1809,15 +1809,57 @@ func TestLateCompleted_RepeatOfALaneOnTimeDuringTheRepeatIsSettled(t *testing.T)
 				t.Fatalf("setup: the lane's gap is %+v, want one that repeats %s", l.gap, fmtTime(x))
 			}
 			if tc.lost {
+				// the lane has the snapshot_complete already, so the recovery goes on for the other
+				f.complete(repeat, 2)
 				f.lost(2)
 				f.reopened(2)
+				if a := f.m.byID[pre].active; a == nil || a.requestID != repeat.requestID {
+					t.Fatal("setup: the loss ended the recovery")
+				}
+				f.complete(repeat, 1)
+			} else {
+				f.complete(repeat, 1, 2)
 			}
-			f.complete(repeat, 1, 2)
+			if a := f.m.byID[pre].active; a != nil && a.requestID == repeat.requestID {
+				t.Fatal("setup: the recovery did not complete")
+			}
 			if l.gap == nil {
 				t.Fatal("the completion closed a gap it does not cover")
 			}
 			expect(t, l.gap.repeat.set && l.gap.repeat.at.Equal(x), tc.kept, "the gap still has the start to repeat")
 		})
+	}
+}
+
+// TestLateCompleted_FullSnapshotClosesAGapWithTheStartItRepeats: the lane is on time again, its
+// start to repeat is in the gap that asks for it, and the request is a full snapshot, as the lane
+// missed one. It closes the gap as it closes any other, and nothing is asked from the start again.
+func TestLateCompleted_FullSnapshotClosesAGapWithTheStartItRepeats(t *testing.T) {
+	f, x, req := lanePastARecoveryStart(t)
+	l := laneOf(f, 1, pre)
+	f.live(1, pre, 40*time.Second)
+	f.complete(req, 1, 2)
+	if !l.repeat.set || !l.repeat.at.Equal(x) {
+		t.Fatalf("setup: the completion did not hand on %s: %+v", fmtTime(x), l.repeat)
+	}
+	l.missedFull = true
+	if !f.bothTake(300, -1, func() bool { return f.lastSnapshot(pre).requestID != req.requestID }) {
+		t.Fatal("setup: no request once the lane is on time again")
+	}
+	full := f.lastSnapshot(pre)
+	if !full.after.IsZero() || l.gap == nil || !l.gap.repeat.set || !l.gap.repeat.at.Equal(x) {
+		t.Fatalf("setup: the request starts %s for the gap %+v, want a full snapshot and a gap that repeats %s",
+			fmtTime(full.after), l.gap, fmtTime(x))
+	}
+	f.complete(full, 1, 2)
+	if l.gap != nil || l.repeat.set {
+		t.Fatalf("the gap is %+v and the lane's start to repeat %+v, want neither", l.gap, l.repeat)
+	}
+	if f.bothTake(300, -1, func() bool { return f.lastSnapshot(pre).requestID != full.requestID }) {
+		t.Fatalf("asked again, from %s", fmtTime(f.lastSnapshot(pre).after))
+	}
+	if at, ok := f.m.resumePoint(f.m.byID[pre]); !ok || !at.After(x) {
+		t.Fatalf("the resume point is %s (%v), want one after %s", fmtTime(at), ok, fmtTime(x))
 	}
 }
 

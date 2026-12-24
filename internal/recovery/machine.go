@@ -3107,6 +3107,9 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			// not reached it
 			l.lateAsked = l.lateAsked.with(a.after)
 		}
+		// a full snapshot closes a gap whatever it starts at, with the start the gap has to
+		// repeat: the state it gives stands for both. A lane still late keeps its late start
+		// and its start to repeat alike
 		if l.gap != nil && l.gap.seq <= a.covers {
 			l.gap = nil
 			l.hasLoss = false
