@@ -1732,6 +1732,13 @@ func (a *active) standsFor(at time.Time) bool {
 	return !a.after.After(at) || a.beforeWindow && !at.IsZero() && at.Before(a.netAfter)
 }
 
+// repeats reports whether the recovery repeated the start r for a lane that saw its marker: every
+// start to repeat a lane holds before the completion comes from a recovery that completed
+// before this one was asked for.
+func (a *active) repeats(r repeatStart) bool {
+	return r.set && a.standsFor(r.at)
+}
+
 // droppedAfterTheEnd leaves the session the gap a drop of the recovery would have left
 // while it was in flight: the recovery ended without reaching it, and it is asked for
 // again from there.
@@ -3032,7 +3039,11 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		}
 		if a.seen[s.id] {
 			// the lane has what the recovery sent: the starts the recovery stands for are
-			// settled, and where it closed a gap the next recovery asks from once
+			// settled, and where it closed a gap the next recovery asks from once. A start to
+			// repeat it asked from, or from before, has been repeated with it
+			if a.repeats(l.repeat) {
+				l.repeat = repeatStart{}
+			}
 			var kept starts
 			for _, at := range l.lateAsked {
 				if a.standsFor(at) {
@@ -3057,6 +3068,14 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			// given up is not read again when the lane turns quiet after this completion
 			for i := range l.jumps {
 				j := &l.jumps[i]
+				if a.repeats(j.repeat) {
+					j.repeat = repeatStart{}
+				}
+				// a lane that had finished nothing at the given up one is late from no earlier
+				// than the snapshot that completed, as lateFrom above
+				if a.after.IsZero() && j.from.IsZero() {
+					j.from = a.asOf
+				}
 				var kept starts
 				changed := false
 				for _, at := range j.judged {

@@ -458,7 +458,15 @@ func lateThroughAFullSnapshot(t *testing.T) (*feed, snapshotRequest) {
 	if len(f.snapshots(pre)) != 2 || !p.after.IsZero() {
 		t.Fatalf("setup: the second request is %d, a start %s", len(f.snapshots(pre)), fmtTime(p.after))
 	}
+	l := laneOf(f, 2, pre)
+	late := l.lateFrom
+	if asOf := f.m.byID[pre].active.asOf; late.IsZero() || !late.Before(asOf) {
+		t.Fatalf("setup: session 2 is late from %s, want a start before the snapshot's own time %s", fmtTime(late), fmtTime(asOf))
+	}
 	f.complete(p, 1, 2)
+	if !l.lateSet || !l.lateFrom.Equal(late) {
+		t.Fatalf("the completed snapshot moved the late start from %s to %s", fmtTime(late), fmtTime(l.lateFrom))
+	}
 	return f, p
 }
 
@@ -470,6 +478,10 @@ func TestFullSnapshotAgain_LateLaneDoesNotKeepTheFullSnapshot(t *testing.T) {
 	f, p := lateThroughAFullSnapshot(t)
 	s2 := f.m.session(sid(2))
 	l := s2.lane(pre)
+	late := l.lateFrom
+	if point, ok := f.resume(pre); !ok || point.IsZero() || point.After(late) {
+		t.Errorf("the resume point is %s (%v), want no later than the late start %s", fmtTime(point), ok, fmtTime(late))
+	}
 	if l.lateAsked.fullSnapshot() {
 		t.Fatalf("the late lane's starts %v still hold the full snapshot that ended over it", l.lateAsked)
 	}
@@ -491,8 +503,8 @@ func TestFullSnapshotAgain_LateLaneDoesNotKeepTheFullSnapshot(t *testing.T) {
 	if !f.bothTake(120, 0, func() bool { return len(f.snapshots(pre)) > n }) {
 		t.Fatalf("no request once the lane is on time again")
 	}
-	if next := f.lastSnapshot(pre); next.requestID == p.requestID || next.after.IsZero() {
-		t.Errorf("the request after the late lane is %d, a start %s: want a timed start", next.requestID, fmtTime(next.after))
+	if next := f.lastSnapshot(pre); next.requestID == p.requestID || next.after.IsZero() || next.after.After(late) {
+		t.Errorf("the request after the late lane is %d, a start %s: want a timed start no later than %s", next.requestID, fmtTime(next.after), fmtTime(late))
 	}
 }
 
