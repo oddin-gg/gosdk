@@ -878,6 +878,10 @@ func TestBreakerWindowLate_CompletionAtOrBeforeTheTakeIsNotKept(t *testing.T) {
 				}
 				expect(t, l.lateSet, true, "the delivery is late")
 				expect(t, containsTime(l.lateAsked, x), false, "a completion at or before the take is not kept")
+				expect(t, l.repeat.set, false, "a completion at or before the take is not repeated")
+				point, ok := f.resume(pre)
+				expect(t, ok, true, "a point is published")
+				expect(t, point.After(x), true, "the point stays past the recovery's start")
 			})
 		}
 	}

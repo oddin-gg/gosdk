@@ -1090,11 +1090,11 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	}
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.gap.addAsked(asked)
+	l.gap.repeat = l.gap.repeat.earlier(l.repeat)
 	l.lose(start)
 	if l.evGen > gen {
 		return
 	}
-	l.gap.repeat = l.gap.repeat.earlier(l.repeat)
 	l.lateSet, l.lateFrom, l.genuine, l.lateAsked, l.repeat = false, time.Time{}, false, nil, repeatStart{}
 	l.held = nil
 	// what the lane took, and how old, was of the queue that is gone: the new one has
@@ -3052,6 +3052,27 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 					l.lateFrom = a.asOf
 				}
 			}
+			// the starts the recovery stands for leave the judged starts of the jumps the
+			// lane still keeps, as they leave lateAsked: a zero of a full snapshot that was
+			// given up is not read again when the lane turns quiet after this completion
+			for i := range l.jumps {
+				j := &l.jumps[i]
+				var kept starts
+				changed := false
+				for _, at := range j.judged {
+					if a.standsFor(at) {
+						changed = true
+						if !at.IsZero() && at.After(a.after) {
+							j.repeat = j.repeat.earlier(repeatStart{at: at, set: true})
+						}
+						continue
+					}
+					kept = kept.with(at)
+				}
+				if changed {
+					j.judged = kept
+				}
+			}
 			// the snapshot is as of the request, and what came after was in the queue before it.
 			// A lane whose checkpoint was the zero time had nothing finished before the snapshot,
 			// and the jump says it moved from the snapshot's asOf, not from the zero time.
@@ -3103,10 +3124,10 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 
 // repeatFor is the start a completed recovery a hands on: none when a was a full snapshot;
 // else the earliest of the starts of the gaps it closed, the producer's, the client's rewind
-// and the lanes', that it covered and that lateness alone did not open. A gap the recovery
-// was clamped for is repeated from where the recovery asked from when that lies after the
-// gap's own start, as what the gap began at was outside the window. A gap's repeat hands on
-// nothing.
+// and the lanes', that it covered and that lateness alone did not open. A gap's start is its
+// own, or earlier the earliest timed start it asks for again (gap.asked); its repeat hands on
+// nothing. A gap the recovery was clamped for is repeated from where the recovery asked from
+// when that lies after the gap's start, as what the gap began at was outside the window.
 func (m *machine) repeatFor(t *track, a *active) repeatStart {
 	if a.after.IsZero() {
 		return repeatStart{}
@@ -3118,7 +3139,10 @@ func (m *machine) repeatFor(t *track, a *active) repeatStart {
 			return
 		}
 		at := g.from
-		if clamped && a.after.After(g.from) {
+		if earliest, ok := g.asked.earliestTimed(); ok {
+			at = earlierOf(at, earliest)
+		}
+		if clamped && a.after.After(at) {
 			at = a.after
 		}
 		repeat = repeat.earlier(repeatStart{at: at, set: true})
