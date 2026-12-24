@@ -527,7 +527,7 @@ func TestFullSnapshotAgain_FirstLateTakeAfterACompletedFullSnapshotAsksTimed(t *
 		t.Fatalf("setup: the first request is a start %s", fmtTime(first.after))
 	}
 	l := f.m.session(sid(2)).lane(pre)
-	if len(l.jumps) == 0 || !l.jumps[0].lost.fullSnapshot() {
+	if len(l.jumps) == 0 || !l.jumps[0].asked.fullSnapshot() {
 		t.Fatalf("setup: the lane keeps no jump of a full snapshot: %v", l.jumps)
 	}
 	f.live(2, pre, 40*time.Second)
@@ -561,7 +561,7 @@ func TestFullSnapshotAgain_NetResetsALaneThatHoldsAFullSnapshotThroughAJump(t *t
 		}
 		l.checkpoint = f.now().Add(-3 * time.Hour)
 		// a jump the lane's own takes do not settle
-		l.jumps = []jump{{at: f.m.mono() + 24*time.Hour, from: l.checkpoint.Add(-time.Hour), before: l.checkpoint.Add(-time.Hour), lost: starts(nil).with(at)}}
+		l.jumps = []jump{{at: f.m.mono() + 24*time.Hour, from: l.checkpoint.Add(-time.Hour), before: l.checkpoint.Add(-time.Hour), asked: starts(nil).with(at)}}
 		before := len(f.out.calls)
 		f.bothTake(600, 3*time.Minute, func() bool { return len(f.out.calls) > before || f.lagging(2) })
 		if f.lagging(2) != !full {
@@ -590,7 +590,7 @@ func TestFullSnapshotAgain_NetResetsALaneThatHoldsAFullSnapshotThroughAJump(t *t
 func TestFullSnapshotAgain_HeldStartsOfAJumpCarryTheZero(t *testing.T) {
 	f := upWith(t, all)
 	l := f.m.session(sid(1)).lane(pre)
-	l.jumps = []jump{{at: f.m.mono(), from: f.now().Add(-time.Hour), before: f.now().Add(-time.Hour), lost: starts(nil).with(time.Time{})}}
+	l.jumps = []jump{{at: f.m.mono(), from: f.now().Add(-time.Hour), before: f.now().Add(-time.Hour), asked: starts(nil).with(time.Time{})}}
 	if got := f.m.heldAsked(f.m.byID[pre], f.m.session(sid(1)), l, f.now().Add(-time.Minute)); !got.fullSnapshot() {
 		t.Errorf("held starts %v, want the full snapshot", got)
 	}

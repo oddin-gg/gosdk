@@ -945,7 +945,9 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   it. Once it is on time again after a genuine lateness it asks for a
   recovery from there, which repeats what a broker queue length limit may have
   dropped meanwhile, and the producer stays down, with the same reason, until that
-  recovery completes; the status then says it is no longer delayed. A subscription that
+  recovery completes; the status then says it is no longer delayed. That recovery is not
+  repeated: when the subscription falls behind again while it takes what the recovery sends,
+  what the length limit drops of it stays missing. A subscription that
   is on time again while a recovery in flight covers its open gap keeps its late start
   until that recovery ends, and then asks. A full snapshot that completed is not repeated
   because a subscription was late: the subscription asks from where it was late, or from

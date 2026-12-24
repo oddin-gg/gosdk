@@ -116,7 +116,7 @@ func TestFullAgain_AliveAfterTheCompleteSettlesTheJump(t *testing.T) {
 	f.complete(p, 1)
 	f.complete(f.lastSnapshot(live), 1)
 	l := f.m.session(sid(1)).lane(pre)
-	if len(l.jumps) == 0 || !l.jumps[0].lost.fullSnapshot() {
+	if len(l.jumps) == 0 || !l.jumps[0].asked.fullSnapshot() {
 		t.Fatalf("setup: the lane keeps no jump of the full snapshot: %v", l.jumps)
 	}
 	f.advance(time.Second)
@@ -265,8 +265,8 @@ func TestFullAgain_JoinedJumpsKeepTheZero(t *testing.T) {
 	if len(l.jumps) != maxJumps {
 		t.Fatalf("%d jumps, want %d", len(l.jumps), maxJumps)
 	}
-	if !l.jumps[0].lost.fullSnapshot() || !l.jumps[0].judged.fullSnapshot() {
-		t.Errorf("the joined jump asks %v and %v, want the zero of the oldest", l.jumps[0].lost, l.jumps[0].judged)
+	if !l.jumps[0].asked.fullSnapshot() || !l.jumps[0].unfinished.fullSnapshot() {
+		t.Errorf("the joined jump asks %v and %v, want the zero of the oldest", l.jumps[0].asked, l.jumps[0].unfinished)
 	}
 }
 

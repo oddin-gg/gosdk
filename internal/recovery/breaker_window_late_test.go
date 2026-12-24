@@ -781,11 +781,11 @@ func TestBreakerWindowLate_UnfinishedRecoveryClampedExactlyToTheWindowStartKeeps
 		t.Fatalf("setup: session 1 did not see the marker: %+v", a)
 	}
 	f.m.failed(tr, tr.active, f.m.mono(), "test", endedTimedOut)
-	if len(l.jumps) != 1 || !l.jumps[0].clamped || !l.jumps[0].from.Equal(old) || !containsTime(l.jumps[0].lost, low) {
+	if len(l.jumps) != 1 || !l.jumps[0].clamped || !l.jumps[0].from.Equal(old) || !containsTime(l.jumps[0].asked, low) {
 		t.Fatalf("the unfinished recovery's jump is %+v, want a clamped one from %s asking %s", l.jumps, fmtTime(old), fmtTime(low))
 	}
 	jumped := l.jumpedBy(f.stamp().mono)
-	if !jumped.set || !jumped.from.Equal(old) || !containsTime(jumped.lost, low) {
+	if !jumped.set || !jumped.from.Equal(old) || !containsTime(jumped.asked, low) {
 		t.Fatalf("jumpedBy returned %+v, want from %s and asked %s", jumped, fmtTime(old), fmtTime(low))
 	}
 	f.advance(time.Second)
@@ -985,10 +985,10 @@ func TestBreakerWindowLate_OnlyTheCompletionAfterTheTakeIsKeptWhenTwoCompleted(t
 			var xAt, yAt time.Duration
 			var sawX, sawY bool
 			for _, j := range l.jumps {
-				if containsTime(j.lost, x) {
+				if containsTime(j.asked, x) {
 					xAt, sawX = j.at, true
 				}
-				if containsTime(j.lost, y) {
+				if containsTime(j.asked, y) {
 					yAt, sawY = j.at, true
 				}
 			}

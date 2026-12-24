@@ -321,7 +321,7 @@ func (m *machine) lateUnknownAtClose(s *session, l *lane, t *track, taken Stamp,
 		return
 	}
 	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(taken.mono)), taken.mono, true)
-	l.lateAsked = l.lateAsked.withAll(jumped.judged)
+	l.lateAsked = l.lateAsked.withAll(jumped.unfinished)
 	l.repeat = l.repeat.earlier(jumped.repeat)
 }
 
@@ -363,7 +363,7 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 	// replay may have been dropped while the lane was late, and the first delivery taken after
 	// it keeps its start if late (jumpedBy). The jumps after the take (a delivery held until
 	// the session settled, judged after a completion it did not wait behind) are the other
-	// starts the late start keeps (lateHeldAsked). Their judged starts are kept whatever their
+	// starts the late start keeps (lateHeldStarts). Their unfinished starts are kept whatever their
 	// relation to the late start: the completion handled after the take may have asked from
 	// before the lane's checkpoint, and the queue may have lost its replay with the rest. They
 	// join the bounded set (lateAsked, maxStarts): a retained pre-take start can fill it and
@@ -375,12 +375,12 @@ func (m *machine) judge(s *session, l *lane, t *track, age, at time.Duration, ju
 	m.lateFound(t, s, l, jumped.startOf(l.checkpointAt(at)), at, genuine)
 	for _, j := range kept {
 		if j.at > at {
-			l.lateAsked = l.lateAsked.withAll(j.judged)
+			l.lateAsked = l.lateAsked.withAll(j.unfinished)
 			l.repeat = l.repeat.earlier(j.repeat)
 		}
 	}
 	l.jumps = kept
-	l.lateAsked = l.lateAsked.withAll(jumped.judged)
+	l.lateAsked = l.lateAsked.withAll(jumped.unfinished)
 	l.repeat = l.repeat.earlier(jumped.repeat)
 }
 
@@ -420,7 +420,7 @@ func (m *machine) sampleAtClose(f fact) {
 // recovery sent into the renewed backlog could be cut from the queue with it. That gap
 // came of a genuine spell, and the start stays one, with the starts the gap asked for again
 // and its repeat. The start keeps the starts of the recoveries that ended without completing
-// whose messages the queue may hold that it reaches back past (lateHeldAsked), and the earliest
+// whose messages the queue may hold that it reaches back past (lateHeldStarts), and the earliest
 // start to repeat of a completed one: the limit may have dropped those messages with the rest.
 func (m *machine) lateFound(t *track, s *session, l *lane, from time.Time, at time.Duration, genuine bool) {
 	if g := l.gap; g != nil && g.onlyLate && !(t.active != nil && g.seq <= t.active.covers) {
@@ -435,7 +435,7 @@ func (m *machine) lateFound(t *track, s *session, l *lane, from time.Time, at ti
 	} else {
 		l.lateSet, l.lateFrom = true, from
 	}
-	asked, repeat := m.lateHeldAsked(t, s, l, l.lateFrom)
+	asked, repeat := m.lateHeldStarts(t, s, l, l.lateFrom)
 	l.lateAsked = l.lateAsked.withAll(asked)
 	l.repeat = l.repeat.earlier(repeat)
 	l.genuine = l.genuine || genuine

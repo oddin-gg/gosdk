@@ -1086,7 +1086,7 @@ func (m *machine) loseLane(s *session, l *lane, cause statusCause, gen uint64) {
 	// what lies between it and the checkpoint, unless the bounded set is full: past maxStarts
 	// a middle start goes (compacted), so it can cost a skip.
 	for _, j := range l.jumps {
-		asked = asked.withAll(j.lost)
+		asked = asked.withAll(j.asked)
 	}
 	l.gap = m.openGap(l.gap, start, false, cause)
 	l.gap.addAsked(asked)
@@ -1141,7 +1141,7 @@ func (m *machine) dropStart(s *session, l *lane) time.Time {
 // whose replay may cover the producer's gap as well as the lane's, and those whose completion
 // moved the lane's checkpoint while the lane keeps the jump (lane.jumps) and that started
 // after from, the start that reaches back past them. It is for a loss of the queue, which may
-// take with it what a recovery sent, completed or not (jump.lost). A lane keeps a jump until
+// take with it what a recovery sent, completed or not (jump.asked). A lane keeps a jump until
 // it has taken something after it: a quiet lane starts at the checkpoint of its last take, so
 // what its queue held after that take, the replay ahead of the marker included, counts as what
 // a queue length limit or a loss may have dropped. A recovery that asks for them again asks
@@ -1152,7 +1152,7 @@ func (m *machine) dropStart(s *session, l *lane) time.Time {
 func (m *machine) heldAsked(t *track, s *session, l *lane, from time.Time) starts {
 	asked := m.heldCommon(t, s, l)
 	for _, j := range l.jumps {
-		for _, at := range j.lost {
+		for _, at := range j.asked {
 			if at.IsZero() || at.After(from) {
 				asked = asked.with(at)
 			}
@@ -1177,15 +1177,15 @@ func (m *machine) heldCommon(t *track, s *session, l *lane) starts {
 	return asked.withAll(l.owed)
 }
 
-// lateHeldAsked is heldAsked for a lane found late: the starts of the recoveries that ended
-// without completing (jump.judged), which the queue's limit may have dropped, and the
+// lateHeldStarts is heldAsked for a lane found late: the starts of the recoveries that ended
+// without completing (jump.unfinished), which the queue's limit may have dropped, and the
 // earliest start to repeat of a completed one (jump.repeat) after from, from which the next
 // recovery asks once. Both are the starts the lane's late start reaches back past.
-func (m *machine) lateHeldAsked(t *track, s *session, l *lane, from time.Time) (starts, repeatStart) {
+func (m *machine) lateHeldStarts(t *track, s *session, l *lane, from time.Time) (starts, repeatStart) {
 	asked := m.heldCommon(t, s, l)
 	var repeat repeatStart
 	for _, j := range l.jumps {
-		for _, at := range j.judged {
+		for _, at := range j.unfinished {
 			if at.IsZero() || at.After(from) {
 				asked = asked.with(at)
 			}
@@ -1206,10 +1206,10 @@ func (m *machine) laneHeldAsked(t *track, s *session, l *lane, from time.Time) s
 	for _, h := range l.held {
 		for _, j := range l.jumps {
 			if j.at > h.at {
-				asked = asked.withAll(j.lost)
+				asked = asked.withAll(j.asked)
 			}
 		}
-		asked = asked.withAll(h.jumped.lost)
+		asked = asked.withAll(h.jumped.asked)
 	}
 	if l.lateSet {
 		asked = asked.withAll(l.lateAsked)
@@ -1740,6 +1740,15 @@ func (a *active) repeats(r repeatStart) bool {
 	return r.set && !a.after.IsZero() && a.standsFor(r.at)
 }
 
+// settles is repeats for the session: only a recovery asked for with a start to repeat in the
+// session's own gap uses the start up. What a recovery made for another session sent may have
+// gone into this one's backlog, where the queue's limit drops the oldest, so the session keeps
+// the start, late or on time again, unless it lies before where the recovery asked from: it has
+// left the recovery window then.
+func (a *active) settles(s *session, r repeatStart) bool {
+	return a.repeats(r) && (a.repeatedFor[s.id] || r.at.Before(a.after))
+}
+
 // droppedAfterTheEnd leaves the session the gap a drop of the recovery would have left
 // while it was in flight: the recovery ended without reaching it, and it is asked for
 // again from there.
@@ -2161,10 +2170,14 @@ func (m *machine) request(t *track, mono time.Duration) {
 		covers:       m.gapSeq,
 		awaited:      m.awaited(t),
 		seen:         make(map[uuid.UUID]bool),
+		repeatedFor:  make(map[uuid.UUID]bool),
 		heardAt:      mono,
 	}
 	a.earlier = m.earlierThanCheckpoints(t, a)
 	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && l.gap != nil && l.gap.repeat.set {
+			a.repeatedFor[s.id] = true
+		}
 		if l := s.lane(t.id); l != nil && l.gap != nil && l.gap.fromLate && l.gap.seq <= a.covers {
 			// at most one recovery of what lateness may have dropped for each
 			// delayRecoveryEvery from when it is sent, whatever becomes of it
@@ -2701,7 +2714,7 @@ func (m *machine) owesFullSnapshot(t *track) bool {
 			}
 			for _, h := range l.held {
 				for _, j := range l.jumps {
-					if j.at > h.at && j.judged.fullSnapshot() {
+					if j.at > h.at && j.unfinished.fullSnapshot() {
 						return true
 					}
 				}
@@ -3042,8 +3055,8 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		if a.seen[s.id] {
 			// the lane has what the recovery sent: the starts the recovery stands for are
 			// settled, and where it closed a gap the next recovery asks from once. A start to
-			// repeat it asked from, or from before, has been repeated with it
-			if a.repeats(l.repeat) {
+			// repeat goes when the recovery was asked for with it (active.settles)
+			if a.settles(s, l.repeat) {
 				l.repeat = repeatStart{}
 			}
 			var kept starts
@@ -3065,12 +3078,12 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 					l.lateFrom = a.asOf
 				}
 			}
-			// the starts the recovery stands for leave the judged starts of the jumps the
+			// the starts the recovery stands for leave the unfinished starts of the jumps the
 			// lane still keeps, as they leave lateAsked: a zero of a full snapshot that was
 			// given up is not read again when the lane turns quiet after this completion
 			for i := range l.jumps {
 				j := &l.jumps[i]
-				if a.repeats(j.repeat) {
+				if a.settles(s, j.repeat) {
 					j.repeat = repeatStart{}
 				}
 				// a lane that had finished nothing at the given up one is late from no earlier
@@ -3080,7 +3093,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 				}
 				var kept starts
 				changed := false
-				for _, at := range j.judged {
+				for _, at := range j.unfinished {
 					if a.standsFor(at) {
 						changed = true
 						if !at.IsZero() && at.After(a.after) {
@@ -3091,7 +3104,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 					kept = kept.with(at)
 				}
 				if changed {
-					j.judged = kept
+					j.unfinished = kept
 				}
 			}
 			// the snapshot is as of the request, and what came after was in the queue before it.
@@ -3150,7 +3163,11 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 // else the earliest of the starts of the gaps it closed, the producer's, the client's rewind
 // and the lanes', that it covered and that lateness alone did not open. A gap's start is its
 // own, or earlier the earliest timed start it asks for again (gap.asked); its repeat hands on
-// nothing. The gap that lateness opened is left out on purpose, also the first time: each
+// nothing, nor does a start asked for again because a recovery from the repeat ended without
+// completing: a slow session the net resets again and again would ask from it for ever, as the
+// net's recovery before each reset is given up by it.
+//
+// The gap that lateness opened is left out on purpose, also the first time: each
 // longer replay makes a slow session late again, and in a simulation of one, repeating that
 // start once lost more messages than it saved with a queue of 5,000. A gap the recovery was clamped for is repeated from where the recovery asked from
 // when that lies after the gap's start, as what the gap began at was outside the window. A gap
@@ -3172,7 +3189,7 @@ func (m *machine) repeatFor(t *track, a *active) repeatStart {
 			return
 		}
 		at := g.from
-		if earliest, ok := g.asked.earliestTimed(); ok {
+		if earliest, ok := g.asked.earliestTimed(); ok && (!g.repeat.set || earliest.Before(g.repeat.at)) {
 			at = earlierOf(at, earliest)
 		}
 		if clamped && a.after.After(at) {
@@ -3393,9 +3410,9 @@ func (m *machine) settleDeferredZero(t *track, a *active, restore bool, repeat r
 		if g := l.gap; g != nil && g.lateOver == a {
 			if !restore && a.seen[s.id] {
 				g.asked = g.asked.without(a.after)
-				// a start to repeat that the lane brought into the gap has been repeated, as one the
-				// lane still holds (complete); a queue lost since has taken the mark off
-				if a.repeats(g.repeat) {
+				// a start to repeat that the lane brought into the gap goes as one the lane still
+				// holds (complete); a queue lost since has taken the mark off
+				if a.settles(s, g.repeat) {
 					g.repeat = repeatStart{}
 				}
 				g.repeat = g.repeat.earlier(repeat)
@@ -3844,7 +3861,7 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 			for _, h := range l.held {
 				for _, j := range l.jumps {
 					if j.at > h.at {
-						if at, ok := j.judged.earliestTimed(); ok {
+						if at, ok := j.unfinished.earliestTimed(); ok {
 							consider(at)
 						}
 						if j.repeat.set {
@@ -3852,7 +3869,7 @@ func (m *machine) resumePoint(t *track) (time.Time, bool) {
 						}
 					}
 				}
-				if at, ok := h.jumped.judged.earliestTimed(); ok {
+				if at, ok := h.jumped.unfinished.earliestTimed(); ok {
 					consider(at)
 				}
 				if h.jumped.repeat.set {
@@ -5622,7 +5639,7 @@ type lane struct {
 	// lateAsked are where the recoveries asked from whose messages the lane's queue may have
 	// held while it was late, and a queue length limit may have dropped with the rest, that
 	// have not reached the lane: the recoveries the late start reaches back past as it is set
-	// or moved back (lateHeldAsked), those that ended without completing while it is kept
+	// or moved back (lateHeldStarts), those that ended without completing while it is kept
 	// (lateOverRecovery), and those of a gap it takes back. Every gap the late start goes into
 	// takes them (gap.asked); they are cleared with it.
 	lateAsked starts
@@ -5692,10 +5709,10 @@ type heldLate struct {
 const maxHeld = 4
 
 // jump is a checkpoint a completion moved, and when, on the monotonic clock, with where the
-// recovery that completed asked from, split by what became of it: lost is every start the
+// recovery that completed asked from, split by what became of it: asked is every start the
 // recovery asked from, completed or not, which a loss of the queue may take with it
-// (heldAsked); judged are the starts of recoveries that ended without completing, which a
-// late lane keeps (lateHeldAsked); repeat is the start to repeat of a completed recovery, for
+// (heldAsked); unfinished are the starts of recoveries that ended without completing, which a
+// late lane keeps (lateHeldStarts); repeat is the start to repeat of a completed recovery, for
 // one more recovery to ask from. from is the checkpoint the jump moved the lane from, which a
 // completed full snapshot over a lane that had finished nothing says is its asOf; before is
 // the checkpoint the lane had before the completion, which a loss of the queue still starts
@@ -5703,13 +5720,13 @@ const maxHeld = 4
 // began, the window's start and a margin (active.netAfter): what the producer sent between is
 // not recovered, and what the recovery sent is all the lane has of that time.
 type jump struct {
-	at      time.Duration
-	from    time.Time
-	before  time.Time
-	lost    starts
-	judged  starts
-	repeat  repeatStart
-	clamped bool
+	at         time.Duration
+	from       time.Time
+	before     time.Time
+	asked      starts
+	unfinished starts
+	repeat     repeatStart
+	clamped    bool
 }
 
 // maxJumps bounds the jumps a lane keeps while its session settles nothing. Beyond it the
@@ -5720,16 +5737,16 @@ type jump struct {
 // covered.
 const maxJumps = 8
 
-// jump says a completion at at, of a recovery that asked from lost and judged, with repeat as
+// jump says a completion at at, of a recovery that asked from asked and unfinished, with repeat as
 // its start to repeat, moves the lane's checkpoint on from from, the checkpoint the lane had
 // before the completion being before.
-func (l *lane) jump(at time.Duration, lost, judged starts, repeat repeatStart, from, before time.Time, clamped bool) {
-	l.jumps = append(l.jumps, jump{at: at, from: from, before: before, lost: lost, judged: judged, repeat: repeat, clamped: clamped})
+func (l *lane) jump(at time.Duration, asked, unfinished starts, repeat repeatStart, from, before time.Time, clamped bool) {
+	l.jumps = append(l.jumps, jump{at: at, from: from, before: before, asked: asked, unfinished: unfinished, repeat: repeat, clamped: clamped})
 	if len(l.jumps) > maxJumps {
 		l.jumps[1].from = l.jumps[0].from
 		l.jumps[1].before = l.jumps[0].before
-		l.jumps[1].lost = l.jumps[1].lost.withAll(l.jumps[0].lost)
-		l.jumps[1].judged = l.jumps[1].judged.withAll(l.jumps[0].judged)
+		l.jumps[1].asked = l.jumps[1].asked.withAll(l.jumps[0].asked)
+		l.jumps[1].unfinished = l.jumps[1].unfinished.withAll(l.jumps[0].unfinished)
 		l.jumps[1].repeat = l.jumps[1].repeat.earlier(l.jumps[0].repeat)
 		l.jumps[1].clamped = l.jumps[1].clamped || l.jumps[0].clamped
 		l.jumps = slices.Delete(l.jumps, 0, 1)
@@ -5738,18 +5755,18 @@ func (l *lane) jump(at time.Duration, lost, judged starts, repeat repeatStart, f
 
 // priorJumps is what the clamped recoveries whose completions' jumps the lane keeps, and that a
 // delivery was the first take after, say of where it began: where they asked from, and the
-// checkpoint the lane had before them, with the jumps' lost and judged starts and repeat. The
+// checkpoint the lane had before them, with the jumps' asked and unfinished starts and repeat. The
 // replay of such a recovery lay in the queue ahead of the delivery, and a queue length limit
 // may have dropped it with the rest, what it asked from and the clamp left outside the window
 // being all the lane has of that time: a delivery that is late is late from the checkpoint
 // before the completion then, not from the one the completion moved, which would skip the
 // replay.
 type priorJumps struct {
-	set    bool
-	from   time.Time
-	lost   starts
-	judged starts
-	repeat repeatStart
+	set        bool
+	from       time.Time
+	asked      starts
+	unfinished starts
+	repeat     repeatStart
 }
 
 // jumpedBy reads the jumps of the clamped completions handled by the time of a delivery the
@@ -5759,19 +5776,19 @@ type priorJumps struct {
 // checkpoint before a completion had nothing to start from, and the starts of a recovery that
 // were no later than that checkpoint skipped nothing (heldAsked keeps the starts after the
 // checkpoint alike). A recovery that was not clamped started where the gap it covered began:
-// the checkpoint it moved the lane to is the start. The from it sets is over the lost starts;
-// the judged starts and the repeat are taken when they lie after it.
+// the checkpoint it moved the lane to is the start. The from it sets is over the asked starts;
+// the unfinished starts and the repeat are taken when they lie after it.
 func (l *lane) jumpedBy(taken time.Duration) priorJumps {
 	var r priorJumps
 	for _, j := range l.jumps {
 		if !j.clamped || j.at > taken || (l.taken && j.at <= l.lastAt) {
 			continue
 		}
-		for _, at := range j.lost {
+		for _, at := range j.asked {
 			if !at.After(j.from) {
 				continue
 			}
-			r.lost = r.lost.with(at)
+			r.asked = r.asked.with(at)
 			if j.from.IsZero() {
 				continue
 			}
@@ -5781,11 +5798,11 @@ func (l *lane) jumpedBy(taken time.Duration) priorJumps {
 				r.from, r.set = j.from, true
 			}
 		}
-		for _, at := range j.judged {
+		for _, at := range j.unfinished {
 			if !at.After(j.from) {
 				continue
 			}
-			r.judged = r.judged.with(at)
+			r.unfinished = r.unfinished.with(at)
 		}
 		if j.repeat.set && j.repeat.at.After(j.from) {
 			r.repeat = r.repeat.earlier(j.repeat)
@@ -6072,6 +6089,8 @@ type active struct {
 	// seen are the sessions that took the snapshot_complete: what the acceptance and the
 	// deadline go by.
 	seen map[uuid.UUID]bool
+	// repeatedFor are the sessions whose own gap, with a start to repeat, it was asked for.
+	repeatedFor map[uuid.UUID]bool
 	// settled are the sessions that have also settled through it: every message they handed
 	// to their subscription before it is admitted. It completes when every awaited session
 	// has seen it and settled (ready).
