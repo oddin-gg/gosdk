@@ -2380,3 +2380,73 @@ func TestLateCompleted_RecoveryKnowsWhoseStartItRepeats(t *testing.T) {
 	expect(t, a.repeatedFor[sid(1)], true, "repeated for session 1")
 	expect(t, a.repeatedFor[sid(2)], false, "repeated for session 2")
 }
+
+// TestLateCompleted_RepeatThatTimedOutIsNotHandedOnByAnotherGap: the repeat covers a gap of the
+// producer as well and times out, and the retry completes while the session is late. The start was
+// the session's, not the producer's gap's: nothing asks from it again.
+func TestLateCompleted_RepeatThatTimedOutIsNotHandedOnByAnotherGap(t *testing.T) {
+	f, x, req := lanePastARecoveryStart(t)
+	f.live(1, pre, 40*time.Second)
+	f.complete(req, 1, 2)
+	f.close(2)
+	f.advance(time.Second)
+	f.live(1, pre, 0)
+	f.unsubscribed(pre)
+	f.advance(time.Second)
+	f.alive(pre)
+	f.m.tick()
+	repeated := f.lastSnapshot(pre)
+	expect(t, repeated.requestID != req.requestID, true, "setup: a recovery for the producer's gap")
+	expectTime(t, repeated.after, x, "setup: the repeat")
+	expect(t, f.m.byID[pre].gap != nil, true, "setup: the producer's gap")
+	f.accept(repeated)
+	take := func(rounds, since int) bool {
+		for range rounds {
+			f.clock.advance(time.Second)
+			f.alive(pre)
+			f.alive(live)
+			f.live(1, pre, 0)
+			f.m.tick()
+			if f.lastSnapshot(pre).requestID != since {
+				return true
+			}
+		}
+		return false
+	}
+	expect(t, take(20000, repeated.requestID), true, "setup: asked again after the timeout")
+	retry := f.lastSnapshot(pre)
+	expectTime(t, retry.after, x, "setup: the retry")
+	f.live(1, pre, 40*time.Second)
+	f.complete(retry, 1)
+	expect(t, take(300, retry.requestID), true, "asked from the start of the producer's gap")
+	expect(t, f.lastSnapshot(pre).after.After(x), true, "the start moved on")
+}
+
+// TestLateCompleted_GapKeepsOnlyAStartItNeeds: a gap asks again from where a recovery that ended
+// without completing asked from, unless that is before all the gap itself asks for.
+func TestLateCompleted_GapKeepsOnlyAStartItNeeds(t *testing.T) {
+	_, x, _ := lanePastARecoveryStart(t)
+	from := x.Add(time.Minute)
+	a := &active{after: x}
+	full := &active{}
+	for _, tc := range []struct {
+		name string
+		g    gap
+		a    *active
+		want bool
+	}{
+		{"before its own start", gap{from: from}, a, true},
+		{"its own start", gap{from: x}, a, false},
+		{"after its own start, from the window's edge", gap{from: x.Add(-time.Second)}, a, false},
+		{"its start to repeat", gap{from: from, repeat: repeatStart{at: x, set: true}}, a, false},
+		{"before its start to repeat", gap{from: from, repeat: repeatStart{at: x.Add(time.Second), set: true}}, a, true},
+		{"a start it asks for again", gap{from: from, asked: starts(nil).with(x)}, a, false},
+		{"before a start it asks for again", gap{from: from, asked: starts(nil).with(x.Add(time.Second))}, a, true},
+		{"the start before the client's new one", gap{from: from, reseededBy: a}, a, false},
+		{"a full snapshot", gap{from: from}, full, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expect(t, tc.g.askedForAnother(tc.a), tc.want, "asked for another gap")
+		})
+	}
+}

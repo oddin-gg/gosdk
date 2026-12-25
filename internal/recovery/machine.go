@@ -3354,11 +3354,12 @@ func (m *machine) giveUp(t *track, mono time.Duration, reason string, lost bool)
 // askedAgainFrom has the gaps the recovery a covers, the producer's and the lanes', ask for
 // it again from no later than it asked (gap.asked) while that is inside the window: asked for
 // from the window's edge as it is then, a recovery clamped to the window would never ask for
-// what lies between its start and the edge. Before the recovery is ended, and before an alive
+// what lies between its start and the edge. A gap that needs nothing from so early leaves the
+// start to the gap that does (gap.askedForAnother). Before the recovery is ended, and before an alive
 // or the silence opens the producer's gap anew, past what the recovery covers.
 func (m *machine) askedAgainFrom(t *track, a *active) {
 	again := func(g *gap) {
-		if g != nil && (g.seq <= a.covers || g.renumberedFrom == a) {
+		if g != nil && (g.seq <= a.covers || g.renumberedFrom == a) && !g.askedForAnother(a) {
 			g.asked = g.asked.with(a.after)
 		}
 	}
@@ -5890,6 +5891,20 @@ type gap struct {
 	// (reseed): the start is in asked for a retry should the recovery fail, and a completion
 	// takes it off (settleDeferredZero).
 	reseededBy *active
+}
+
+// askedForAnother says the timed recovery a asked from before all the gap itself asks for: another
+// gap had it start there, and asks for that again. Kept here too, the start would be handed on as
+// this gap's (machine.repeatFor) and go from one slow session to the other for ever.
+func (g *gap) askedForAnother(a *active) bool {
+	if a.after.IsZero() || g.reseededBy == a || !a.after.Before(g.from) {
+		return false
+	}
+	if g.repeat.set && !a.after.Before(g.repeat.at) {
+		return false
+	}
+	at, ok := g.asked.earliestTimed()
+	return !ok || a.after.Before(at)
 }
 
 // addAsked has the gap ask again for more, on its own account: a loss of a queue, a lateness, a
