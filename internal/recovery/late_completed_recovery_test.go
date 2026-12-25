@@ -1711,8 +1711,8 @@ func TestLateCompleted_LossOfNewQueueKeepsRepeatOfOldQueue(t *testing.T) {
 // TestLateCompleted_LaneKeepsItsRepeatThroughARecoveryNotItsOwn: a lane that stays late keeps the
 // start to repeat of a completed recovery, on itself and on the completion's jump. The next
 // recovery that completes is the producer's, not one the lane's own gap asked for: the lane
-// keeps the start, as what the recovery sent went into its backlog, unless the start has left
-// the window.
+// keeps the start, as what the recovery sent went into its backlog, or the part of it still
+// inside the window, from where the recovery asked.
 func TestLateCompleted_LaneKeepsItsRepeatThroughARecoveryNotItsOwn(t *testing.T) {
 	const fullSnapshotInstead = time.Duration(-1)
 	for _, tc := range []struct {
@@ -1720,15 +1720,15 @@ func TestLateCompleted_LaneKeepsItsRepeatThroughARecoveryNotItsOwn(t *testing.T)
 		offset   time.Duration
 		edge     time.Duration // the start of the window it judged, from x; 0 for a recovery not clamped to it
 		complete bool
-		kept     bool
+		want     time.Duration // the start to repeat the lane has left, from x
 	}{
-		{"asked from before it, for another gap", -10 * time.Second, 0, true, true},
-		{"asked from it, for another gap", 0, 0, true, true},
-		{"asked from after it", 10 * time.Second, 0, true, true},
-		{"asked from the edge of a window it was before", 10 * time.Second, 5 * time.Second, true, false},
-		{"asked from the edge of a window it was in", 10 * time.Second, -5 * time.Second, true, true},
-		{"a full snapshot", fullSnapshotInstead, 0, true, true},
-		{"given up", 0, 0, false, true},
+		{"asked from before it, for another gap", -10 * time.Second, 0, true, 0},
+		{"asked from it, for another gap", 0, 0, true, 0},
+		{"asked from after it", 10 * time.Second, 0, true, 0},
+		{"asked from the edge of a window it was before", 10 * time.Second, 5 * time.Second, true, 10 * time.Second},
+		{"asked from the edge of a window it was in", 10 * time.Second, -5 * time.Second, true, 0},
+		{"a full snapshot", fullSnapshotInstead, 0, true, 0},
+		{"given up", 0, 0, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, x, req := lanePastARecoveryStart(t)
@@ -1760,8 +1760,9 @@ func TestLateCompleted_LaneKeepsItsRepeatThroughARecoveryNotItsOwn(t *testing.T)
 			} else {
 				f.m.giveUp(f.m.byID[pre], f.m.mono(), "test", false)
 			}
-			expect(t, l.repeat.set && l.repeat.at.Equal(x), tc.kept, "the lane still has the start to repeat")
-			expect(t, l.jumps[0].repeat.set, tc.kept, "the jump still has the start to repeat")
+			expect(t, l.repeat.set && l.jumps[0].repeat.set, true, "the lane and the jump still have a start to repeat")
+			expectTime(t, l.repeat.at, x.Add(tc.want), "the lane's start to repeat")
+			expectTime(t, l.jumps[0].repeat.at, x.Add(tc.want), "the jump's start to repeat")
 		})
 	}
 }
@@ -2447,6 +2448,156 @@ func TestLateCompleted_GapKeepsOnlyAStartItNeeds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expect(t, tc.g.askedForAnother(tc.a), tc.want, "asked for another gap")
+		})
+	}
+}
+
+// TestLateCompleted_StartThatLeftTheWindowIsRepeatedFromTheEdge: the producer sends no alive for
+// longer than its window, so the gap is recovered from the window's edge. Two sessions are late
+// at its completion, and the start both have to repeat leaves the window a moment later. The
+// recovery session 2 repeats it with completes while session 1 is still late, or once it is on
+// time again. Session 1 asks once for the part still inside the window, not from its own late
+// start.
+func TestLateCompleted_StartThatLeftTheWindowIsRepeatedFromTheEdge(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ages []time.Duration // of what session 1 takes during session 2's recovery
+	}{
+		{"late at the completion", []time.Duration{40 * time.Second}},
+		{"on time just before it", []time.Duration{40 * time.Second, 0}},
+		{"on time, late and on time before it", []time.Duration{0, 40 * time.Second, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := windowFeed(t, 10, 1, 2)
+			for range 12 * 60 {
+				f.advance(time.Second)
+				f.alive(live)
+				f.live(1, pre, 0)
+				f.live(2, pre, 0)
+			}
+			f.alive(pre)
+			f.advance(10 * time.Millisecond)
+			first := f.lastSnapshot(pre)
+			expect(t, first.after.After(lowOf(f, pre)), true, "setup: the recovery asks from inside the window")
+			expect(t, first.after.Sub(lowOf(f, pre)) <= time.Minute, true, "setup: the recovery asks from the window's edge")
+			take := func(age1, age2 time.Duration) {
+				f.advance(time.Second)
+				f.alive(pre)
+				f.alive(live)
+				f.live(1, pre, age1)
+				f.live(2, pre, age2)
+				f.m.tick()
+			}
+			take(40*time.Second, 40*time.Second)
+			f.complete(first, 1, 2)
+			for _, n := range []int{1, 2} {
+				l := laneOf(f, n, pre)
+				expect(t, l.lateSet && l.lateFrom.After(first.after.Add(5*time.Minute)), true, "setup: late from after the outage")
+				expectTime(t, l.repeat.at, first.after, "setup: the start to repeat")
+			}
+			for range 120 {
+				take(40*time.Second, 40*time.Second)
+			}
+			expect(t, lowOf(f, pre).After(first.after), true, "setup: the start to repeat has left the window")
+			take(40*time.Second, 0)
+			f.unsubscribed(pre)
+			f.advance(10 * time.Millisecond)
+			second := f.lastSnapshot(pre)
+			expect(t, second.requestID != first.requestID, true, "setup: session 2 repeats the start")
+			expect(t, second.after.Sub(lowOf(f, pre)) <= time.Minute, true, "setup: from the window's edge")
+			for _, age := range tc.ages {
+				take(age, 0)
+			}
+			f.complete(second, 1, 2)
+			var asked []time.Time
+			last := second
+			for range 300 {
+				take(0, 0)
+				if next := f.lastSnapshot(pre); next.requestID != last.requestID {
+					last = next
+					asked = append(asked, next.after)
+					// asked from where session 2's recovery did, or from the edge once that has left
+					edge := lowOf(f, pre).Add(time.Minute)
+					if len(asked) == 1 && next.after.After(second.after) && next.after.After(edge) {
+						t.Fatalf("session 1 asks from %s, want no later than %s or the window's edge %s",
+							fmtTime(next.after), fmtTime(second.after), fmtTime(edge))
+					}
+					f.complete(next, 1, 2)
+				}
+			}
+			expect(t, len(asked), 1, "recoveries for session 1")
+		})
+	}
+}
+
+// TestLateCompleted_GivenUpRecoveryCappedAtTheProducersClockIsAskedAgain: the producer's clock
+// steps back behind the session's checkpoint, so the recovery of a lost queue asks from the
+// producer's now, before the checkpoint. It is given up or times out: the next one asks from no
+// later, not from the checkpoint the clock has passed again.
+func TestLateCompleted_GivenUpRecoveryCappedAtTheProducersClockIsAskedAgain(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		t.Run(map[bool]string{false: "given up", true: "timed out"}[timeout], func(t *testing.T) {
+			f := windowFeed(t, 60, 1)
+			f.live(1, pre, 0)
+			checkpoint := laneOf(f, 1, pre).checkpoint
+			behind := func() {
+				at := f.now().Add(-30 * time.Second)
+				f.m.alive(pre, at, at, f.stamp(), true)
+			}
+			f.advance(time.Second)
+			behind()
+			before := f.lastSnapshot(pre)
+			f.lost(1)
+			f.reopened(1)
+			behind()
+			f.advance(10 * time.Millisecond)
+			capped := f.lastSnapshot(pre)
+			expect(t, capped.requestID != before.requestID, true, "setup: a recovery of the lost queue")
+			expect(t, capped.after.Before(checkpoint), true, "setup: it asks from the producer's now, before the checkpoint")
+			f.accept(capped)
+			if !timeout {
+				f.advance(time.Minute)
+				f.m.giveUp(f.m.byID[pre], f.m.mono(), "test", false)
+			}
+			for i := 0; i < 1500 && f.lastSnapshot(pre).requestID == capped.requestID; i++ {
+				f.advance(time.Second)
+				behind()
+			}
+			retry := f.lastSnapshot(pre)
+			expect(t, retry.requestID != capped.requestID, true, "asked again")
+			expectTime(t, retry.after, capped.after, "the next recovery's start")
+		})
+	}
+}
+
+// TestLateCompleted_GapThatTookALateStartKeepsWhatIsLeftToRepeat: a gap opened by an enable took
+// the start to repeat of a late lane while a recovery was in flight. The completion leaves it the
+// start, or the part still inside the window, unless the recovery was asked for with it.
+func TestLateCompleted_GapThatTookALateStartKeepsWhatIsLeftToRepeat(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		own   bool
+		after time.Duration // where the recovery asked from, from x
+		left  bool
+	}{
+		{"its own recovery", true, 0, false},
+		{"its own recovery, from the window's edge", true, 10 * time.Second, false},
+		{"another session's recovery", false, 0, true},
+		{"another session's recovery, from the window's edge", false, 10 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, x, _ := lanePastARecoveryStart(t)
+			tr, l := f.m.byID[pre], laneOf(f, 1, pre)
+			a := tr.active
+			a.after = x.Add(tc.after)
+			a.beforeWindow, a.netAfter = true, a.after
+			a.seen[sid(1)], a.repeatedFor[sid(1)] = true, tc.own
+			l.gap = &gap{from: x.Add(time.Minute), asked: starts{a.after}, repeat: repeatStart{at: x, set: true}, lateOver: a}
+			f.m.settleDeferredZero(tr, a, false, repeatStart{})
+			expect(t, l.gap.repeat.set, tc.left, "the gap has a start to repeat")
+			if tc.left {
+				expectTime(t, l.gap.repeat.at, a.after, "the gap's start to repeat")
+			}
 		})
 	}
 }

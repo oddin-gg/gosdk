@@ -1740,13 +1740,23 @@ func (a *active) repeats(r repeatStart) bool {
 	return r.set && !a.after.IsZero() && a.standsFor(r.at)
 }
 
-// settles is repeats for the session: only a recovery asked for with a start to repeat in the
-// session's own gap uses the start up. What a recovery made for another session sent may have
-// gone into this one's backlog, where the queue's limit drops the oldest, so the session keeps
-// the start, late or on time again, unless it lies before where the recovery asked from: it has
-// left the recovery window then.
-func (a *active) settles(s *session, r repeatStart) bool {
-	return a.repeats(r) && (a.repeatedFor[s.id] || r.at.Before(a.after))
+// leftToRepeat is what of the start to repeat r the session still has to ask for once the
+// recovery completed for it. Only a recovery asked for with a start to repeat in the session's
+// own gap uses the start up. What a recovery made for another session sent may have gone into
+// this one's backlog, where the queue's limit drops the oldest, so the session keeps the start,
+// late or on time again. A start before where the recovery asked from has left the recovery
+// window: the session keeps the part still inside it, from where the recovery asked.
+func (a *active) leftToRepeat(s *session, r repeatStart) repeatStart {
+	switch {
+	case !a.repeats(r):
+		return r
+	case a.repeatedFor[s.id]:
+		return repeatStart{}
+	case r.at.Before(a.after):
+		return repeatStart{at: a.after, set: true}
+	default:
+		return r
+	}
 }
 
 // droppedAfterTheEnd leaves the session the gap a drop of the recovery would have left
@@ -2155,6 +2165,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 	now := m.clock.Now()
 	gapStart := m.oldestGap(t)
 	after, judged, beforeWindow := m.afterClamp(t, gapStart)
+	effective := m.oldestAskedGap(t, gapStart)
 	requestID := m.newRequestID()
 	a := &active{
 		requestID:    requestID,
@@ -2162,6 +2173,7 @@ func (m *machine) request(t *track, mono time.Duration) {
 		from:         gapStart,
 		netAfter:     judged,
 		beforeWindow: beforeWindow,
+		capped:       after.Before(effective),
 		issuedWall:   now.wall,
 		issuedMono:   mono,
 		seq:          m.nextSeq(),
@@ -2195,7 +2207,6 @@ func (m *machine) request(t *track, mono time.Duration) {
 		m.counters.reissued++
 	}
 	m.log.Infof("Recovery %d of producer %d %s", requestID, t.id, fromWhere(after))
-	effective := m.oldestAskedGap(t, gapStart)
 	if after.After(gapStart) || beforeWindow {
 		m.clamped(t, requestID, effective, judged, after)
 	}
@@ -3055,10 +3066,8 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 		if a.seen[s.id] {
 			// the lane has what the recovery sent: the starts the recovery stands for are
 			// settled, and where it closed a gap the next recovery asks from once. A start to
-			// repeat goes when the recovery was asked for with it (active.settles)
-			if a.settles(s, l.repeat) {
-				l.repeat = repeatStart{}
-			}
+			// repeat goes when the recovery was asked for with it (active.leftToRepeat)
+			l.repeat = a.leftToRepeat(s, l.repeat)
 			var kept starts
 			for _, at := range l.lateAsked {
 				if a.standsFor(at) {
@@ -3083,9 +3092,7 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 			// given up is not read again when the lane turns quiet after this completion
 			for i := range l.jumps {
 				j := &l.jumps[i]
-				if a.settles(s, j.repeat) {
-					j.repeat = repeatStart{}
-				}
+				j.repeat = a.leftToRepeat(s, j.repeat)
 				// a lane that had finished nothing at the given up one is late from no earlier
 				// than the snapshot that completed, as lateFrom above
 				if a.after.IsZero() && j.from.IsZero() {
@@ -3413,10 +3420,7 @@ func (m *machine) settleDeferredZero(t *track, a *active, restore bool, repeat r
 				g.asked = g.asked.without(a.after)
 				// a start to repeat that the lane brought into the gap goes as one the lane still
 				// holds (complete); a queue lost since has taken the mark off
-				if a.settles(s, g.repeat) {
-					g.repeat = repeatStart{}
-				}
-				g.repeat = g.repeat.earlier(repeat)
+				g.repeat = a.leftToRepeat(s, g.repeat).earlier(repeat)
 			}
 			g.lateOver = nil
 		}
@@ -5647,7 +5651,7 @@ type lane struct {
 	// repeat is where a recovery that completed while the lane was late closed a gap from, for
 	// one more recovery to ask from; set only while lateSet. It is never merged into lateFrom
 	// or lateAsked: a completed recovery is not repeated again after the one that asks from it
-	// for this session (active.settles).
+	// for this session (active.leftToRepeat).
 	repeat repeatStart
 	// missedFull says the session opened while a full snapshot of the producer was in flight
 	// that did not wait for it: it never sees that snapshot, and what it misses of it, state
@@ -5896,10 +5900,11 @@ type gap struct {
 }
 
 // askedForAnother says the timed recovery a asked from before all the gap itself asks for, so
-// it started there for another gap, which asks for that again. Kept here too, the start would be handed on as
-// this gap's (machine.repeatFor) and go from one slow session to the other for ever.
+// it started there for another gap, which asks for that again. Kept here too, the start would be
+// handed on as this gap's (machine.repeatFor) and go from one slow session to the other for ever.
+// A capped recovery (active.capped) started before every gap, so it says nothing of the kind.
 func (g *gap) askedForAnother(a *active) bool {
-	if a.after.IsZero() || g.reseededBy == a || !a.after.Before(g.from) {
+	if a.after.IsZero() || a.capped || g.reseededBy == a || !a.after.Before(g.from) {
 		return false
 	}
 	if g.repeat.set && !a.after.Before(g.repeat.at) {
@@ -6080,6 +6085,9 @@ type active struct {
 	// the window's edge (netAfter), even when the start it asks from equals the window's
 	// start (earliestInWindow): reachedBy retires the timed starts before netAfter then.
 	beforeWindow bool
+	// capped says a timed recovery's effective start lay in the producer's future, so it asked
+	// from the producer's now instead (machine.capped), before every gap it was asked for.
+	capped bool
 	// issuedWall is when it was asked for by the SDK's wall clock: what the
 	// recovery info publishes; issuedMono, on the monotonic clock: what its
 	// deadlines count from.

@@ -1142,10 +1142,12 @@ queue's, the net's, and back from a gap it takes back), with its repeat (`lane.r
 completion keeps its start in `lane.lateAsked` only for a lane that did not see its marker
 (`complete`); for a lane that did, it settles the starts it stands for and hands it a start
 to repeat when it was a timed recovery. A start to repeat it settles only when the recovery
-was asked for with one in the lane's own gap, or the start has left the window
-(`active.settles`): what a recovery made for another session sent may have been dropped from
-this one's backlog. A recovery that ends without completing leaves its start with the gaps
-that need it, not with one that asks for nothing so early (`gap.askedForAnother`). A start the lane did not need costs a repeat, unless
+was asked for with one in the lane's own gap (`active.leftToRepeat`): what a recovery made for
+another session sent may have been dropped from this one's backlog. A start that has left the
+window then moves to where that recovery asked from, so the part still inside is asked for. A
+recovery that ends without completing leaves its start with the gaps that need it, not with one
+that asks for nothing so early (`gap.askedForAnother`), and with all of them when it was capped
+at the producer's now (`active.capped`), before every gap. A start the lane did not need costs a repeat, unless
 the bounded set is full: past `maxStarts` a middle start goes (`compacted`), so it can cost
 a skip.
 A start within the delay of an alive delayed in transit of the window's true start goes
