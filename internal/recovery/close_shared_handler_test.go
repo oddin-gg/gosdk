@@ -285,5 +285,5 @@ func TestSampleAtClose_DeliveryOfAStaleOffsetKeepsTheStartsTheJumpAsked(t *testi
 	f.m.beginClosing()
 	f.m.sampleAtClose(factProcessed{gen: f.gen(1), session: sid(1), producer: live, generatedAt: f.now(), taken: f.stamp()})
 	expect(t, l.lateSet, true, "late start of a delivery of unknown age")
-	expect(t, len(l.lateAsked) > 0, true, "the start the jump asked from is kept")
+	expect(t, l.repeat.set, true, "the start the jump asked from is kept")
 }

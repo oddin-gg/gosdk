@@ -2049,15 +2049,19 @@ func TestDisabledPeriod_AnEnableKeepsTheEarlierLateStartOfAGapThatAlreadyJoinedO
 func TestDisabledPeriod_AnEnableClearsWhatTheLateStartAsked(t *testing.T) {
 	f, clamped := clampedThenQuiet(t)
 	l := laneOf(f, 1, live)
-	expect(t, len(l.lateAsked) > 0, true, "the late start asked something")
+	expect(t, l.repeat.set, true, "the late start repeats something")
+	undelivered := l.repeat.at.Add(time.Second)
+	l.lateAsked = starts(nil).with(undelivered)
 	f.cat.setDisabled(live, true)
 	f.advance(time.Second)
 	f.withAlivesOf(10*time.Second, pre)
 	f.cat.setDisabled(live, false)
 	f.advance(time.Second)
 	expect(t, len(l.lateAsked), 0, "what the late start asked is cleared")
-	expect(t, len(l.gap.asked) > 0, true, "the gap took it")
-	expectTime(t, l.gap.asked[0], clamped.after, "from where the clamped recovery asked")
+	expect(t, l.repeat.set, false, "what the late start repeated is cleared")
+	expect(t, l.gap.repeat.set, true, "the gap took it")
+	expectTime(t, l.gap.repeat.at, clamped.after, "from where the clamped recovery asked")
+	expect(t, slices.Contains(l.gap.asked, undelivered), true, "the gap took the start that did not reach the session")
 }
 
 // The live producer's clock runs ten seconds behind the SDK's. The client disables it two seconds

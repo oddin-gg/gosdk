@@ -512,13 +512,17 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   whose closure is queued, removed before the settled close judges it; and
   replacement-queue samples handled before the loss of the previous queue, when both are
   queued at close. A late delivery taken while a timed recovery is in flight and handled
-  after the recovery completed keeps the recovery's start, and so does the first delivery
-  taken after a clamped completion if it is late, for a start after the subscription's
-  checkpoint at the completion (an earlier one is behind what it already has): the resume
-  point and the recovery that follows ask from no later than it, unless the bounded set of
-  retained starts is full: compaction can then evict a start still inside the window, and
-  the retry can start later, within the edge margin. Not covered: an on-time
-  alive reported while that late delivery still waits for its settlement drops the kept
+  after the recovery completed keeps the recovery's start to repeat once, and so does the
+  first delivery taken after a clamped completion if it is late, for a start after the
+  subscription's checkpoint at the completion (an earlier one is behind what it already
+  has): the resume point and the recovery that follows ask from no later than it, and the
+  starts move on after that recovery (one made for another subscription leaves it in place).
+  That start to repeat is kept apart from the bounded
+  set of retained starts, so compaction cannot evict it; the start of a recovery that did
+  not reach the subscription stays in that set, where compaction can evict a start still
+  inside the window, and the retry can start later, within the edge margin.
+  Not covered: an on-time alive reported while that late delivery still waits for its
+  settlement drops the kept
   start. At `Close` a delivery whose age is unknown because the
   producer's clock offset is stale is counted late all the same (`lateUnknownAtClose`), but
   it does not keep the start of a recovery completed after its take: the published point
@@ -942,8 +946,17 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   it. Once it is on time again after a genuine lateness it asks for a
   recovery from there, which repeats what a broker queue length limit may have
   dropped meanwhile, and the producer stays down, with the same reason, until that
-  recovery completes; the status then says it is no longer delayed. A producer is asked for
-  such a recovery at most once every three times `WithMaxInactivity` (60 seconds by
+  recovery completes; the status then says it is no longer delayed. That recovery is not
+  repeated once it has completed: when the subscription falls behind again while it takes
+  what the recovery sends, what the length limit drops of it stays missing. A subscription that
+  is on time again while a recovery in flight covers its open gap keeps its late start
+  until that recovery ends, and then asks. A full snapshot that completed is not repeated
+  because a subscription was late: the subscription asks from where it was late, or from
+  the snapshot's own time when it had nothing finished before it. State older than the
+  late start that the queue's length limit dropped from the snapshot stays missing until
+  the next full snapshot; in exchange the producer comes up once the recovery of the late
+  start completes, rather than staying down for another full snapshot. A producer is asked
+  for such a recovery at most once every three times `WithMaxInactivity` (60 seconds by
   default), whatever became of the last: a subscription that is on time again sooner
   keeps where it was late from, the producer stays down for the processing delay, and
   it asks when the time is up, a refused one included: the next waits for the same time;
@@ -961,8 +974,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   subscription took, in the order it took it, decides: a request, its answer, its
   snapshot_complete and its end play no part, so a request that delivered nothing
   excuses nothing, and a silence is genuine whether or not a request is awaited; but
-  the first delivery taken after a clamped completion keeps that completion's start if
-  it is late (`jumpedBy`). An
+  the first delivery taken after a clamped completion keeps that completion's start to
+  repeat once if it is late (`jumpedBy`). An
   alive the subscription took while a message it handed to the client had not settled is
   judged once that message is reported, and keeps the producer down for the delay until
   then. Every possible start, genuine or not, and such an alive not judged yet lower the

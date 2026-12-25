@@ -188,12 +188,12 @@ func TestBreakerWindowLate_CompletionClampedExactlyToTheWindowStartKeepsItsStart
 	}
 	req := f.lastSnapshot(live)
 	f.complete(req, 1)
-	if len(l.jumps) != 1 || !l.jumps[0].clamped || !l.jumps[0].from.Equal(old) || !containsTime(l.jumps[0].asked, low) {
-		t.Fatalf("the completion's jump is %+v, want a clamped one from %s asking %s", l.jumps, fmtTime(old), fmtTime(low))
+	if len(l.jumps) != 1 || !l.jumps[0].clamped || !l.jumps[0].from.Equal(old) || !l.jumps[0].repeat.set || !l.jumps[0].repeat.at.Equal(low) {
+		t.Fatalf("the completion's jump is %+v, want a clamped one from %s repeating %s", l.jumps, fmtTime(old), fmtTime(low))
 	}
 	jumped := l.jumpedBy(f.stamp().mono)
-	if !jumped.set || !jumped.from.Equal(old) || !containsTime(jumped.asked, low) {
-		t.Fatalf("jumpedBy returned %+v, want from %s and asked %s", jumped, fmtTime(old), fmtTime(low))
+	if !jumped.set || !jumped.from.Equal(old) || !jumped.repeat.set || !jumped.repeat.at.Equal(low) {
+		t.Fatalf("jumpedBy returned %+v, want from %s and repeat %s", jumped, fmtTime(old), fmtTime(low))
 	}
 	f.advance(time.Second)
 	f.live(1, live, 25*time.Second)
@@ -203,8 +203,8 @@ func TestBreakerWindowLate_CompletionClampedExactlyToTheWindowStartKeepsItsStart
 	if l.lateFrom.After(low) {
 		t.Errorf("the late start is %s, past the completion's start %s", fmtTime(l.lateFrom), fmtTime(low))
 	}
-	if !containsTime(l.lateAsked, low) {
-		t.Errorf("the late start's asked starts %v miss the completion's start %s", l.lateAsked, fmtTime(low))
+	if !l.repeat.set || !l.repeat.at.Equal(low) {
+		t.Errorf("the late start's repeat %+v misses the completion's start %s", l.repeat, fmtTime(low))
 	}
 	point, ok := f.resume(live)
 	if !ok {

@@ -56,7 +56,7 @@ func TestLate_ALateDeliveryTakenDuringARecoveryKeepsItsStartAfterCompletion(t *t
 	expect(t, l.lateSet, false, "setup: the lane is not late yet")
 	f.m.processed(sid(1), f.gen(1), pre, at, at, taken, 0)
 	expect(t, l.lateSet, true, "the delivery is late")
-	expect(t, slices.Contains(l.lateAsked, x), true, "the late start keeps the recovery's start")
+	expect(t, l.repeat.set && l.repeat.at.Equal(x), true, "the late start keeps the recovery's start to repeat")
 	point, ok := f.resume(pre)
 	expect(t, ok, true, "a point is published")
 	expect(t, point.After(x), false, "the point is no later than the recovery's start")

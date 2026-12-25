@@ -910,7 +910,7 @@ func TestNet_RewindInsideTheWindowMarginIsAskedButNotResetAndALaterEpisodeAsksFr
 	// window, so the net's recovery asks from the window's edge and the reset, which would
 	// drop what no request can repeat, is not made
 	l := f.m.session(sid(1)).lane(pre)
-	expect(t, l.lateSet && len(l.lateAsked) == 1 && l.lateAsked[0].Equal(rewind), true, "the late lane owes the rewind's start")
+	expect(t, l.lateSet && l.repeat.set && l.repeat.at.Equal(rewind), true, "the late lane repeats the rewind's start")
 	f.runFor(5 * time.Minute)
 	before = f.calls()
 	f.stale(1, 3*time.Minute, 5*time.Minute, f.untilAsked(before))
