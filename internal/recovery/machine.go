@@ -3163,8 +3163,8 @@ func (m *machine) complete(t *track, a *active, mono time.Duration) {
 // else the earliest of the starts of the gaps it closed, the producer's, the client's rewind
 // and the lanes', that it covered and that lateness alone did not open. A gap's start is its
 // own, or earlier the earliest timed start it asks for again (gap.asked); its repeat hands on
-// nothing, nor does a start asked for again because a recovery from the repeat ended without
-// completing: a slow session the net resets again and again would ask from it for ever, as the
+// nothing, nor does a start asked for again that is no earlier than the repeat, as a recovery
+// from the repeat that ended without completing leaves one: a slow session the net resets again and again would ask from it for ever, as the
 // net's recovery before each reset is given up by it.
 //
 // The gap that lateness opened is left out on purpose, also the first time: each
@@ -3436,7 +3436,7 @@ const (
 // ahead of the marker may be lost to a delivery the lane took meanwhile and has not handled
 // yet (a held late alive, a queued sample), whichever way the recovery ended. The checkpoint
 // stays where it is, since nothing says the replay arrived; the jump keeps the start asked (a
-// zero for a full snapshot) as both lost and judged, and no repeat, and the settle forgets it
+// zero for a full snapshot) as both asked and unfinished, and no repeat, and the settle forgets it
 // as it forgets a completion's. The lanes that did not see the marker are covered by the
 // recovery's record of what it did not deliver (ended.undelivered).
 func (m *machine) jumpOverUnfinished(t *track, a *active, mono time.Duration) {
@@ -5646,7 +5646,8 @@ type lane struct {
 	lateAsked starts
 	// repeat is where a recovery that completed while the lane was late closed a gap from, for
 	// one more recovery to ask from; set only while lateSet. It is never merged into lateFrom
-	// or lateAsked: a completed recovery is not repeated again after the one that asks from it.
+	// or lateAsked: a completed recovery is not repeated again after the one that asks from it
+	// for this session (active.settles).
 	repeat repeatStart
 	// missedFull says the session opened while a full snapshot of the producer was in flight
 	// that did not wait for it: it never sees that snapshot, and what it misses of it, state
@@ -5709,7 +5710,8 @@ type heldLate struct {
 // at once, as if nothing it waited behind was replayed: one recovery more at most.
 const maxHeld = 4
 
-// jump is a checkpoint a completion moved, and when, on the monotonic clock, with where the
+// jump is a checkpoint a completion moved, or left where it was when the recovery ended without
+// completing (jumpOverUnfinished), and when, on the monotonic clock, with where the
 // recovery that completed asked from, split by what became of it: asked is every start the
 // recovery asked from, completed or not, which a loss of the queue may take with it
 // (heldAsked); unfinished are the starts of recoveries that ended without completing, which a
@@ -5893,8 +5895,8 @@ type gap struct {
 	reseededBy *active
 }
 
-// askedForAnother says the timed recovery a asked from before all the gap itself asks for: another
-// gap had it start there, and asks for that again. Kept here too, the start would be handed on as
+// askedForAnother says the timed recovery a asked from before all the gap itself asks for, so
+// it started there for another gap, which asks for that again. Kept here too, the start would be handed on as
 // this gap's (machine.repeatFor) and go from one slow session to the other for ever.
 func (g *gap) askedForAnother(a *active) bool {
 	if a.after.IsZero() || g.reseededBy == a || !a.after.Before(g.from) {

@@ -2114,11 +2114,11 @@ func TestLateCompleted_JudgeKeepsJudgedStartOfUnfinishedRecovery(t *testing.T) {
 	expect(t, next.after.After(x), false, "the next request asks from no later than the judged start")
 }
 
-// TestLateCompleted_CompletionSettlesTheJudgedStartsOfEarlierJumps: the lane keeps the jump of
+// TestLateCompleted_CompletionSettlesTheUnfinishedStartsOfEarlierJumps: the lane keeps the jump of
 // a recovery from x that was given up after its marker. The completion of the next recovery
 // settles that start when it asked from no later than x, leaves it to repeat when it asked from
 // before x, and keeps it as judged when it asked from after x.
-func TestLateCompleted_CompletionSettlesTheJudgedStartsOfEarlierJumps(t *testing.T) {
+func TestLateCompleted_CompletionSettlesTheUnfinishedStartsOfEarlierJumps(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		offset         time.Duration

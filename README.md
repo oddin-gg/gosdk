@@ -516,7 +516,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   first delivery taken after a clamped completion if it is late, for a start after the
   subscription's checkpoint at the completion (an earlier one is behind what it already
   has): the resume point and the recovery that follows ask from no later than it, and the
-  starts move on after that recovery. That start to repeat is kept apart from the bounded
+  starts move on after that recovery (one made for another subscription leaves it in place).
+  That start to repeat is kept apart from the bounded
   set of retained starts, so compaction cannot evict it; the start of a recovery that did
   not reach the subscription stays in that set, where compaction can evict a start still
   inside the window, and the retry can start later, within the edge margin.
@@ -946,8 +947,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   recovery from there, which repeats what a broker queue length limit may have
   dropped meanwhile, and the producer stays down, with the same reason, until that
   recovery completes; the status then says it is no longer delayed. That recovery is not
-  repeated: when the subscription falls behind again while it takes what the recovery sends,
-  what the length limit drops of it stays missing. A subscription that
+  repeated once it has completed: when the subscription falls behind again while it takes
+  what the recovery sends, what the length limit drops of it stays missing. A subscription that
   is on time again while a recovery in flight covers its open gap keeps its late start
   until that recovery ends, and then asks. A full snapshot that completed is not repeated
   because a subscription was late: the subscription asks from where it was late, or from

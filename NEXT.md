@@ -1131,9 +1131,9 @@ start, not a member of the bounded set, so compaction cannot evict it. The start
 may hold (`machine.heldAsked`) are those of the recovery in flight, of the recoveries that
 ended without reaching the session (`ended.undelivered`), of what the lane still owes
 (`lane.owed`), and of every completion whose jump the lane keeps and that the start reaches
-back past (`jump.lost`). A lane found late keeps the starts of the recoveries that ended
-without completing whose jump it keeps (`jump.judged`) and the earliest start to repeat of
-a completed one (`jump.repeat`, `machine.lateHeldAsked`). A dropped recovery's gap takes
+back past (`jump.asked`). A lane found late keeps the starts of the recoveries that ended
+without completing whose jump it keeps (`jump.unfinished`) and the earliest start to repeat of
+a completed one (`jump.repeat`, `machine.lateHeldStarts`). A dropped recovery's gap takes
 its start (`retryWhatWasDropped`); a lost queue's gap the starts the lane may hold and the
 late start's; a late start (`lane.lateAsked`) the starts the lane may hold as it is set or
 moved back, and the start of every recovery that ends without completing while it is kept
@@ -1141,7 +1141,11 @@ moved back, and the start of every recovery that ends without completing while i
 queue's, the net's, and back from a gap it takes back), with its repeat (`lane.repeat`). A
 completion keeps its start in `lane.lateAsked` only for a lane that did not see its marker
 (`complete`); for a lane that did, it settles the starts it stands for and hands it a start
-to repeat when it was a timed recovery. A start the lane did not need costs a repeat, unless
+to repeat when it was a timed recovery. A start to repeat it settles only when the recovery
+was asked for with one in the lane's own gap, or the start has left the window
+(`active.settles`): what a recovery made for another session sent may have been dropped from
+this one's backlog. A recovery that ends without completing leaves its start with the gaps
+that need it, not with one that asks for nothing so early (`gap.askedForAnother`). A start the lane did not need costs a repeat, unless
 the bounded set is full: past `maxStarts` a middle start goes (`compacted`), so it can cost
 a skip.
 A start within the delay of an alive delayed in transit of the window's true start goes
@@ -1312,7 +1316,7 @@ is achieved structurally instead:
     for the quiet lane's start), at most `maxJumps` (8) of them, the two oldest joined
     beyond (an earlier start, never a later one). A late delivery judged after a
     completion handled after its take keeps the starts of the jumps after the take that
-    ended without completing, whatever their relation to the late start (`jump.judged`),
+    ended without completing, whatever their relation to the late start (`jump.unfinished`),
     and the earliest start to repeat of a completed timed one (`jump.repeat`), for one
     more recovery to ask from (`judge`). The first delivery taken after a clamped
     completion keeps the completion's start to repeat once too, if it is late
