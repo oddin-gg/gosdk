@@ -27,8 +27,9 @@ import (
 // finished, or the time of the request whose snapshot_complete it has seen. A
 // producer that stops sending (an alive that says the feed is unsubscribed, or
 // no alive for too long) leaves a gap in every session from its last
-// subscribed alive, which says everything before it was sent; the queues
-// still hold whatever they had. A recovery starts from the oldest open gap.
+// subscribed alive, which says everything before it was sent, or from its
+// first alive when no alive was subscribed; the queues still hold whatever
+// they had. A recovery starts from the oldest open gap.
 // Snapshot messages never move a checkpoint, and a gap keeps its start until a
 // recovery that covers it completes, so asking again starts from the same
 // point as the first time. The oldest of the open gaps' starts and the
@@ -684,6 +685,15 @@ func (m *machine) quietLanesAtClose() {
 	}
 }
 
+// producerGapStartsWithAlive tells earliest where the producer's gap would start were an
+// unsubscribed alive with mark left unhandled at the close and handled now: the start
+// producerGapStart gives it. It is for an alive left unhandled at the close.
+func (m *machine) producerGapStartsWithAlive(producerID int, mark time.Time, earliest func(int, time.Time)) {
+	if t := m.byID[producerID]; t != nil {
+		earliest(producerID, t.producerGapStart(mark))
+	}
+}
+
 // quietStartsWithAlive tells earliest where each lane of the producer would be late from were
 // an alive the producer sent, received at received on the monotonic clock, handled now: a lane
 // it makes quiet (quietAtClose) is late from the checkpoint it had at its last take. It is
@@ -707,11 +717,12 @@ func (m *machine) quietStartsWithAlive(producerID int, received time.Duration, e
 // alive, and to the earliest time among the facts left that could have taken it back
 // further (backTo, by producer): the start the client set, and the mark of an alive,
 // whichever alive it is, since an unsubscribed alive opens its gap from the safe point
-// there is, a subscribed alive left before it moves that safe point, and with none the
-// gap starts from the alive's own mark; and where a lost or replaced queue would open
-// its lanes' gaps (lossStart), which a completion that moved a checkpoint past a delivery
-// not reported yet puts before both. Nothing else left can take a point back: a session
-// opened among them starts from the point there is. A producer that has had a full snapshot
+// there is, a subscribed alive left before it moves that safe point, and with none from
+// the producer's first alive, or from the alive's own mark when that is earlier (the
+// actor adds that start for each unsubscribed alive left); and where a lost or replaced
+// queue would open its lanes' gaps (lossStart), which a completion that moved a checkpoint
+// past a delivery not reported yet puts before both. Nothing else left can take a point
+// back: a session opened among them starts from the point there is. A producer that has had a full snapshot
 // asked since the feed started, or whose seed is the zero time with the first recovery not completed, takes the zero time
 // instead: no reasoning about what the facts left would do to its lanes. The rule gives the point the facts would, or an earlier one: it is never
 // later than handling them would have made it, and where it cannot tell it goes
@@ -3826,16 +3837,35 @@ func (m *machine) openGap(open *gap, from time.Time, pendingReset bool, cause st
 }
 
 // openProducerGap says the producer stopped sending: every session misses what
-// came after its last subscribed alive, or after fallback when there was none.
-// Without either, nothing was received to miss.
+// came after its last subscribed alive, or, with none, after the earlier of
+// fallback and the first alive's point (producerGapStart). Without either,
+// nothing was received to miss.
 func (m *machine) openProducerGap(t *track, fallback time.Time, cause statusCause) {
-	from := t.safePoint
-	if from.IsZero() {
-		from = fallback
-	}
+	from := t.producerGapStart(fallback)
 	if !from.IsZero() {
 		t.gap = m.openGap(t.gap, from, false, cause)
 	}
+}
+
+// producerGapStart is where a gap of a producer that stopped sending starts: at
+// its last subscribed alive (safePoint), or, with none, at fallback or at the
+// first alive's point when that is earlier and a valid stamp. The alive that
+// opens the gap may come after a completed recovery, and the producer may have
+// stopped sending at any time since its first alive, so the start does not move
+// with the alive that says so. A first point before 1970, which a producer's
+// clock near 1970 can give, is no start to ask from. A zero fallback stays zero:
+// no alive was handled, nothing was received to miss.
+func (t *track) producerGapStart(fallback time.Time) time.Time {
+	if !t.safePoint.IsZero() {
+		return t.safePoint
+	}
+	if fallback.IsZero() {
+		return time.Time{}
+	}
+	if validStamp(t.firstPoint) {
+		return earlierOf(fallback, t.firstPoint)
+	}
+	return fallback
 }
 
 // resumePoint is where a recovery of the producer would have to start now for no
@@ -5214,8 +5244,8 @@ type track struct {
 	// hasAlive says an alive has arrived; lastAliveAt is when, on the monotonic clock.
 	hasAlive    bool
 	lastAliveAt time.Duration
-	// lastAliveMark is the last alive's mark: where a gap starts for a producer
-	// that has no safe point.
+	// lastAliveMark is the last alive's mark: the fallback start of a gap for a
+	// producer that has no safe point (producerGapStart).
 	lastAliveMark time.Time
 	// safePoint is the last subscribed alive's mark: the producer has sent
 	// everything before it.
@@ -5243,7 +5273,8 @@ type track struct {
 	// firstClock is when the SDK received the first alive of the producer it read, and
 	// firstPoint the producer's now then, as a point may be placed at it, as the offsets
 	// known last placed it: until the first recovery is asked for, an alive that places it
-	// earlier takes the lanes back to it.
+	// earlier takes the lanes back to it. With no subscribed alive it also is where the
+	// producer's gap starts when it is earlier than the alive that opens it (producerGapStart).
 	firstClock Stamp
 	firstPoint time.Time
 	// aliveInterval is how often the producer sends an alive, a moving average.

@@ -1068,7 +1068,8 @@ first, so the look sees a late sample that waits.
 The machine models, per producer and per session of the client with a lane, a
 checkpoint (the newest live message or subscribed alive the session finished) and
 gaps (what a session may be missing: a lost queue opens one from its checkpoint, a
-silent or unsubscribed producer from its last subscribed alive). A recovery starts
+silent or unsubscribed producer from its last subscribed alive, or from its first
+alive while none was subscribed). A recovery starts
 from the oldest open gap, clamped to the producer's stateful recovery window, and
 completes once every session that receives the producer has taken its
 `snapshot_complete`. A failed request is asked for again after 5, 10 and 20

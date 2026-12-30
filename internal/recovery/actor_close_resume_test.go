@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oddin-gg/gosdk/internal/producer"
 	"github.com/oddin-gg/gosdk/types"
 )
 
@@ -203,4 +204,82 @@ func TestActorClose_DisableAndEnableBeforeTheCloseAreReadBeforeAQueuedClosure(t 
 	if unhandled != 0 || !point.IsZero() {
 		t.Fatalf("unhandled %d point %v, want none unhandled and the zero time", unhandled, point)
 	}
+}
+
+// A producer whose only handled alive was unsubscribed, after its recovery completed
+// and live messages moved the point on: an unsubscribed alive left unhandled at the
+// close takes the point back to the first alive, as handling it does; a subscribed
+// alive left unhandled, or another essential fact that opens no gap, does not.
+func TestActorClose_UnsubscribedAliveLeftUnhandledTakesThePointBackToTheFirstAlive(t *testing.T) {
+	base := time.Now().Truncate(time.Millisecond)
+	run := func(t *testing.T, finishWait time.Duration, queued func(r *actorRig)) (point, first, moved time.Time) {
+		t.Helper()
+		r := newActorRigAs(t, func(pm *producer.Manager, clock *fakeClock) {
+			clock.wall = base
+			seed := clock.Now().Wall().Add(-10 * time.Minute)
+			if err := pm.SetProducerRecoveryFromTimestamp(t.Context(), liveID, seed); err != nil {
+				t.Fatal(err)
+			}
+		})
+		blockRecoveryPosts(r)
+		r.startWith(types.AllMessageInterest, 1)
+		first = r.stamp().Wall()
+		r.postAlive(liveID, false)
+		r.a.drain()
+		firstReq := r.a.machine.byID[liveID].active.requestID
+		r.a.handle(factSnapshotComplete{session: sid(1), producer: liveID, requestID: firstReq, taken: r.stamp()})
+		r.a.handle(factMarkerSettled{session: sid(1), producer: liveID, requestID: firstReq})
+		r.clock.advance(10 * time.Second)
+		taken := r.stamp()
+		r.a.postSample(factProcessed{gen: 1, session: sid(1), producer: liveID, generatedAt: taken.Wall(), taken: taken})
+		r.drainAll()
+		moved = taken.Wall()
+		if got := r.timestampForRecovery(liveID); !got.Equal(moved) {
+			t.Fatalf("setup: the point = %v, want %v after the live message", got, moved)
+		}
+		queued(r)
+		r.a.finishWait = finishWait
+		r.closeBeforeRunning()
+		return r.timestampForRecovery(liveID), first, moved
+	}
+	t.Run("an unsubscribed alive left unhandled", func(t *testing.T) {
+		queued := func(r *actorRig) {
+			r.clock.advance(5 * time.Second)
+			r.postAlive(liveID, false)
+		}
+		handled, handledFirst, _ := run(t, 2*time.Second, queued)
+		unhandled, unhandledFirst, _ := run(t, 0, queued)
+		if !handled.Equal(handledFirst) {
+			t.Fatalf("handled, the point = %v, want the first alive %v", handled, handledFirst)
+		}
+		if !unhandled.Equal(unhandledFirst) {
+			t.Fatalf("left unhandled, the point = %v, want the first alive %v", unhandled, unhandledFirst)
+		}
+		if unhandled.After(handled) {
+			t.Fatalf("left unhandled, the point = %v, later than %v when handled", unhandled, handled)
+		}
+	})
+	t.Run("a subscribed alive left unhandled", func(t *testing.T) {
+		queued := func(r *actorRig) {
+			r.clock.advance(5 * time.Second)
+			r.postAlive(liveID, true)
+		}
+		for _, finishWait := range []time.Duration{2 * time.Second, 0} {
+			point, first, moved := run(t, finishWait, queued)
+			if point.Equal(first) || !point.Equal(moved) {
+				t.Fatalf("finish %v: the point = %v, want %v (the point before the close), not the first alive %v", finishWait, point, moved, first)
+			}
+		}
+	})
+	t.Run("another essential fact that opens no gap", func(t *testing.T) {
+		queued := func(r *actorRig) {
+			r.a.postEssential(factRewind{producer: liveID, to: time.Time{}, at: r.stamp()})
+		}
+		for _, finishWait := range []time.Duration{2 * time.Second, 0} {
+			point, first, moved := run(t, finishWait, queued)
+			if point.Equal(first) || !point.Equal(moved) {
+				t.Fatalf("finish %v: the point = %v, want %v (the point before the close), not the first alive %v", finishWait, point, moved, first)
+			}
+		}
+	})
 }

@@ -473,7 +473,8 @@ One recovery actor runs every producer's recovery state. The rules, per producer
   checkpoint (see above) and the gaps it may be missing: a lost queue opens one
   from its checkpoint, a producer that stops sending (an alive that says the
   feed is unsubscribed, or no alive for `WithMaxInactivity`) opens one from the
-  producer's last subscribed alive. A recovery starts from the oldest open gap,
+  producer's last subscribed alive, or from its first alive while none was
+  subscribed. A recovery starts from the oldest open gap,
   clamped to the producer's stateful recovery window (the SDK logs a WARN with
   what it could not ask for), and a gap stays open until a recovery that covers
   it completes. `Producer.TimestampForRecovery()` is that oldest point (or the
@@ -1195,6 +1196,11 @@ What a client that relied on the earlier behaviour will see differently:
 - **The tick is a second.** Was: ten seconds, with a 60 s warm-up before the
   alive-inactivity check. Is: a second, and the inactivity check counts from the
   opening of the feed.
+- **A producer with no subscribed alive is asked again from its first alive.**
+  Was: a producer that had sent no subscribed alive yet and said unsubscribed, or
+  went silent, after a completed recovery was asked again from the alive that said
+  so, or from the last alive, so what it had to send in between was never asked
+  for. Is: the gap starts at its first alive, so some messages can come twice.
 
 ### Message bodies
 
