@@ -1160,6 +1160,150 @@ func TestMachine_UnsubscribedAliveRecoversFromTheLastSubscribedOneEvenWithSessio
 	expect(t, back.reason(), types.ReturnedFromInactivityProducerStatusReason, "reason")
 }
 
+// A producer that has sent no subscribed alive and says unsubscribed again after a
+// completed recovery is asked again from its first alive: what it had to send since
+// then is asked for, not only what came after the second alive.
+func TestMachine_UnsubscribedAliveAfterACompletedRecoveryAsksAgainFromTheFirstAlive(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	first := f.now()
+	f.unsubscribed(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	expectDown(t, f, pre, false, "after the first recovery")
+	f.clock.advance(10 * time.Second)
+	f.unsubscribed(pre)
+	expectCalls(t, f, pre, 2, "one more request")
+	expectTime(t, f.lastSnapshot(pre).after, first, "the second request starts at the first alive")
+}
+
+// A later alive stamped earlier than the first alive's point starts the gap at its
+// own mark, which is earlier than the first alive's point.
+func TestMachine_UnsubscribedAliveStampedBeforeTheFirstAliveStartsAtItsOwnMark(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.unsubscribed(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.clock.advance(5 * time.Second)
+	earlier := f.now().Add(-10 * time.Second)
+	f.m.alive(pre, earlier, earlier, f.stamp(), false)
+	tr := f.m.byID[pre]
+	if tr.gap == nil {
+		t.Fatal("no producer gap")
+	}
+	expectTime(t, tr.gap.from, earlier, "the gap starts at the alive's own mark")
+	expectCalls(t, f, pre, 2, "one more request")
+	expectTime(t, f.lastSnapshot(pre).after, earlier, "the start is the alive's own mark")
+}
+
+// With a subscribed alive before the one that opens the gap, the gap starts at that
+// subscribed alive, for an unsubscribed alive and for silence; with no alive at all,
+// silence opens no producer gap.
+func TestMachine_GapWithASubscribedAliveStartsAtIt(t *testing.T) {
+	cases := []struct {
+		name  string
+		opens func(f *feed)
+	}{
+		{"an unsubscribed alive", func(f *feed) { f.unsubscribed(pre) }},
+		{"silence", func(f *feed) {
+			for range 21 {
+				f.advance(time.Second)
+			}
+			f.alive(pre)
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFeed(t)
+			f.open(1, all)
+			f.startFeed()
+			f.unsubscribed(pre)
+			f.complete(f.lastSnapshot(pre), 1)
+			f.clock.advance(5 * time.Second)
+			subscribed := f.now()
+			f.alive(pre)
+			f.clock.advance(5 * time.Second)
+			c.opens(f)
+			expectTime(t, f.lastSnapshot(pre).after, subscribed, "the start is the subscribed alive")
+		})
+	}
+	t.Run("no alive at all", func(t *testing.T) {
+		f := newFeed(t)
+		f.open(1, all)
+		f.startFeed()
+		for range 21 {
+			f.advance(time.Second)
+		}
+		if f.m.byID[pre].gap != nil {
+			t.Fatalf("a producer gap opened with no alive: %+v", f.m.byID[pre].gap)
+		}
+	})
+}
+
+// A producer whose first point is known from an alive the machine did not handle (a
+// clock reading alone) and that has no last alive mark opens no gap on silence: no
+// alive was handled, nothing was received to miss.
+func TestMachine_SilenceWithNoHandledAliveOpensNoGapEvenWithAFirstPoint(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.cat.unreadable = map[int]bool{pre: true}
+	f.m.clockSeen(pre, f.now(), f.stamp())
+	f.unsubscribed(pre)
+	delete(f.cat.unreadable, pre)
+	tr := f.m.byID[pre]
+	if tr.firstPoint.IsZero() || !tr.lastAliveMark.IsZero() {
+		t.Fatalf("setup: firstPoint %v lastAliveMark %v, want a first point and no last alive mark", tr.firstPoint, tr.lastAliveMark)
+	}
+	for range 21 {
+		f.advance(time.Second)
+	}
+	if tr.gap != nil {
+		t.Fatalf("a producer gap opened on silence with no alive handled: %+v", tr.gap)
+	}
+}
+
+// A producer whose clock is near 1970 places the first alive's point before 1970:
+// that point is no start to ask from, so the next unsubscribed alive asks from its
+// own mark, not from before 1970. One bad stamp changes nothing.
+func TestMachine_FirstPointBefore1970IsNotUsedAsTheGapStart(t *testing.T) {
+	run := func(t *testing.T, bad int) (after, first time.Time, tr *track) {
+		t.Helper()
+		f := newFeed(t)
+		f.open(1, all)
+		f.m.start()
+		first = f.now()
+		f.unsubscribed(pre)
+		for i := range bad {
+			f.clock.advance(5 * time.Second)
+			at := time.UnixMilli(1).Add(time.Duration(i) * 5 * time.Second)
+			f.m.alive(pre, at, at, f.stamp(), false)
+		}
+		f.clock.advance(5 * time.Second)
+		f.m.connectionUp()
+		f.complete(f.lastSnapshot(pre), 1)
+		f.clock.advance(40 * time.Second)
+		f.unsubscribed(pre)
+		tr = f.m.byID[pre]
+		return f.lastSnapshot(pre).after, first, tr
+	}
+	t.Run("three alives from a clock at 1970", func(t *testing.T) {
+		after, _, tr := run(t, 3)
+		if validStamp(tr.firstPoint) {
+			t.Fatalf("setup: firstPoint %v is a valid stamp", tr.firstPoint)
+		}
+		expectTime(t, after, tr.lastAliveMark, "the request starts at the alive's own mark")
+		if !validStamp(after) {
+			t.Fatalf("the start %v is not a valid stamp", after)
+		}
+	})
+	t.Run("one bad stamp changes nothing", func(t *testing.T) {
+		after, first, _ := run(t, 1)
+		expectTime(t, after, first, "the start is the first alive")
+	})
+}
+
 // ---- coalescing
 
 // RecoveryMachineTest: triggersWhileARecoveryIsInFlightJoinItAndWhatOpenedSinceAsksForOneMore

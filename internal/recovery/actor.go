@@ -1093,8 +1093,12 @@ func (a *recoveryActor) finish() {
 				}
 			case *factAlives:
 				for _, alive := range f.slot.inOrder() {
-					earliest(f.producer, aliveMark(alive.generatedAt, alive.received))
+					mark := aliveMark(alive.generatedAt, alive.received)
+					earliest(f.producer, mark)
 					a.machine.quietStartsWithAlive(f.producer, alive.received.mono, earliest)
+					if !alive.subscribed {
+						a.machine.producerGapStartsWithAlive(f.producer, mark, earliest)
+					}
 				}
 			case factChannelLost:
 				a.lossStartsOf(f.session, earliest)

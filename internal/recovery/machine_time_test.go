@@ -125,6 +125,31 @@ func TestMachineTime_ProducerWithoutAlivesForTooLongIsDownUntilAnAliveBringsARec
 	expect(t, f.lastStatus(pre).reason(), types.ReturnedFromInactivityProducerStatusReason, "reason when it is back")
 }
 
+// A producer that has sent only unsubscribed alives and then goes silent opens its
+// gap at its first alive: what it had to send since then is asked for, not only what
+// came after the last alive.
+func TestMachineTime_SilenceAfterOnlyUnsubscribedAlivesOpensTheGapAtTheFirstAlive(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	first := f.now()
+	f.unsubscribed(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	f.clock.advance(5 * time.Second)
+	f.unsubscribed(pre)
+	f.complete(f.lastSnapshot(pre), 1)
+	for range 21 {
+		f.advance(time.Second)
+	}
+	tr := f.m.byID[pre]
+	if tr.gap == nil {
+		t.Fatal("no producer gap after silence")
+	}
+	expectTime(t, tr.gap.from, first, "the gap starts at the first alive")
+	f.alive(pre)
+	expectTime(t, f.lastSnapshot(pre).after, first, "the request after silence starts at the first alive")
+}
+
 // Q14: a producer with no alive within the maximum inactivity of the start is
 // reported down with the alive-violation reason, not left silently down.
 // RecoveryMachineTest: aProducerThatNeverSentAnAliveIsReportedDownOnceTheMaximumInactivityHasPassed
