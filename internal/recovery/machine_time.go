@@ -488,9 +488,8 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		if l == nil {
 			continue
 		}
-		fresh := m.offsetFresh(t, mono)
 		quiet := m.quiet(t, l, mono)
-		l.late = (l.hasAge && l.age > limit && fresh) || quiet
+		l.late = m.isLate(t, l, mono)
 		if l.late {
 			m.seenLate(t, s, l, mono)
 		}
@@ -529,9 +528,9 @@ func (m *machine) checkDelay(t *track, mono time.Duration) {
 		m.markUp(t, causeDelayStabilized)
 	}
 	if t.told && t.toldDelayed != t.delayed {
-		// the flag flipped with no change of the producer's state to carry it: it is
-		// told on its own, with the cause the producer has
-		m.tell(t, t.cause, true)
+		// the flag differs from the one the client last heard, with no change of the
+		// producer's state to carry it: it is told on its own, with the cause the producer has
+		m.tell(t, t.cause, true, t.delayed)
 	}
 }
 
@@ -550,7 +549,9 @@ func (m *machine) onTimeAgain(t *track, l *lane, mono time.Duration) bool {
 // recovery in flight does not cover it. It is opened only when the producer's last
 // recovery of such a gap was sent delayRecoveryEvery ago or more (checkDelay), or when a
 // recovery goes out for another reason and covers it (request), and never while a recovery
-// in flight covers the lane's open gap (checkDelay keeps the late start then).
+// in flight covers the lane's open gap (checkDelay keeps the late start then). Taking an up
+// producer down for the delay, it tells whether a lane is late now, not the flag of the last
+// tick.
 func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 	alone := l.gap == nil || l.gap.onlyLate
 	lateFrom := l.lateFrom
@@ -595,7 +596,7 @@ func (m *machine) lateAgain(t *track, l *lane, mono time.Duration) {
 	l.lateSet, l.lateFrom, l.genuine, l.lateAsked, l.repeat = false, time.Time{}, false, nil, repeatStart{}
 	m.log.Infof("Producer %d: a session is on time again; it asks for what it may have missed while it was late", t.id)
 	if !t.down {
-		m.markDown(t, causeProcessingDelay)
+		m.markDownWithDelayed(t, causeProcessingDelay, m.anyLate(t, mono))
 	}
 }
 
@@ -610,6 +611,23 @@ func (m *machine) dropLateStart(l *lane) {
 // producer was enabled again when that is later (silentSince).
 func (m *machine) quiet(t *track, l *lane, mono time.Duration) bool {
 	return l.taken && mono-l.silentSince(t) > m.settings.maxInactivity && m.aliveRecent(t, mono)
+}
+
+// isLate reports whether the lane processes the producer late: its last sample older than
+// the maximum inactivity with the producer's clock offset fresh, or nothing taken for longer
+// than the limit while alives say the producer sends.
+func (m *machine) isLate(t *track, l *lane, mono time.Duration) bool {
+	return (l.hasAge && l.age > m.settings.maxInactivity && m.offsetFresh(t, mono)) || m.quiet(t, l, mono)
+}
+
+// anyLate reports whether a session's lane of the producer is late now.
+func (m *machine) anyLate(t *track, mono time.Duration) bool {
+	for _, s := range m.sessions {
+		if l := s.lane(t.id); l != nil && m.isLate(t, l, mono) {
+			return true
+		}
+	}
+	return false
 }
 
 // silentSince is when, on the monotonic clock, the lane's silence starts: its last take, or
