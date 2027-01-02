@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -2091,4 +2092,279 @@ func TestDelay_LaneTurnedQuietSinceTheLastTickTakesTheResumePointBackAtTheClose(
 	f.m.publishResumePoints()
 	got, _ := f.out.lastPoint(pre)
 	expect(t, got.After(lastTake), false, "the resume point at the close "+fmtTime(got)+" after the lane's last take "+fmtTime(lastTake))
+}
+
+// ---- the delayed flag told when the producer goes down or up between ticks
+
+// publicOf are the public statuses of producer p.
+func publicOf(f *feed, p int) []statusChange {
+	return slices.DeleteFunc(slices.Clone(f.publicStatuses()), func(c statusChange) bool { return c.producerID != p })
+}
+
+// Two sessions take a late message between two ticks and one catches up before the tick:
+// the tick takes the producer down for the processing delay and tells that a session is
+// late now, though the last tick found none.
+func TestDelay_ASessionOnTimeAgainWhileAnotherIsLateTellsDelayed(t *testing.T) {
+	for _, caughtUp := range []int{1, 2} {
+		t.Run(fmt.Sprintf("session %d catches up", caughtUp), func(t *testing.T) {
+			f := newFeed(t)
+			f.open(1, all)
+			f.open(2, all)
+			f.startFeed()
+			f.bothUp(1, 2)
+			f.runWithAlives(30 * time.Second)
+			before := len(publicOf(f, pre))
+			f.live(1, pre, lateBy)
+			f.live(2, pre, lateBy)
+			f.clock.advance(time.Second)
+			f.live(caughtUp, pre, time.Second)
+			f.m.tick()
+			pub := publicOf(f, pre)[before:]
+			expect(t, len(pub), 1, "public statuses at the tick")
+			expect(t, pub[0].down, true, "down")
+			expect(t, pub[0].delayed, true, "delayed")
+			expect(t, pub[0].cause, causeProcessingDelay, "cause")
+			told := len(publicOf(f, pre))
+			f.clock.advance(time.Second)
+			f.m.tick()
+			expect(t, len(publicOf(f, pre)), told, "no public status at the next tick")
+		})
+	}
+}
+
+// One session takes a late message and catches up before the tick while the other was never
+// late: the producer goes down for the processing delay, not delayed.
+func TestDelay_ASessionOnTimeAgainAloneTellsNotDelayed(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	before := len(publicOf(f, pre))
+	f.live(1, pre, lateBy)
+	f.live(2, pre, time.Second)
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.m.tick()
+	pub := publicOf(f, pre)[before:]
+	expect(t, len(pub), 1, "public statuses at the tick")
+	expect(t, pub[0].down, true, "down")
+	expect(t, pub[0].delayed, false, "not delayed")
+	expect(t, pub[0].cause, causeProcessingDelay, "cause")
+	told := len(publicOf(f, pre))
+	f.clock.advance(time.Second)
+	f.m.tick()
+	expect(t, len(publicOf(f, pre)), told, "no public status at the next tick")
+}
+
+// A recovery completes between two ticks right after the session's first late message: the
+// producer goes down for the processing delay and tells that the session is late now.
+func TestDelay_ACompletionAfterAFirstLateMessageTellsDelayed(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, lateBy)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	before := len(publicOf(f, pre))
+	f.snapshotComplete(1, pre, r.requestID)
+	pub := publicOf(f, pre)[before:]
+	expect(t, len(pub), 1, "public statuses at the completion")
+	expect(t, pub[0].down, true, "down")
+	expect(t, pub[0].delayed, true, "delayed")
+	expect(t, pub[0].cause, causeProcessingDelay, "cause")
+	expect(t, f.m.byID[pre].delayed, false, "the completion does not write the flag")
+	told := len(publicOf(f, pre))
+	f.advance(10 * time.Millisecond)
+	expect(t, len(publicOf(f, pre)), told, "no public status at the next tick")
+}
+
+// A tick sees the session late during a recovery; the session catches up and the recovery
+// completes before the next tick: the completion tells the producer down for the processing
+// delay and not delayed, and the next tick keeps it down and asks for one recovery without a
+// status.
+func TestDelay_ACompletionAfterTheSessionCatchesUpTellsNotDelayed(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	f.live(1, pre, lateBy)
+	f.advance(10 * time.Millisecond) // the tick sees the session late during the recovery
+	expect(t, f.m.byID[pre].delayed, true, "the tick found the session late")
+	before := len(publicOf(f, pre))
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second) // the session catches up before the next tick
+	f.snapshotComplete(1, pre, r.requestID)
+	pub := publicOf(f, pre)[before:]
+	expect(t, len(pub), 1, "public statuses at the completion")
+	expect(t, pub[0].down, true, "down")
+	expect(t, pub[0].delayed, false, "not delayed")
+	expect(t, pub[0].cause, causeProcessingDelay, "cause")
+	expect(t, f.m.byID[pre].delayed, true, "the completion does not write the flag")
+	told := len(publicOf(f, pre))
+	asked := len(f.snapshots(pre))
+	f.clock.advance(time.Second)
+	f.m.tick()
+	expect(t, f.isDown(pre), true, "still down at the next tick")
+	expect(t, len(f.snapshots(pre)), asked+1, "one recovery asked at the next tick")
+	expect(t, len(publicOf(f, pre)), told, "no public status at the next tick")
+}
+
+// A recovery completes while the producer is down and no session was ever late: the producer
+// is up, not delayed.
+func TestDelay_ACompletionWithNoLateSessionTellsUpNotDelayed(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	before := len(publicOf(f, pre))
+	f.snapshotComplete(1, pre, r.requestID)
+	pub := publicOf(f, pre)[before:]
+	expect(t, len(pub), 1, "public statuses at the completion")
+	expect(t, pub[0].down, false, "up")
+	expect(t, pub[0].delayed, false, "not delayed")
+}
+
+// As the completion after the first late message, but the session catches up after the
+// completion and before the tick: the tick tells the flag flip once, not delayed.
+func TestDelay_ACompletionAfterAFirstLateMessageThenTheSessionCatchesUpTellsNotDelayedAtTheTick(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, lateBy)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	before := len(publicOf(f, pre))
+	f.snapshotComplete(1, pre, r.requestID)
+	pub := publicOf(f, pre)[before:]
+	expect(t, len(pub), 1, "public statuses at the completion")
+	expect(t, pub[0].delayed, true, "the completion tells the session late")
+	told := len(publicOf(f, pre))
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second) // the session catches up before the tick
+	f.m.tick()
+	pub = publicOf(f, pre)[told:]
+	expect(t, len(pub), 1, "public statuses at the tick")
+	expect(t, pub[0].down, true, "down")
+	expect(t, pub[0].delayed, false, "not delayed")
+	expect(t, pub[0].cause, causeProcessingDelay, "cause")
+}
+
+// A producer down for the safety net's reset (told not delayed) has a session made late by a
+// live message between ticks; the recovery completes: the cause changes to the processing
+// delay, of the same public reason, so no public status is told then; the next tick tells it
+// delayed.
+func TestDelay_ACompletionWhileDownForTheSafetyNetResetTellsDelayedOnlyAtTheTick(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	// the net's real reset is not reached here with the session on time: the producer is put
+	// down for it as the net's reset does
+	f.m.markDown(f.m.byID[pre], causeSafetyNetReset)
+	expect(t, f.lastStatus(pre).cause, causeSafetyNetReset, "down for the reset")
+	expect(t, f.lastStatus(pre).delayed, false, "told not delayed")
+	before := len(publicOf(f, pre))
+	f.live(1, pre, lateBy)
+	f.snapshotComplete(1, pre, r.requestID)
+	expect(t, f.lastStatus(pre).cause, causeProcessingDelay, "the completion changes the cause")
+	expect(t, len(publicOf(f, pre)), before, "no public status at the completion")
+	f.advance(10 * time.Millisecond)
+	pub := publicOf(f, pre)[before:]
+	expect(t, len(pub), 1, "public statuses at the tick")
+	expect(t, pub[0].down, true, "down")
+	expect(t, pub[0].delayed, true, "delayed")
+	expect(t, pub[0].cause, causeProcessingDelay, "cause")
+}
+
+// After a completion tells the session late, a status that is not public (the safety net's
+// reset, of the same public reason) comes before the tick while the session is still late:
+// the tick adds no public status.
+func TestDelay_ANonPublicStatusAfterTheCompletionAddsNoPublicOneAtTheTick(t *testing.T) {
+	f := upWith(t, all)
+	f.runWithAlives(30 * time.Second)
+	f.live(1, pre, lateBy)
+	f.unsubscribed(pre)
+	r := f.lastSnapshot(pre)
+	f.accept(r)
+	before := len(publicOf(f, pre))
+	f.snapshotComplete(1, pre, r.requestID)
+	pub := publicOf(f, pre)[before:]
+	expect(t, len(pub), 1, "public statuses at the completion")
+	expect(t, pub[0].delayed, true, "the completion tells the session late")
+	told := len(publicOf(f, pre))
+	f.m.markDown(f.m.byID[pre], causeSafetyNetReset)
+	expect(t, f.lastStatus(pre).public, false, "the reset's status is not public")
+	f.advance(10 * time.Millisecond)
+	expect(t, len(publicOf(f, pre)), told, "no public status at the tick")
+}
+
+// A producer that never had a status: a tick sees the session late, then its recovery fails
+// for good (a status that is not public): the following ticks tell the client nothing.
+func TestDelay_ANonPublicFirstStatusLeavesTheTicksSilentWhileTheSessionStaysLate(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.startFeed()
+	f.alive(pre)
+	f.live(1, pre, lateBy)
+	f.advance(10 * time.Millisecond) // the tick sees the session late
+	expect(t, f.m.byID[pre].delayed, true, "the tick found the session late")
+	expect(t, f.m.byID[pre].told, false, "no status told yet")
+	for attempt := 1; attempt <= recoveryReissues+1; attempt++ {
+		f.refuse(f.lastSnapshot(pre))
+		if attempt <= recoveryReissues {
+			asked := len(f.snapshots(pre))
+			for wait := 0; len(f.snapshots(pre)) == asked; wait++ {
+				if wait > 600 {
+					t.Fatal("no recovery was asked for again in ten minutes")
+				}
+				f.clock.advance(time.Second)
+				if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
+					f.alive(pre)
+				}
+				f.live(1, pre, lateBy)
+				f.m.tick()
+			}
+		}
+	}
+	failed := f.lastStatus(pre)
+	expect(t, failed.cause, causeRecoveryFailed, "the failed status")
+	expect(t, failed.public, false, "not public")
+	expect(t, f.m.byID[pre].told, true, "a status was told")
+	told := len(f.statusesOf(pre))
+	for range 3 {
+		f.clock.advance(time.Second)
+		f.live(1, pre, lateBy)
+		f.m.tick()
+	}
+	expect(t, len(f.statusesOf(pre)), told, "no status at the following ticks")
+	expect(t, len(publicOf(f, pre)), 0, "no public status was ever told")
+}
+
+// A session that takes nothing while alives flow is late for the flag too, from the moment
+// its silence outlasts the limit: another session is late and on time again between two
+// ticks, the silence reaches the limit in the same time, and the tick tells delayed at once.
+func TestDelay_ASessionOnTimeAgainWhileAnotherTurnedQuietTellsDelayed(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
+	f.runWithAlives(30 * time.Second)
+	quietFor(f, f.m.settings.maxInactivity, 1) // session 2 takes nothing: silent for just the limit
+	expect(t, f.m.byID[pre].delayed, false, "the last tick found no session late")
+	before := len(publicOf(f, pre))
+	f.live(1, pre, lateBy)
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.m.tick()
+	pub := publicOf(f, pre)[before:]
+	expect(t, len(pub), 1, "public statuses at the tick")
+	expect(t, pub[0].down, true, "down")
+	expect(t, pub[0].delayed, true, "delayed")
+	expect(t, pub[0].cause, causeProcessingDelay, "cause")
 }

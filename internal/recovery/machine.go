@@ -4791,19 +4791,25 @@ const unknownEpoch = ^uint64(0)
 // processes it late, or keeps where it was late from (a late delivery since the last
 // tick, a clock offset that lapsed), which holds it down for that until the session is
 // on time again and what its queue may have lost is recovered. Every way up but the delay
-// check's own, which reads the same, goes through here.
+// check's own, which reads the same, goes through here. Taking it down for the delay, it
+// tells whether a session is late now, not the flag of the last tick.
 func (m *machine) bringUp(t *track, cause statusCause) {
 	if t.delayed || m.anyLateStart(t) {
-		m.markDown(t, causeProcessingDelay)
+		m.markDownWithDelayed(t, causeProcessingDelay, m.anyLate(t, m.mono()))
 	} else {
 		m.markUp(t, cause)
 	}
 }
 
-// markDown puts the producer down for cause: reported at the cause's level when
+// markDown puts the producer down for cause, telling the delayed flag of the last tick;
+// markDownWithDelayed tells the flag it is given. It is reported at the cause's level when
 // the producer was up or down for another cause, and as a public change only when
 // it was up or down for another public reason.
 func (m *machine) markDown(t *track, cause statusCause) {
+	m.markDownWithDelayed(t, cause, t.delayed)
+}
+
+func (m *machine) markDownWithDelayed(t *track, cause statusCause, delayed bool) {
 	if !m.catalog.enabled(t.id) || (t.down && t.cause == cause) {
 		return
 	}
@@ -4814,7 +4820,7 @@ func (m *machine) markDown(t *track, cause statusCause) {
 	t.down = true
 	t.cause = cause
 	m.log.Infof("Producer %d down: %s", t.id, cause)
-	m.tell(t, cause, public)
+	m.tell(t, cause, public, delayed)
 }
 
 // markUp puts the producer up for cause; the first time since the feed opened,
@@ -4836,17 +4842,22 @@ func (m *machine) markUp(t *track, given statusCause) {
 	t.down = false
 	t.cause = cause
 	m.log.Infof("Producer %d up: %s", t.id, cause)
-	m.tell(t, cause, true)
+	m.tell(t, cause, true, t.delayed)
 }
 
 // tell reports a status change: the cause-level change always, flagged public
-// when the down flag or the public reason changed.
-func (m *machine) tell(t *track, cause statusCause, public bool) {
-	t.told, t.toldDelayed = true, t.delayed
+// when the down flag or the public reason changed. toldDelayed is the flag the client
+// last heard: it is set when the status is public, and on the producer's first status,
+// public or not; a later status that is not public leaves it.
+func (m *machine) tell(t *track, cause statusCause, public, delayed bool) {
+	if public || !t.told {
+		t.toldDelayed = delayed
+	}
+	t.told = true
 	m.out.status(statusChange{
 		producerID: t.id,
 		down:       t.down,
-		delayed:    t.delayed,
+		delayed:    delayed,
 		cause:      cause,
 		at:         m.clock.Now().wall,
 		public:     public,
@@ -5293,7 +5304,8 @@ type track struct {
 	// triggers no request.
 	rewind *gap
 	// told says a status of the producer has been told; toldDelayed is the delayed
-	// flag it carried.
+	// flag the client last heard: the last public status's, or the first status's when
+	// that was not public.
 	told        bool
 	toldDelayed bool
 	// clampWarnedFrom is the start of the gap whose recovery was last clamped to
