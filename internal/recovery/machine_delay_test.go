@@ -2305,7 +2305,7 @@ func TestDelay_ANonPublicStatusAfterTheCompletionAddsNoPublicOneAtTheTick(t *tes
 
 // A producer that never had a status: a tick sees the session late, then its recovery fails
 // for good (a status that is not public): the following ticks tell the client nothing.
-func TestDelay_ANonPublicFirstStatusKeepsTheLateFlagForTheTicks(t *testing.T) {
+func TestDelay_ANonPublicFirstStatusLeavesTheTicksSilentWhileTheSessionStaysLate(t *testing.T) {
 	f := newFeed(t)
 	f.open(1, all)
 	f.startFeed()
@@ -2318,7 +2318,10 @@ func TestDelay_ANonPublicFirstStatusKeepsTheLateFlagForTheTicks(t *testing.T) {
 		f.refuse(f.lastSnapshot(pre))
 		if attempt <= recoveryReissues {
 			asked := len(f.snapshots(pre))
-			for len(f.snapshots(pre)) == asked {
+			for wait := 0; len(f.snapshots(pre)) == asked; wait++ {
+				if wait > 600 {
+					t.Fatal("no recovery was asked for again in ten minutes")
+				}
 				f.clock.advance(time.Second)
 				if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
 					f.alive(pre)
