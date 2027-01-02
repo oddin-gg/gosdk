@@ -2345,27 +2345,25 @@ func TestDelay_ANonPublicFirstStatusLeavesTheTicksSilentWhileTheSessionStaysLate
 	expect(t, len(publicOf(f, pre)), 0, "no public status was ever told")
 }
 
-// A quiet session is late for the flag too: a recovery completes between ticks while the
-// lane is late by its silence, and the completion tells that a session is late now.
-func TestDelay_ACompletionWhileTheSessionIsQuietTellsDelayed(t *testing.T) {
-	f := upWith(t, all)
+// A session that takes nothing while alives flow is late for the flag too, from the moment
+// its silence outlasts the limit: another session is late and on time again between two
+// ticks, the silence reaches the limit in the same time, and the tick tells delayed at once.
+func TestDelay_ASessionOnTimeAgainWhileAnotherTurnedQuietTellsDelayed(t *testing.T) {
+	f := newFeed(t)
+	f.open(1, all)
+	f.open(2, all)
+	f.startFeed()
+	f.bothUp(1, 2)
 	f.runWithAlives(30 * time.Second)
-	f.unsubscribed(pre)
-	r := f.lastSnapshot(pre)
-	f.accept(r)
-	for range 21 {
-		f.clock.advance(time.Second)
-		if int(f.now().Sub(f.start)/time.Second)%10 == 0 {
-			f.alive(pre)
-			f.alive(live)
-		}
-		f.m.tick()
-	}
-	expect(t, f.m.byID[pre].delayed, true, "the tick found the lane quiet and late")
+	quietFor(f, f.m.settings.maxInactivity, 1) // session 2 takes nothing: silent for just the limit
+	expect(t, f.m.byID[pre].delayed, false, "the last tick found no session late")
 	before := len(publicOf(f, pre))
-	f.snapshotComplete(1, pre, r.requestID)
+	f.live(1, pre, lateBy)
+	f.clock.advance(time.Second)
+	f.live(1, pre, time.Second)
+	f.m.tick()
 	pub := publicOf(f, pre)[before:]
-	expect(t, len(pub), 1, "public statuses at the completion")
+	expect(t, len(pub), 1, "public statuses at the tick")
 	expect(t, pub[0].down, true, "down")
 	expect(t, pub[0].delayed, true, "delayed")
 	expect(t, pub[0].cause, causeProcessingDelay, "cause")
